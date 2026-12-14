@@ -1,14 +1,17 @@
-"""Archive a completed schema-2 BP-FEM run in an existing benchmark case."""
+"""Archive a completed BP-FEM run in an existing benchmark case."""
 
 import argparse
 import csv
 import hashlib
+import io
 import json
 import math
 import os
 import shutil
 from pathlib import Path
 from uuid import uuid4
+
+from run_output_identity import read_s_matrix, verify_calibrated_matrix, verify_s_parameters, verify_vf_outputs
 
 
 def sha256(path):
@@ -36,32 +39,12 @@ def inventory(root):
     return {p: sha256(root / p) for p in sorted(paths)}
 
 
-def archive(run, case, label, aedt, mesh):
-    if not label or label in (".", "..") or Path(label).name != label or label.startswith("."):
-        raise ValueError("Archive label must be a single visible directory name")
-    for folder in (run, case, case / "project", case / "results"):
-        if not folder.is_dir() or is_link(folder):
-            raise ValueError(f"Expected a regular directory: {folder}")
-    if run.name.startswith(".bpfem-pending-") or os.path.lexists(run / "run.json.pending"):
-        raise ValueError("The run has not been published")
-    report = json.loads((run / "run.json").read_text(encoding="utf-8"))
-    if report.get("status") != "ok" or report.get("schema", 0) < 2:
-        raise ValueError("Expected a successful run with recorded input SHA-256")
-    algorithm = report.get("sweep_strategy")
-    required_outputs = ["run.log", "s_parameters.csv", "timing.json", "diagnostics.json"]
-    if algorithm == "wcawe":
-        required_outputs.append("basis_condition.csv")
-    for filename in required_outputs:
-        output = run / filename
-        if not output.is_file() or output.stat().st_size == 0:
-            raise ValueError(f"Required output is missing or empty: {filename}")
-    timing = json.loads((run / "timing.json").read_text(encoding="utf-8"))
-    diagnostics = json.loads((run / "diagnostics.json").read_text(encoding="utf-8"))
-    if (not algorithm or timing.get("status") != "ok" or diagnostics.get("algorithm") != algorithm
-            or diagnostics.get("reduced_solve_succeeded") is not True):
-        raise ValueError("Timing or solver diagnostics disagree with the successful run")
+def verify_compatibility_csv(run, report, matrices=None):
     required = ("freq_Hz", "S11_real", "S11_imag", "S21_real", "S21_imag")
-    with (run / "s_parameters.csv").open(encoding="utf-8", newline="") as stream:
+    csv_path = run / "s_parameters.csv"
+    csv_bytes = csv_path.read_bytes()
+    digest = verify_s_parameters(report, csv_bytes, csv_path)
+    with io.TextIOWrapper(io.BytesIO(csv_bytes), encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream)
         headers = reader.fieldnames or []
         if len(headers) != len(set(headers)) or not set(required).issubset(headers):
@@ -78,9 +61,59 @@ def archive(run, case, label, aedt, mesh):
             frequency = values[0]
             if frequency <= 0 or (frequencies and frequency <= frequencies[-1]):
                 raise ValueError("S-parameter frequencies must be positive and strictly increasing")
+            if matrices is not None:
+                i = len(frequencies)
+                if i >= len(matrices) or [complex(*values[1:3]), complex(*values[3:5])] != matrices[i][:2]:
+                    raise ValueError("Compatibility CSV differs from the first S-matrix column")
             frequencies.append(frequency)
     if not frequencies or frequencies != [point["freq_hz"] for point in report["sweep"]]:
         raise ValueError("S-parameter frequency samples differ from the successful report")
+    return digest
+
+
+def archive(run, case, label, aedt, mesh):
+    if not label or label in (".", "..") or Path(label).name != label or label.startswith("."):
+        raise ValueError("Archive label must be a single visible directory name")
+    for folder in (run, case, case / "project", case / "results"):
+        if not folder.is_dir() or is_link(folder):
+            raise ValueError(f"Expected a regular directory: {folder}")
+    if run.name.startswith(".bpfem-pending-") or os.path.lexists(run / "run.json.pending"):
+        raise ValueError("The run has not been published")
+    report_path = run / "run.json"
+    report_bytes = report_path.read_bytes()
+    report = json.loads(report_bytes.decode("utf-8"))
+    if report.get("status") != "ok" or report.get("schema") not in (3, 4):
+        raise ValueError("Expected a successful schema-3 or schema-4 run with recorded input and output SHA-256")
+    matrix_run = report["schema"] == 4
+    algorithm = report.get("sweep_strategy")
+    required_outputs = ["run.log", "timing.json", "diagnostics.json"]
+    if matrix_run:
+        required_outputs.extend(("s_matrix.csv", "s_matrix_ports.json"))
+    else:
+        required_outputs.append("s_parameters.csv")
+    if algorithm == "wcawe" and not matrix_run:
+        required_outputs.append("basis_condition.csv")
+    for filename in required_outputs:
+        output = run / filename
+        if not output.is_file() or output.stat().st_size == 0:
+            raise ValueError(f"Required output is missing or empty: {filename}")
+    timing = json.loads((run / "timing.json").read_text(encoding="utf-8"))
+    diagnostics_bytes = (run / "diagnostics.json").read_bytes()
+    diagnostics = json.loads(diagnostics_bytes.decode("utf-8"))
+    if (not algorithm or timing.get("status") != "ok" or diagnostics.get("algorithm") != algorithm
+            or diagnostics.get("reduced_solve_succeeded") is not True):
+        raise ValueError("Timing or solver diagnostics disagree with the successful run")
+    if matrix_run:
+        _, ports, matrices, digests = read_s_matrix(report, run)
+        digests.update(verify_calibrated_matrix(report, run))
+        if algorithm == "vf":
+            digests.update(verify_vf_outputs(report, run, diagnostics, diagnostics_bytes))
+        if len(ports["channels"]) >= 2:
+            digests["s_parameters.csv"] = verify_compatibility_csv(run, report, matrices)
+        elif (run / "s_parameters.csv").exists() or "s_parameters_sha256" in report["outputs"]:
+            raise ValueError("One-port S-matrix run must not publish a two-port compatibility CSV")
+    else:
+        digests = {"s_parameters.csv": verify_compatibility_csv(run, report)}
     for name, input_file in (("aedt", aedt), ("mesh", mesh)):
         if not input_file.is_file() or is_link(input_file) or report.get("inputs", {}).get(f"{name}_sha256") != sha256(input_file):
             raise ValueError(f"Archived project {name} differs from the run input: {input_file}")
@@ -88,6 +121,9 @@ def archive(run, case, label, aedt, mesh):
     if os.path.lexists(dest):
         raise FileExistsError(f"Archive already exists: {dest}")
     manifest = inventory(run)
+    if (manifest.get(Path("run.json")) != hashlib.sha256(report_bytes).hexdigest()
+            or any(manifest.get(Path(name)) != digest for name, digest in digests.items())):
+        raise ValueError("Run report or S-parameter outputs changed during archival")
     if Path("SHA256SUMS.txt") in manifest:
         raise ValueError("Run already contains an archive manifest")
     # Keep the rename on the same volume and inherit the benchmark directory's access policy.

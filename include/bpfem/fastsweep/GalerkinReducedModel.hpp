@@ -7,6 +7,7 @@
 #include "bpfem/fem/PortModeSolver.hpp"
 
 #include <complex>
+#include <optional>
 #include <vector>
 
 namespace fem::fastsweep {
@@ -16,12 +17,14 @@ SweepResidualSample losslessResiduals(
     const ProjectDefinition& project, const PortModeSolver& modes,
     const FEMAssembler::AffineSystem& affine, double frequencyHz,
     const std::vector<std::complex<double>>& field,
-    const PolynomialPortMomentBuilder::PortTaylorSeries* series);
+    const PolynomialPortMomentBuilder::PortTaylorSeries* series,
+    std::optional<std::size_t> incidentPort = std::nullopt);
 
 bool nearPortCutoff(const FEMAssembler::AffineSystem& affine, double frequencyHz);
 bool hasLosslessExcitation(
     const ProjectDefinition& project, const PortModeSolver& modes,
-    const FEMAssembler::AffineSystem& affine, double frequencyHz);
+    const FEMAssembler::AffineSystem& affine, double frequencyHz,
+    std::optional<std::size_t> incidentPort = std::nullopt);
 
 class GalerkinReducedModel {
 public:
@@ -35,10 +38,15 @@ public:
                const PortModeSolver& portModeSolver,
                std::vector<std::vector<Complex>> basis,
                const std::vector<std::vector<Complex>>& portVectors,
-               Projection projection = Projection::Transpose);
+               Projection projection = Projection::Transpose,
+               std::optional<std::size_t> incidentPort = std::nullopt);
 
     // 在指定频率评估 S 参数。
     SParameterPoint evaluate(double frequencyHz, const PortTaylorSeries* series = nullptr) const;
+    // Optionally lift this column's coordinates. A non-null timer accumulates only that lift.
+    std::vector<Complex> evaluateMatrixColumn(double frequencyHz,
+        const PortTaylorSeries* series = nullptr, std::vector<Complex>* field = nullptr,
+        double* liftSeconds = nullptr) const;
 
     // 在指定频率求解 reduced 坐标。
     std::vector<Complex> solveReduced(double frequencyHz, const PortTaylorSeries* series = nullptr) const;
@@ -60,16 +68,22 @@ public:
     // 返回 ROM 基的最大正交性误差。
     double basisOrthogonalityError() const;
 
+    // Consume a temporary adaptive model. Its reduced operators cannot be used after this call.
+    std::vector<std::vector<Complex>> releaseBasis() &&;
+
     // 返回最近一次 reduced solve 是否成功。
     bool lastSolveSucceeded() const { return lastSolveSucceeded_; }
 
 private:
+    std::vector<Complex> liftField(const std::vector<Complex>& coordinates) const;
+
     const ProjectDefinition* project_ = nullptr;
     const FEMAssembler::AffineSystem* affine_ = nullptr;
     const PortModeSolver* portModeSolver_ = nullptr;
 
     bool ready_ = false;
     Projection projection_ = Projection::Transpose;
+    std::optional<std::size_t> incidentPort_;
     mutable bool lastSolveSucceeded_ = true;
     int romDim_ = 0;
     int fullDim_ = 0;

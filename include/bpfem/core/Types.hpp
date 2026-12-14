@@ -4,6 +4,7 @@
 #include <complex>
 #include <cstddef>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -21,6 +22,18 @@ struct Material {
     double relativePermittivity = 1.0;
     double relativePermeability = 1.0;
     double conductivity = 0.0;
+    double dielectricLossTangent = 0.0;
+    double magneticLossTangent = 0.0;
+};
+
+struct PortParameters {
+    std::optional<double> lumpedResistanceOhm;
+    std::optional<double> targetReferenceOhm;
+    double deembedDistanceMeters = 0.0;
+    std::string characteristicImpedance;
+    bool usesIntegrationLine = false;
+    std::array<int, 2> integrationEdgeIds{{-1, -1}};
+    std::array<std::string, 6> integrationCoordinates;
 };
 
 struct PortDefinition {
@@ -32,6 +45,8 @@ struct PortDefinition {
     double phaseDeg = 0.0;
     // HFSS 允许把波端口绑定到 sheet object；解析网格后再由其几何范围解析 faceId。
     int objectId = -1;
+    std::string name;
+    PortParameters parameters;
 };
 
 struct SweepDefinition {
@@ -39,6 +54,12 @@ struct SweepDefinition {
     double startHz = 0.0;
     double endHz = 0.0;
     int count = 1;
+};
+
+struct PerfectHBoundary {
+    std::string name;
+    std::string id;
+    std::vector<int> faceIds;
 };
 
 struct ProjectDefinition {
@@ -49,6 +70,8 @@ struct ProjectDefinition {
     std::string backgroundMaterial = "vacuum";
     std::map<std::string, std::string> bodyMaterials;
     std::vector<int> explicitPecFaces;
+    std::vector<PerfectHBoundary> perfectHBoundaries;
+    bool hasScopedBodyAssignments = false;
 };
 
 struct BodyInfo {
@@ -113,6 +136,12 @@ struct SParameterPoint {
     double frequencyHz = 0.0;
     std::complex<double> s11;
     std::complex<double> s21;
+};
+
+struct SParameterMatrixPoint {
+    double frequencyHz = 0.0;
+    // Entry (receive, incident) is values[incident * portCount + receive].
+    std::vector<std::complex<double>> values;
 };
 
 }  // namespace fem

@@ -1,7 +1,6 @@
 # Git 仓库管理约定
 
-本文件说明本工程在本地 Git 仓库下的最小工作流。仓库根：`bp_filter/`，
-默认主分支：`main`。仓库目前为本地，未推送任何远端。
+本文件说明本工程的最小 Git 工作流。仓库根目录为 `bp_filter/`，默认主分支为 `main`。用 `git status --short --branch` 和 `git remote -v` 核对当前工作分支和远端配置。
 
 ## 仓库基础设施
 
@@ -47,7 +46,7 @@
 
 ## 推到远端（可选）
 
-当前未配置 origin。如需推到 GitHub / GitLab 私服：
+已配置 `origin` 的工作树直接使用其现有远端。以下示例适用于需要首次关联远端的独立仓库。
 
 ```powershell
 git remote add origin <url>

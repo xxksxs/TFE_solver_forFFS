@@ -51,16 +51,28 @@ public:
 
     // 求解一个 RHS；直接后端使用已有数值因子，迭代后端保持旧行为。
     SolveResult solve(const std::vector<std::complex<double>>& rhs) {
-        if (factorized_ == nullptr) {
-            SolveResult result = solver_.solve(matrix_, rhs, config_);
-            updateResidual(rhs, result);
-            return result;
+        return solveWithProduct(matrix_, rhs).solution;
+    }
+
+    struct CheckedSolve {
+        SolveResult solution;
+        std::vector<std::complex<double>> product;
+    };
+
+    // A prechecked backend may provide only scalar residuals. An empty product
+    // then signals the caller to apply its operator independently.
+    CheckedSolve solveWithProduct(const SparseMatrix& expectedMatrix,
+                                  const std::vector<std::complex<double>>& rhs) {
+        if (&expectedMatrix != &matrix_) {
+            throw std::invalid_argument("FactorizedSolveSession: product requested for another matrix");
         }
-        SolveResult result = factorized_->solveFactorized(rhs, config_);
-        if (computeResidual_) {
-            updateResidual(rhs, result);
+        CheckedSolve checked;
+        checked.solution = factorized_ ? factorized_->solveFactorized(rhs, config_)
+                                       : solver_.solve(matrix_, rhs, config_);
+        if (!factorized_ || computeResidual_) {
+            checked.product = updateResidual(rhs, checked.solution);
         }
-        return result;
+        return checked;
     }
 
     // 对同一矩阵批量求解多个 RHS，并统一补算全阶相对残差。
@@ -95,11 +107,12 @@ public:
 
 private:
     // 由原始稀疏矩阵计算相对残差，避免依赖求解器内部工作数组。
-    void updateResidual(const std::vector<std::complex<double>>& rhs,
-                        SolveResult& result) const {
+    std::vector<std::complex<double>> updateResidual(
+        const std::vector<std::complex<double>>& rhs, SolveResult& result) const {
         if (result.status == SolveStatus::Unchecked) {
-            checkResidual(matrix_, rhs, config_.tolerance, result);
+            return checkResidualWithProduct(matrix_, rhs, config_.tolerance, result);
         }
+        return {};
     }
 
     ISparseSolver& solver_;

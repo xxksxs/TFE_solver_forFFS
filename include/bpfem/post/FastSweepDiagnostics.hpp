@@ -1,0 +1,70 @@
+#pragma once
+
+#include "bpfem/core/Types.hpp"
+#include "bpfem/post/MomentDiagnostics.hpp"
+#include "bpfem/post/VectorFitDiagnostics.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace fem::fastsweep {
+
+struct SweepResidualSample {
+    double frequencyHz = 0.0;
+    std::optional<double> trueRelative;
+    std::optional<double> trueAbsolute;
+    std::optional<double> taylorRelative;
+    bool zeroRhs = false;
+    bool nearCutoff = false;
+};
+
+// Keep existing field names available to callers and schema-1 readers.
+struct FastSweepDiagnostics : PadeDiagnostics, WcaweDiagnostics, LanczosDiagnostics {
+    std::string algorithm;
+    std::vector<double> expansionFrequenciesHz;
+    std::string model;
+    std::vector<int> localOrders;
+    std::string stoppingReason;
+    double maximumRelativeResidual = -1.0;
+    std::optional<double> trueResidualTolerance;
+    std::optional<bool> trueResidualWithinTolerance;
+    std::vector<SweepResidualSample> residualSamples;
+    std::vector<double> unmetFrequenciesHz;
+    double fullMomentProjectionError = -1.0;
+    int requestedOrder = 0;
+    int romDimension = 0;
+    int retainedColumns = 0;
+    int deflatedColumns = 0;
+    double basisOrthogonalityError = 0.0;
+    std::uint64_t factorizedRhsSolveCount = 0;
+    std::uint64_t factorizedSolveCallCount = 0;
+    std::uint64_t batchRhsMax = 0;
+    double orthogonalizationSec = 0.0;
+    bool reducedSolveSucceeded = true;
+    // Positive outgoing-power excess over tested unit incident columns.
+    // This is not a bound on coherent excitations (that requires sigma_max).
+    std::optional<double> maxPassivityError;
+    // Common statistics only. Each strategy owns its backend counts and acceptance policy.
+    void mergeColumn(const FastSweepDiagnostics& column);
+    void observeColumnPower(const std::vector<std::complex<double>>& values, std::size_t channels,
+                            std::size_t incident = 0);
+    std::optional<VectorFitDiagnostics> vectorFit;
+};
+
+// Return positive excess of the reported outgoing power over incident power.
+double maxPassivityError(const std::vector<SParameterPoint>& points);
+
+// Record the final ROM's residuals against a reporting tolerance.
+void assessTrueResidual(FastSweepDiagnostics& diagnostics,
+                        const std::vector<double>& frequencies,
+                        double tolerance);
+
+// 将 fast-sweep 诊断结构写成 JSON 文件。
+bool writeDiagnosticsJson(const std::filesystem::path& path,
+                          const FastSweepDiagnostics& diagnostics);
+
+}  // namespace fem::fastsweep

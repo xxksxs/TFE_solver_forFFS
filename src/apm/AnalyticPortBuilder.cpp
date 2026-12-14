@@ -168,7 +168,9 @@ RectPortGeometry AnalyticPortBuilder::detectRectangular(int faceId) const {
         const Vec3 e02 = p[2] - p[0];
         const Vec3 n = cross(e01, e02);
         const double area = 0.5 * norm(n);
-        normalAccum = normalAccum + n;
+        // Coplanar surface triangles can have either winding. Use the signed
+        // direction of the accumulated normal so their areas cannot cancel.
+        normalAccum = dot(normalAccum, n) < 0.0 ? normalAccum - n : normalAccum + n;
         centroidAccum = centroidAccum + area * (p[0] + p[1] + p[2]) / 3.0;
         totalArea += area;
     }

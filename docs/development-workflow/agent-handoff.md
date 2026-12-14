@@ -34,7 +34,7 @@ ctest --test-dir build_agent_pardiso -C Release --output-on-failure
 .\build_agent_pardiso\Release\bp_fem_solver.exe --aedt IOStructure.aedt --mesh current.ngmesh --basis-order 0 --port-method numerical --sweep direct --linear-solver direct --max-sweep-points 1 --no-write-all-fields --out result_agent_smoke
 ```
 
-检查 `result_agent_smoke/result_DIRECT/` 下的 `s_parameters.csv`、`run.json` 和 `timing.json`。单点烟测使用工程设置频率 95 GHz。宽带基准为同一 AEDT 和网格的 90–100 GHz、101 点。定量精度比较使用同网格 Direct 的复数 S 参数。仓库的 `IOStructure_S_parameters.csv` 提供 HFSS 幅值参考。对比应为每次运行指定独立 `--out`，同一策略会重建其结果子目录。复现算法命令见[公式复现](../optimization/awe-family/paper-reproduction.md)。
+检查本次 `Output directory` 指向的 `s_parameters.csv`、`run.json` 和 `timing.json`。单点烟测使用工程设置频率 95 GHz。宽带基准为同一 AEDT 和网格的 90–100 GHz、101 点。定量精度比较使用同网格 Direct 的复数 S 参数。仓库的 `IOStructure_S_parameters.csv` 提供 HFSS 幅值参考。对比应为每次实验指定独立 `--out`。同一策略重复运行会把新结果发布到独立子目录。复现算法命令见[公式复现](../optimization/awe-family/paper-reproduction.md)。
 
 ## 离开前
 

@@ -2,20 +2,28 @@
 #include "bpfem/io/NGMeshParser.hpp"
 #include "bpfem/io/PortFaceResolver.hpp"
 #include "bpfem/fem/FEMAssembler.hpp"
+#include "bpfem/fem/MaterialAssignment.hpp"
 #include "bpfem/bc/WavePortBC.hpp"
 #include "bpfem/core/Constants.hpp"
+#include "bpfem/core/Math.hpp"
 #include "bpfem/core/Utilities.hpp"
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
 #include "bpfem/fastsweep/PolynomialPortMomentBuilder.hpp"
+#include "bpfem/post/OutputWriter.hpp"
+#include "bpfem/post/ResultExtractor.hpp"
 #include "bpfem/tfe/TransfiniteElementBuilder.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
+#include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 
@@ -26,6 +34,18 @@ void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+template<class Operation>
+void requireRejected(Operation operation, std::string_view diagnostic, const char* message) {
+    try {
+        operation();
+    } catch (const std::runtime_error& error) {
+        require(std::string_view(error.what()).find(diagnostic) != std::string_view::npos,
+                "Rejection didn't identify the input problem");
+        return;
+    }
+    throw std::runtime_error(message);
 }
 
 // 在临时目录写入最小 AEDT/NGMesh 文本，用来覆盖 Objects(...) 端口路径。
@@ -91,6 +111,519 @@ void testObjectPortResolution() {
     std::filesystem::remove_all(tempDir);
 }
 
+void testUnsupportedRadiationBoundary() {
+    const auto path = std::filesystem::temp_directory_path() / "bpfem_radiation_guard.aedt";
+    const auto write = [&](std::string_view text) {
+        std::ofstream out(path, std::ios::binary);
+        out << text;
+        require(out.good(), "Unable to write the AEDT radiation test input");
+    };
+    const auto parse = [&] { return fem::AEDTParser{}.parse(path); };
+
+    write("$begin '3'\nID=42\nBoundType='Radiation'\nFaces(3, 4)\n$end '3'\n");
+    requireRejected(parse, "Radiation", "An AEDT Radiation face assignment was accepted");
+
+    write("$begin 'BoundarySetup'\r\n  $begin 'Boundaries'\r\n"
+          "    $begin 'Air opening'\r\n      ID=42\r\n      BoundType = 'Radiation'\r\n"
+          "      Objects(1058)\r\n    $end 'Air opening'\r\n"
+          "  $end 'Boundaries'\r\n$end 'BoundarySetup'\r\n");
+    requireRejected(parse, "Air opening", "An AEDT Radiation object assignment was accepted");
+
+    write("$begin '3'\nID=42\nBoundType='Radiation'\nName='Open air'\nFaces(3)\n$end '3'\n");
+    requireRejected(parse, "Open air", "An AEDT Radiation assignment with a Name field was accepted");
+
+    write("$begin 'Report'\n  BoundType='Radiation'\n$end 'Report'\n"
+          "$begin '1'\nID=1\nName='Radiation'\nBoundType='Wave Port'\nFaces(1)\n$end '1'\n"
+          "$begin 'BoundarySetup'\n  $begin 'Boundaries'\n    $begin 'Radiation'\n"
+          "      BoundType='Perfect E'\n      Faces(3)\n    $end 'Radiation'\n"
+          "  $end 'Boundaries'\n$end 'BoundarySetup'\n");
+    require(parse().ports.size() == 1, "A supported boundary with a Radiation label was rejected");
+    std::filesystem::remove(path);
+}
+
+class BoundaryFixture {
+public:
+    BoundaryFixture() {
+        mesh.pointsById = {{1, {0.0, 0.0, 0.0}}, {2, {1.0, 0.0, 0.0}}, {3, {0.0, 1.0, 0.0}},
+                           {4, {0.0, 0.0, 1.0}}, {5, {0.0, 0.0, -1.0}}};
+        mesh.tetrahedra = {{1, 6, {1, 2, 3, 4}}};
+        mesh.facets[1].faceId = 7;
+        mesh.facets[2].faceId = 8;
+        mesh.facets[3].faceId = 9;
+        mesh.facets[4].faceId = 10;
+        mesh.surfaceTriangles = {{1, 1, {1, 2, 3}}, {2, 2, {1, 2, 4}},
+                                 {3, 3, {1, 3, 4}}, {4, 4, {2, 3, 4}}};
+    }
+
+    ~BoundaryFixture() {
+        std::error_code cleanupError;
+        std::filesystem::remove(path_, cleanupError);
+    }
+
+    fem::ProjectDefinition parse(std::string_view text) const {
+        {
+            std::ofstream out(path_, std::ios::binary);
+            out << text;
+            require(out.good(), "Unable to write the AEDT wall fixture");
+        }
+        return fem::AEDTParser{}.parse(path_);
+    }
+
+    fem::FEMAssembler::AffineSystem assemble(fem::ProjectDefinition project, int order) const {
+        fem::PortFaceResolver::resolve(project, mesh);
+        const fem::EdgeTopology topology(mesh, order);
+        const fem::PortModeSolver modes(mesh, topology);
+        const fem::FEMAssembler assembler(mesh, project, topology, modes);
+        return assembler.buildAffineSystem();
+    }
+
+    fem::Mesh mesh;
+
+private:
+    const std::filesystem::path path_ = std::filesystem::temp_directory_path() / "bpfem_wall_fixture.aedt";
+};
+
+void testPerfectHNaturalBoundary() {
+    const BoundaryFixture fixture;
+    const auto pmc = fixture.parse(
+        "$begin 'BoundarySetup'\r\n  $begin 'Boundaries'\r\n"
+        "    $begin 'Magnetic wall'\r\n      ID=42\r\n      BoundType = 'Perfect H'\r\n"
+        "      Faces(7, 8, 9, 10)\r\n    $end 'Magnetic wall'\r\n"
+        "  $end 'Boundaries'\r\n$end 'BoundarySetup'\r\n");
+    for (const int order : {0, 1}) {
+        require(fixture.assemble(pmc, order).constrainedDofs.empty(),
+                "Perfect H exterior faces must be natural boundaries");
+    }
+    const auto mixed = fixture.parse("$begin '3'\nBoundType='Perfect H'\nFaces(7)\n$end '3'\n");
+    const auto affine = fixture.assemble(mixed, 1);
+    const fem::EdgeTopology topology(fixture.mesh, 1);
+    for (const int dof : topology.faceFirstDofsForNodes(1, 2, 3)) {
+        require(dof >= 0 && !affine.constrainedDofs.count(dof),
+                "An order-one Perfect H face trace remained PEC");
+    }
+    require(affine.constrainedDofs.count(topology.edgeZeroDofForNodes(1, 2)) == 1,
+            "A Perfect H face released an edge shared with a PEC wall");
+}
+
+void testUnsupportedAndInvalidWalls() {
+    BoundaryFixture fixture;
+    const auto impedance = [] {
+        return "$begin 'BoundarySetup'\n$begin 'Boundaries'\n$begin 'Loaded wall'\n"
+               "ID=17\nBoundType = 'Impedance'\nFaces(7)\n"
+               "$end 'Loaded wall'\n$end 'Boundaries'\n$end 'BoundarySetup'\n";
+    };
+    requireRejected([&] { fixture.parse(impedance()); }, "Impedance",
+                    "An unsupported AEDT Impedance assignment was accepted");
+    requireRejected([&] { fixture.parse(impedance()); }, "Loaded wall",
+                    "The unsupported boundary diagnostic omitted its name");
+    requireRejected([&] { fixture.parse("$begin '1'\nBoundType='Perfect H'\n$end '1'\n"); },
+                    "Faces", "A Perfect H boundary without a face assignment was accepted");
+    const auto missing = fixture.parse(
+        "$begin '1'\nName='Missing wall'\nBoundType='Perfect H'\nFaces(99)\n$end '1'\n");
+    requireRejected([&] { fixture.assemble(missing, 0); }, "face 99",
+                    "A Perfect H face missing from the mesh was accepted");
+
+    const auto pmc = "$begin '1'\nBoundType='Perfect H'\nFaces(7)\n$end '1'\n";
+    const auto rejectAssembly = [&](std::string_view assignment, std::string_view diagnostic, const char* message) {
+        const auto project = fixture.parse(std::string(pmc) + std::string(assignment));
+        requireRejected([&] { fixture.assemble(project, 0); }, diagnostic, message);
+    };
+    rejectAssembly("$begin '2'\nBoundType='Perfect E'\nFaces(7)\n$end '2'\n", "Perfect E",
+                   "Overlapping Perfect H and Perfect E assignments were accepted");
+    rejectAssembly("$begin '2'\nBoundType='Wave Port'\nFaces(7)\n$end '2'\n", "wave port",
+                   "A Perfect H assignment on a wave port was accepted");
+    rejectAssembly("$begin '2'\nBoundType='Wave Port'\nFaces(8)\n$end '2'\n", "shares an edge",
+                   "A Perfect H face touching a wave port edge was accepted");
+
+    const auto interior = fixture.parse(pmc);
+    fixture.mesh.tetrahedra.push_back({2, 6, {1, 2, 3, 5}});
+    requireRejected([&] { fixture.assemble(interior, 0); }, "exterior",
+                    "An internal Perfect H assignment was accepted");
+}
+
+void testPerfectEAssignments() {
+    BoundaryFixture fixture;
+    const auto wall = "$begin '2'\nBoundType='Perfect E'\nFaces(7)\n$end '2'\n";
+    auto project = fixture.parse(wall);
+    project.explicitPecFaces.push_back(99);
+    requireRejected([&] { fixture.assemble(project, 0); }, "face 99",
+                    "A Perfect E face missing from the retained mesh was accepted");
+
+    project = fixture.parse(std::string(wall) + "$begin '3'\nID=1\nBoundType='Wave Port'\nFaces(7)\n$end '3'\n");
+    requireRejected([&] { fixture.assemble(project, 0); }, "Perfect E",
+                    "A Perfect E assignment on a wave port was silently ignored");
+
+    project.ports.front().faceId = 8;
+    const auto adjacent = fixture.assemble(project, 1);
+    const fem::EdgeTopology topology(fixture.mesh, 1);
+    for (int dof : topology.faceFirstDofsForNodes(1, 2, 4)) {
+        require(!adjacent.constrainedDofs.count(dof), "A shared PEC edge constrained the entire port");
+    }
+    fixture.mesh.surfaceTriangles.front().vertexIds = {4, 1, 2};
+    requireRejected([&] { fixture.assemble(project, 0); }, "Perfect E",
+                    "Two distinct face IDs concealed overlapping PEC and port triangles");
+
+    fixture.mesh.surfaceTriangles.front().vertexIds = {1, 2, 5};
+    requireRejected([&] { fixture.assemble(project, 0); }, "face 7",
+                    "A Perfect E triangle with no adjacent volume element was accepted");
+}
+
+void testVolumeLossTangents() {
+    BoundaryFixture fixture;
+    fixture.mesh.bodies[6].name = "MagneticBlock";
+    fixture.mesh.pointIds = {1, 2, 3, 4, 5};
+    const std::string wall = "$begin '1'\nBoundType='Perfect H'\nFaces(7,8,9,10)\n$end '1'\n";
+    const auto material = [&](const std::string& extra) {
+        return fixture.parse(wall + "$begin 'Materials'\n$begin 'ferrite'\npermittivity='4'\npermeability='2'\n"
+            + extra + "$end 'ferrite'\n$end 'Materials'\n"
+                      "$begin 'Attributes'\nName='MagneticBlock'\nMaterialValue='ferrite'\n$end 'Attributes'\n");
+    };
+    const auto lossless = material("dielectric_loss_tangent='0'\nmagnetic_loss_tangent='0'\n");
+    const auto dielectric = material("dielectric_loss_tangent='0.1'\n");
+    const auto magnetic = material("magnetic_loss_tangent='0.2'\n");
+    const auto lossy = material("dielectric_loss_tangent='0.1'\nmagnetic_loss_tangent='0.2'\n");
+    const fem::EdgeTopology topology(fixture.mesh, 0);
+    const fem::PortModeSolver modes(fixture.mesh, topology);
+    const fem::FEMAssembler reference(fixture.mesh, lossless, topology, modes);
+    const fem::FEMAssembler direct(fixture.mesh, lossy, topology, modes);
+    const auto affine = reference.buildAffineSystem();
+    require(affine.lossless, "Zero loss tangents changed the lossless material domain");
+    require(!fem::FEMAssembler(fixture.mesh, dielectric, topology, modes).buildAffineSystem().lossless,
+            "A nonzero dielectric loss tangent entered the lossless affine path");
+    require(!fem::FEMAssembler(fixture.mesh, magnetic, topology, modes).buildAffineSystem().lossless,
+            "A nonzero magnetic loss tangent entered the lossless affine path");
+
+    constexpr double frequency = 200.0e6;
+    const double k0 = 2 * fem::pi * frequency / fem::c0;
+    std::vector<std::complex<double>> x(topology.edgeCount());
+    x[static_cast<std::size_t>(topology.edgeZeroDofForNodes(1, 2))] = 1.0;
+    const auto kx = affine.K.multiply(x);
+    const auto mx = affine.M.multiply(x);
+    std::vector<std::complex<double>> rhs;
+    const auto actual = direct.assemble(frequency, rhs).multiply(x);
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        const auto expected = kx[i] / std::complex<double>(1, -0.2)
+            - k0 * k0 * std::complex<double>(1, -0.1) * mx[i];
+        require(std::abs(actual[i] - expected) <= 1.e-12 * (1.0 + std::abs(expected)),
+                "The Direct operator does not use the expected complex scalar permeability and permittivity");
+    }
+
+    const auto fieldPath = std::filesystem::temp_directory_path() / "bpfem_magnetic_material_field.vtu";
+    const auto readMagneticField = [&](const fem::ProjectDefinition& project) {
+        fem::OutputWriter::writeVTU(fieldPath, fixture.mesh, project, topology, x, frequency);
+        const std::string text = fem::readTextFile(fieldPath);
+        std::filesystem::remove(fieldPath);
+        const auto samples = [&](const std::string& component) {
+            const auto position = text.find("Name=\"H_" + component + "\"");
+            require(position != std::string::npos, "VTU did not export the magnetic field");
+            const auto begin = text.find('>', position) + 1;
+            const auto end = text.find("</DataArray>", begin);
+            std::istringstream values(text.substr(begin, end - begin));
+            return std::vector<double>(std::istream_iterator<double>(values), std::istream_iterator<double>());
+        };
+        const auto real = samples("real");
+        const auto imag = samples("imag");
+        require(real.size() == imag.size() && !real.empty(), "VTU magnetic field sample count mismatch");
+        std::vector<std::complex<double>> values;
+        for (std::size_t i = 0; i < real.size(); ++i) values.emplace_back(real[i], imag[i]);
+        return values;
+    };
+    const auto field = readMagneticField(lossy);
+    const auto vacuum = readMagneticField(fixture.parse(wall));
+    require(field.size() == vacuum.size(), "VTU materials changed the field geometry");
+    for (std::size_t i = 0; i < field.size(); ++i) {
+        const auto expected = vacuum[i] / std::complex<double>(2.0, -0.4);
+        require(std::abs(field[i] - expected) <= 1.e-12 * (1.0 + std::abs(expected)),
+                "VTU H field did not use the assigned body's complex permeability");
+    }
+}
+
+void testInvalidLossTangentValues() {
+    const BoundaryFixture fixture;
+    const auto reject = [&](const std::string& assignment, std::string_view field) {
+        requireRejected([&] {
+            fixture.parse("$begin 'Materials'\n$begin 'ceramic'\npermittivity='2'\n" + assignment
+                          + "$end 'ceramic'\n$end 'Materials'\n");
+        }, field, "A material with an invalid loss tangent was accepted");
+    };
+    reject("dielectric_loss_tangent='-0.05'\n", "dielectric_loss_tangent");
+    reject("magnetic_loss_tangent='1e999'\n", "magnetic_loss_tangent");
+    reject("magnetic_loss_tangent='0.1W'\n", "magnetic_loss_tangent");
+    reject("dielectric_loss_tangent='pwl(loss,Freq)'\n", "dielectric_loss_tangent");
+}
+
+void testScopedBodyMaterialAssignments() {
+    BoundaryFixture fixture;
+    fixture.mesh.bodies[6].name = "MismatchedMeshBody";
+    const auto scoped = fixture.parse(
+        "$begin 'HFSSModel'\nName='Driven'\n$begin 'Attributes'\n"
+        "Name='AssignedBody'\nMaterialValue='vacuum'\n$end 'Attributes'\n$end 'HFSSModel'\n");
+    requireRejected([&] { fixture.assemble(scoped, 0); }, "MismatchedMeshBody",
+                    "A mesh body without an assignment in the AEDT model was treated as vacuum");
+    fixture.mesh.bodies[6].name = "AssignedBody";
+    require(fixture.assemble(scoped, 0).lossless, "An explicit vacuum assignment was rejected");
+    fixture.mesh.bodies[7].name = "AssignedBody";
+    fixture.mesh.tetrahedra.push_back({2, 7, {1, 2, 3, 5}});
+    requireRejected([&] { fem::verifyBodyMaterialAssignments(fixture.mesh, scoped); }, "Duplicate active mesh body name",
+                    "One assigned object matched two active mesh bodies");
+    fixture.mesh.tetrahedra.pop_back();
+    const auto conflicting = "$begin 'HFSSModel'\nName='Driven'\n"
+        "$begin 'Attributes'\nName='AssignedBody'\nMaterialValue='vacuum'\n$end 'Attributes'\n"
+        "$begin 'Attributes'\nName='AssignedBody'\nMaterialValue='ferrite'\n$end 'Attributes'\n$end 'HFSSModel'\n";
+    requireRejected([&] { fixture.parse(conflicting); }, "AssignedBody",
+                    "Conflicting materials assigned to one AEDT object were silently overwritten");
+    const auto compact = fixture.parse("Frequency='1GHz'\n");
+    require(fixture.assemble(compact, 0).lossless, "The compact fixture's vacuum default was rejected");
+}
+
+void testAedtDesignSelectionAndSweepRange() {
+    const auto path = std::filesystem::temp_directory_path() / "bpfem_design_selection.aedt";
+    {
+        std::ofstream out(path);
+        out << "$begin 'AnsoftProject'\n$begin 'Materials'\n$begin 'ceramic'\n"
+               "permittivity='4'\n$end 'ceramic'\n$end 'Materials'\n"
+               "$begin 'HFSSModel'\nName='OldDesign'\n"
+               "$begin 'Attributes'\nName='Active'\nMaterialValue='vacuum'\n$end 'Attributes'\n"
+               "$begin 'BoundarySetup'\n$begin 'Boundaries'\n$begin 'Old Wall'\n"
+               "BoundType='Radiation'\nFaces(1)\n$end 'Old Wall'\n$end 'Boundaries'\n$end 'BoundarySetup'\n"
+               "$end 'HFSSModel'\n"
+               "$begin 'HFSSModel'\nName='SelectedDesign'\n"
+               "$begin 'Attributes'\nName='Active'\nMaterialValue='ceramic'\n$end 'Attributes'\n"
+               "$begin 'AnalysisSetup'\n$begin 'SolveSetups'\n"
+               "$begin 'FirstSetup'\nFrequency='80GHz'\n$end 'FirstSetup'\n"
+               "$begin 'SelectedSetup'\nFrequency='95GHz'\n$begin 'Sweeps'\n"
+               "$begin 'OldBand'\nRangeStart='80GHz'\nRangeEnd='85GHz'\n$end 'OldBand'\n"
+               "$begin 'SelectedBand'\nRangeStart='90GHz'\nRangeEnd='100GHz'\n$end 'SelectedBand'\n"
+               "$end 'Sweeps'\n$end 'SelectedSetup'\n$end 'SolveSetups'\n$end 'AnalysisSetup'\n"
+               "$end 'HFSSModel'\n$end 'AnsoftProject'\n";
+    }
+    const fem::AEDTParser parser;
+    requireRejected([&] { parser.parse(path); }, "explicit design", "An ambiguous design was selected implicitly");
+    requireRejected([&] { parser.parse(path, "MissingDesign"); }, "MissingDesign", "An absent AEDT design was accepted");
+    const auto project = parser.parse(path, "SelectedDesign");
+    require(project.bodyMaterials.at("Active") == "ceramic" && project.materials.at("ceramic").relativePermittivity == 4.0,
+            "Selecting an AEDT design failed to scope its objects or preserve its material library");
+    const auto range = parser.readSweepRange(path, "SelectedDesign", "SelectedSetup", "SelectedBand");
+    require(range && range->setupFrequencyHz == 95.e9 && range->startHz == 90.e9 && range->endHz == 100.e9,
+            "Paired sweep metadata did not select the requested AEDT design, setup and sweep");
+    requireRejected([&] { parser.readSweepRange(path, "SelectedDesign", "SelectedSetup", "MissingBand"); },
+                    "MissingBand", "A pairing request for a nonexistent sweep was accepted");
+    {
+        std::ofstream compact(path);
+        compact << "Frequency='95GHz'\nRangeStart='90GHz'\nRangeEnd='100GHz'\n";
+    }
+    require(!parser.readSweepRange(path, "SelectedDesign", "SelectedSetup", "SelectedBand"),
+            "A compact input falsely supplied a verified design scope");
+    std::filesystem::remove(path);
+}
+
+void testDuplicateMeshBodyIds() {
+    const auto path = std::filesystem::temp_directory_path() / "bpfem_invalid_body_ids.ngmesh";
+    {
+        std::ofstream out(path);
+        out << "body_id 6 body_name First\nbody_id 6 body_name Second\n";
+    }
+    requireRejected([&] { fem::NGMeshParser{}.parse(path); }, "Duplicate NGMesh body ID 6",
+                    "Two NGMesh objects with the same body ID were silently merged");
+    std::filesystem::remove(path);
+}
+
+fem::Mesh parseMeshFixture(std::string_view extra) {
+    const auto path = std::filesystem::temp_directory_path() / "bpfem_element_check.ngmesh";
+    std::ofstream out(path);
+    out << "body_id 6 body_name vacuum\n"
+           "pid 1 coords 0 0 0\npid 2 coords 1e-7 0 0\n"
+           "pid 3 coords 0 1e-7 0\npid 4 coords 0 0 1e-7\n"
+           "veid 1 body_id 6 nv 4 vert_ids 1 2 3 4 locked 0\n" << extra;
+    out.close();
+    require(out.good(), "Unable to write mesh validation fixture");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } cleanup{path};
+    return fem::NGMeshParser{}.parse(path);
+}
+
+void testMalformedMeshPoints() {
+    requireRejected([] { parseMeshFixture("pid 3 coords 0 2e-7 0\n"); }, "point ID 3",
+                    "A second coordinate record silently replaced a point");
+    requireRejected([] { parseMeshFixture("pid 5 coords 1 2\n"); }, "point ID 5",
+                    "A truncated coordinate was accepted as zero");
+    requireRejected([] { parseMeshFixture("pid 5 coords 0 0 1e400\n"); }, "point ID 5",
+                    "An overflowing coordinate was accepted");
+}
+
+void testInvalidRetainedElements() {
+    requireRejected([] { parseMeshFixture("veid 17 body_id 6 vert_ids 1 2 3 99\n"); },
+                    "tetrahedron 17", "A missing vertex reference was accepted");
+    requireRejected([] { parseMeshFixture("veid 18 body_id 6 vert_ids 1 2 3\n"); },
+                    "tetrahedron 18", "A truncated vertex list was accepted");
+    requireRejected([] { parseMeshFixture("veid 19 body_id 6 vert_ids 1 2 3 1\n"); },
+                    "tetrahedron 19", "A tetrahedron with repeated vertices was accepted");
+    requireRejected([] { parseMeshFixture("pid 5 coords 1e-7 1e-7 0\nveid 20 body_id 6 vert_ids 1 2 3 5\n"); },
+                    "tetrahedron 20", "A coplanar tetrahedron was accepted");
+    requireRejected([] { parseMeshFixture("facet_id 1 face_ids 1\nseid 32 facet_id 1 vert_ids 1 2 98\n"); },
+                    "triangle 32", "A surface triangle with a missing vertex was accepted");
+    requireRejected([] { parseMeshFixture("facet_id 1 face_ids 1\nseid 33 facet_id 1 vert_ids 1 2 1\n"); },
+                    "triangle 33", "A surface triangle with repeated vertices was accepted");
+}
+
+void testBackgroundRemovedBeforeValidation() {
+    const auto mesh = parseMeshFixture("body_id 9 body_name background face_ids 88\n"
+        "facet_id 2 face_ids 88\nseid 6 facet_id 2 vert_ids 1 2 99\n"
+        "veid 7 body_id 9 vert_ids 1 2 3 3\n");
+    require(mesh.tetrahedra.size() == 1 && mesh.tetrahedra.front().id == 1
+            && mesh.surfaceTriangles.empty() && mesh.pointsById.size() == 4,
+            "Background removal invalidated a small but valid retained tetrahedron");
+}
+
+void testTranslatedTetraGradients() {
+    using fem::Vec3;
+    // All errors below are dimensionless. Both shapes are well conditioned.
+    constexpr double tolerance = 128.0 * std::numeric_limits<double>::epsilon();
+    for (double h : {1.0e-6, 1.0e-3, 1.0}) {
+        for (double s : {0.0, 1.0, 10.0, 100.0}) {
+            const std::array<Vec3, 4> right{{{s, s, s}, {s+h, s, s}, {s, s+h, s}, {s, s, s+h}}};
+            const std::array<Vec3, 4> skew{{{s, -s, s}, {s+h, -s+0.1*h, s-0.25*h},
+                                            {s+0.35*h, -s+h, s}, {s, -s+0.25*h, s+1.4*h}}};
+            // At a large offset the represented edge length can differ from h.
+            const double inv = 1.0 / (right[1].x - right[0].x);
+            const std::array<Vec3, 4> exact{{{-inv, -inv, -inv}, {inv, 0, 0}, {0, inv, 0}, {0, 0, inv}}};
+            for (const auto* shape : {&right, &skew}) {
+                std::array<int, 4> order{0, 1, 2, 3};
+                do {
+                    std::array<Vec3, 4> p{};
+                    for (int i = 0; i < 4; ++i) p[i] = (*shape)[order[i]];
+                    const auto g = fem::tetraGradients(p);
+                    Vec3 sum{};
+                    for (int i = 0; i < 4; ++i) {
+                        sum = sum + g[i];
+                        if (shape == &right) {
+                            require(fem::norm(g[i] - exact[order[i]]) <= tolerance * inv,
+                                    "Translated right tetrahedron lost its analytic gradient");
+                        }
+                        // Each linear shape function takes value one at its own vertex and zero elsewhere.
+                        for (int j = 0; j < 4; ++j) {
+                            for (int k = 0; k < j; ++k) {
+                                const double expected = (i == j) - (i == k);
+                                require(std::abs(fem::dot(g[i], p[j] - p[k]) - expected) <= tolerance,
+                                        "Tetrahedron gradient does not reproduce vertex differences");
+                            }
+                        }
+                    }
+                    require(h * fem::norm(sum) <= tolerance, "Tetrahedron gradients do not sum to zero");
+                } while (std::next_permutation(order.begin(), order.end()));
+            }
+        }
+    }
+}
+
+void testTetraGradientDegeneracyThreshold() {
+    for (double height : {0.0, 0.5e-30, 1.0e-30, 2.0e-30, -2.0e-30}) {
+        const std::array<fem::Vec3, 4> p{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, height}}};
+        const auto g = fem::tetraGradients(p);
+        if (std::abs(height) < 1.0e-30) {
+            for (const auto& row : g) require(fem::norm(row) == 0.0, "Degenerate gradient was nonzero");
+        } else {
+            require(std::abs(g[3].z * height - 1.0) <= 128.0 * std::numeric_limits<double>::epsilon(),
+                    "Signed volume or tetrahedron gradient threshold changed");
+        }
+    }
+}
+
+void testInvalidInMemoryMesh() {
+    BoundaryFixture fixture;
+    fixture.mesh.tetrahedra.front().id = 40;
+    fixture.mesh.pointsById[4] = {1, 1, 0};
+    requireRejected([&] { fixture.assemble({}, 0); }, "tetrahedron 40",
+                    "Assembly silently skipped a degenerate in-memory element");
+    // EdgeTopology reads the points too. Isolate the assembler's own cache validation.
+    const fem::ProjectDefinition project;
+    const fem::EdgeTopology topology(fixture.mesh, 0);
+    const fem::PortModeSolver modes(fixture.mesh, topology);
+    fixture.mesh.pointsById.erase(4);
+    requireRejected([&] { fem::FEMAssembler(fixture.mesh, project, topology, modes).buildAffineSystem(); }, "tetrahedron 40",
+                    "Assembly silently skipped an in-memory element with a missing node");
+}
+
+void testDuplicatePortFaces() {
+    fem::Mesh mesh;
+    mesh.pointsById = {{1, {0.0, 0.0, 0.0}}, {2, {1.0, 0.0, 0.0}}, {3, {0.0, 1.0, 0.0}}};
+    mesh.facets[1].faceId = 7;
+    mesh.surfaceTriangles = {{1, 1, {1, 2, 3}}};
+    mesh.bodies[42].hasBounds = true;
+    mesh.bodies[42].boundsMax = {1.0, 1.0, 0.0};
+    mesh.bodies[43] = mesh.bodies[42];
+
+    fem::ProjectDefinition project;
+    project.ports = {{1, 7}, {2, 7}};
+    requireRejected([&] { fem::PortFaceResolver::resolve(project, mesh); }, "face 7",
+                    "Duplicate direct-face ports were accepted");
+
+    project.ports[1].faceId = -1;
+    project.ports[1].objectId = 42;
+    requireRejected([&] { fem::PortFaceResolver::resolve(project, mesh); }, "face 7",
+                    "A sheet port was allowed to alias a direct-face port");
+
+    project.ports[0].faceId = -1;
+    project.ports[0].objectId = 43;
+    project.ports[1].faceId = -1;
+    requireRejected([&] { fem::PortFaceResolver::resolve(project, mesh); }, "face 7",
+                    "Two sheet objects were allowed to resolve to the same face");
+}
+
+void testNamedAndNumberedPortOrdering() {
+    const auto path = std::filesystem::temp_directory_path() / "bpfem_port_names.aedt";
+    {
+        std::ofstream out(path);
+        out << "$begin '1'\nID=7\nBoundType='Wave Port'\nFaces(1)\n$end '1'\n"
+               "$begin 'BoundarySetup'\n  $begin 'Boundaries'\n"
+               "    $begin 'Input A'\n      ID=2\n      BoundType='Wave Port'\n      Faces(2)\n"
+               "    $end 'Input A'\n  $end 'Boundaries'\n$end 'BoundarySetup'\n";
+    }
+    const auto project = fem::AEDTParser{}.parse(path);
+    std::filesystem::remove(path);
+    require(project.ports.size() == 2, "Named or compact port was omitted");
+    require(project.ports[0].id == 2 && project.ports[0].name == "Input A", "Named port mapping was lost");
+    require(project.ports[1].id == 7 && project.ports[1].name == "1", "Compact port mapping was lost");
+}
+
+void testSingleColumnExcitation() {
+    fem::ProjectDefinition project;
+    const auto validate = [&] { fem::ResultExtractor::validatePortExcitation(project); };
+    requireRejected(validate, "first port", "A project without ports was accepted for S11/S21");
+
+    project.ports = {{1, 7}, {2, 8}};
+    requireRejected(validate, "first port", "A project without excitation was accepted");
+
+    project.ports[0].excited = true;
+    requireRejected(validate, "positive", "A zero-power excitation was accepted");
+
+    project.ports[0].excited = false;
+    project.ports[1].excited = true;
+    project.ports[1].magnitudeW = 1.0;
+    requireRejected(validate, "first port", "Exciting only the second port was accepted");
+
+    project.ports[0].excited = true;
+    project.ports[0].magnitudeW = 2.0;
+    requireRejected(validate, "positive", "Multiple positive-power excitations were accepted");
+
+    project.ports[1].excited = false;
+    project.ports[1].magnitudeW = 0.0;
+    project.ports[0].phaseDeg = 90.0;
+    validate();
+
+    project.ports[0].phaseDeg = std::numeric_limits<double>::infinity();
+    requireRejected(validate, "phase", "A non-finite excitation phase was accepted");
+
+    project.ports[0].phaseDeg = 0.0;
+    project.ports[0].magnitudeW = std::numeric_limits<double>::infinity();
+    requireRejected(validate, "positive", "A non-finite excitation power was accepted");
+}
+
 void testDielectricInterfaceAssembly() {
     const auto path = std::filesystem::temp_directory_path() / "bpfem_dielectric_interface.aedt";
     {
@@ -116,13 +649,21 @@ void testDielectricInterfaceAssembly() {
     mesh.bodies[40].name = "Window_1";
     mesh.tetrahedra = {{1, 6, {1, 2, 3, 4}}, {2, 40, {1, 2, 3, 5}}};
     mesh.facets[1].faceId = 10;
-    mesh.facets[2].faceId = 11;
+    mesh.facets[2].faceId = 13;
     mesh.surfaceTriangles = {{1, 1, {1, 2, 3}}, {2, 2, {1, 2, 4}}};
     for (int order : {0, 1}) {
         fem::EdgeTopology topology(mesh, order);
         fem::PortModeSolver modes(mesh, topology);
         fem::FEMAssembler mixed(mesh, project, topology, modes);
         const auto affine = mixed.buildAffineSystem();
+        require(affine.lossless, "Zero electrical conductivity was rejected by the affine assembly");
+        for (const double conductivity : {0.1, -0.1}) {
+            auto conductive = project;
+            conductive.materials.at("ceramic").conductivity = conductivity;
+            const fem::FEMAssembler assembler(mesh, conductive, topology, modes);
+            require(!assembler.buildAffineSystem().lossless,
+                    "Nonzero electrical conductivity was accepted by the lossless affine assembly");
+        }
         const int interior = topology.edgeZeroDofForNodes(1, 3);
         const int exterior = topology.edgeZeroDofForNodes(1, 2);
         require(!affine.constrainedDofs.count(interior), "Material interface was treated as PEC");
@@ -151,6 +692,7 @@ void inspectRealInputs(const std::filesystem::path& aedtPath,
                        const std::filesystem::path& meshPath) {
     fem::ProjectDefinition project = fem::AEDTParser{}.parse(aedtPath);
     const fem::Mesh mesh = fem::NGMeshParser{}.parse(meshPath);
+    fem::verifyBodyMaterialAssignments(mesh, project);
     fem::PortFaceResolver::resolve(project, mesh);
 
     std::cout << "points=" << mesh.pointsById.size()
@@ -165,7 +707,7 @@ void inspectRealInputs(const std::filesystem::path& aedtPath,
     }
 }
 
-// Run on the same parsed inputs and frequencies as the Direct smoke run.
+// Compare the affine model with its own full assembly on the Direct fixture.
 // Keep this opt-in so the small no-argument CTest needs no external cases.
 void inspectPortBaseline(const std::filesystem::path& aedtPath,
                          const std::filesystem::path& meshPath, int modesPerPort) {
@@ -189,7 +731,9 @@ void inspectPortBaseline(const std::filesystem::path& aedtPath,
     }
 
     fem::FEMAssembler assembler(mesh, project, topology, modes);
-    const auto wavePort = std::make_shared<fem::bc::WavePortBC>();
+    // Match the affine sweep convention. Direct/VF use outgoing higher modes,
+    // whose evanescent branch is intentionally unavailable to affineContributions.
+    const auto wavePort = std::make_shared<fem::bc::WavePortBC>(std::vector<fem::PortMode>{}, false);
     assembler.setBoundaryConditions({wavePort});
     const auto affine = assembler.buildAffineSystem();
     const auto ports = Builder::buildPortVectors(affine, affine.K.size());
@@ -296,6 +840,24 @@ int main(int argc, char** argv) {
         return 0;
     }
     testObjectPortResolution();
+    testUnsupportedRadiationBoundary();
+    testDuplicatePortFaces();
+    testNamedAndNumberedPortOrdering();
+    testSingleColumnExcitation();
     testDielectricInterfaceAssembly();
-    return 0;
+    bool passed = true;
+    for (const auto test : {testPerfectHNaturalBoundary, testUnsupportedAndInvalidWalls, testPerfectEAssignments,
+                            testVolumeLossTangents, testInvalidLossTangentValues, testScopedBodyMaterialAssignments,
+                            testAedtDesignSelectionAndSweepRange, testDuplicateMeshBodyIds,
+                            testMalformedMeshPoints, testInvalidRetainedElements,
+                            testBackgroundRemovedBeforeValidation, testInvalidInMemoryMesh,
+                            testTranslatedTetraGradients, testTetraGradientDegeneracyThreshold}) {
+        try {
+            test();
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            passed = false;
+        }
+    }
+    return passed ? 0 : 1;
 }

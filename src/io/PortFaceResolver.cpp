@@ -6,6 +6,7 @@
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 namespace fem {
@@ -154,6 +155,78 @@ void PortFaceResolver::resolve(ProjectDefinition& project, const Mesh& mesh) {
         }
         port.faceId = matches.front();
     }
+
+    std::map<int, int> portIdsByFace;
+    for (const auto& port : project.ports) {
+        const auto [existing, inserted] = portIdsByFace.emplace(port.faceId, port.id);
+        if (!inserted) {
+            throw std::runtime_error("PortFaceResolver: AEDT ports " + std::to_string(existing->second)
+                + " and " + std::to_string(port.id) + " resolve to the same NGMesh face "
+                + std::to_string(port.faceId));
+        }
+    }
+}
+
+std::vector<std::set<int>> PortFaceResolver::adjacentVolumeBodies(
+    const ProjectDefinition& project, const Mesh& mesh) {
+    using Triangle = std::array<int, 3>;
+    struct PortTriangle {
+        std::size_t port;
+        std::vector<int> adjacentBodies;
+    };
+
+    std::vector<std::set<int>> result(project.ports.size());
+    if (result.empty()) return result;
+    std::map<int, std::size_t> portByFace;
+    for (std::size_t index = 0; index < project.ports.size(); ++index) {
+        portByFace.emplace(project.ports[index].faceId, index);
+    }
+    std::map<Triangle, PortTriangle> portTriangles;
+    std::unordered_set<int> portNodes;
+    for (const auto& triangle : mesh.surfaceTriangles) {
+        const auto facet = mesh.facets.find(triangle.facetId);
+        if (facet == mesh.facets.end()) continue;
+        const auto port = portByFace.find(facet->second.faceId);
+        if (port == portByFace.end()) continue;
+        auto key = triangle.vertexIds;
+        std::sort(key.begin(), key.end());
+        const auto [entry, inserted] = portTriangles.emplace(key, PortTriangle{port->second, {}});
+        if (!inserted && entry->second.port != port->second) {
+            throw std::runtime_error("A mesh triangle is shared by different ports");
+        }
+        portNodes.insert(key.begin(), key.end());
+    }
+    constexpr std::array<std::array<std::size_t, 3>, 4> tetFaces{
+        {{{0, 1, 2}}, {{0, 1, 3}}, {{0, 2, 3}}, {{1, 2, 3}}}};
+    for (const auto& tet : mesh.tetrahedra) {
+        if (std::count_if(tet.vertexIds.begin(), tet.vertexIds.end(),
+                [&](int node) { return portNodes.count(node) != 0; }) < 3) continue;
+        for (const auto& face : tetFaces) {
+            Triangle key{tet.vertexIds[face[0]], tet.vertexIds[face[1]], tet.vertexIds[face[2]]};
+            std::sort(key.begin(), key.end());
+            const auto triangle = portTriangles.find(key);
+            if (triangle != portTriangles.end()) triangle->second.adjacentBodies.push_back(tet.bodyId);
+        }
+    }
+    for (const auto& [key, triangle] : portTriangles) {
+        const auto& port = project.ports[triangle.port];
+        const bool lumped = port.parameters.lumpedResistanceOhm.has_value();
+        const auto count = triangle.adjacentBodies.size();
+        if (count == 0 || count > (lumped ? 2 : 1)) {
+            throw std::runtime_error(std::string(lumped ? "Lumped port" : "Wave port") + " AEDT ID "
+                + std::to_string(port.id) + " must have "
+                + (lumped ? "one or two adjacent volume tetrahedra" : "exactly one adjacent volume tetrahedron")
+                + " at each port triangle (node " + std::to_string(key.front()) + ")");
+        }
+        result[triangle.port].insert(triangle.adjacentBodies.begin(), triangle.adjacentBodies.end());
+    }
+    for (std::size_t port = 0; port < result.size(); ++port) {
+        if (result[port].empty()) {
+            throw std::runtime_error("Port AEDT ID " + std::to_string(project.ports[port].id)
+                + " has no material adjacency");
+        }
+    }
+    return result;
 }
 
 }  // namespace fem

@@ -16,9 +16,9 @@
 ## 文档列表
 
 - **`minimum-run.md`**：单频点最小验证命令。
-- **`residual-expectations.md`**：直接求解和 fallback 的残差判断。
+- **`residual-expectations.md`**：线性求解、Taylor 近似、真实残差与 VF 留出检查。
 - **`port-validation.md`**：faceId、端口模式和激励检查。
-- **`s-parameters.md`**：S 参数合理性判断。
+- **`s-parameters.md`**：同网格复数核对、快扫幅值比较和功率检查。
 - **`field-visualization.md`**：VTU 场图检查。
 - **`material-units.md`**：材料和单位一致性。
 - **`failure-signatures.md`**：常见失败现象和优先排查方向。

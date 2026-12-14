@@ -1,5 +1,6 @@
 #include "bpfem/core/Types.hpp"
 
+
 namespace fem {
 
 std::unordered_map<int, std::size_t> Mesh::pointIndex() const {

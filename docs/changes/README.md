@@ -2,6 +2,14 @@
 
 每条记录对应一项可独立审查的变更。文件名为 `YYYY-MM-DD-主题.md`，同一任务的复测直接更新原记录。
 
+- [2026-12-13 BP-FEM 分批整改与验证](2026-12-13-bpfem-review.md)
+- [2026-11-30 数值波端口高阶 TE 端接](2026-11-30-wave-port-termination.md)
+- [2026-11-28 VF 插值扫频](2026-11-28-vector-fitting-sweep.md)
+- [2026-11-26 HFSS 对照整改](2026-11-26-hfss-review-repair.md)
+- [2026-11-25 通用 N 端口 S 矩阵](2026-11-25-n-port-s-matrix.md)
+- [2026-11-25 MGAWE 默认 3 点 × 12 阶](2026-11-25-mgawe-default-order.md)
+- [2026-11-24 端口与出参校验整改](2026-11-24-p1-run-correctness.md)
+- [2026-11-24 BP-FEM 全项目审查](2026-11-24-bpfem-project-audit.md)
 - [2026-11-20 可复现的运行记录与归档](2026-11-20-run-publication.md)
 - [2026-11-20 端口与装配物理基线](2026-11-20-port-assembly-smoke.md)
 

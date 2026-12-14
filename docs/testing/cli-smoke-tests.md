@@ -1,137 +1,33 @@
-# CLI Smoke Test
+# CLI 验证
 
-本文说明命令行程序的最小运行检查。
-
-> 算例配对：主仓库现行 `current.ngmesh` 对应 `IOStructure.aedt`。下文滤波器命令中的网格路径需换为与滤波器工程配套的网格。旧路径、默认选项和历史输出待复核。运行对照时分别指定 `--out`。
-
-## 帮助信息
+下面以 Windows 多配置 Release 构建为例。使用相同源码的 Native 与 oneMKL 两套程序。每个脚本使用独立的新目录，运行后检查退出码。单频及一阶波导示例见[最小运行](../validation/minimum-run.md)。
 
 ```powershell
-.\build\Release\bp_fem_solver.exe --help
+$Exe = 'build_pardiso/Release/bp_fem_solver.exe'
+$Native = 'build/Release/bp_fem_solver.exe'
+$Out = Join-Path $PWD ('tmp/cli-' + [guid]::NewGuid().ToString('N'))
+& $Exe --help
+node scripts/s_matrix_smoke.mjs --solver $Exe --out "$Out/matrix"
+node scripts/true_residual_acceptance_smoke.mjs --solver $Exe --out "$Out/residual"
+node scripts/vector_fitting_smoke.mjs --solver $Exe --native-solver $Native --out "$Out/vf"
+python -B scripts/s_matrix_io_smoke.py -v
 ```
 
-期望结果：
+| 检查 | 关注点 |
+|---|---|
+| [完整矩阵](../../scripts/s_matrix_smoke.mjs) | 单端口、双端口、四端口列数，默认与显式矩阵，旧输出兼容、配对、选场、参考面与非法组合 |
+| [真实残差](../../scripts/true_residual_acceptance_smoke.mjs) | 近展开点和远端，超差状态与结果保留，设定阶数与退出行为 |
+| [VF](../../scripts/vector_fitting_smoke.mjs) | oneMKL 上对照小波导 Direct，检查预算、盲测、斜率和输出绑定。Native 验证缺少拟合能力时的处理。 |
+| [矩阵文件](../../scripts/s_matrix_io_smoke.py) | 比较和归档使用的身份、行列与内容校验 |
 
-- 程序成功退出。
-- 用法文本包含 `--aedt`、`--mesh`、`--out`、`--max-sweep-points`、`--max-iterations`、`--tolerance`、`--basis-order`、`--field-output-order`、`--write-all-fields`、`--sweep`、`--alps-order`、弃用别名 `--alps-krylov-order`、`--port-method`（`numerical|analytic|tfe`）与 `--tfe-modes-per-port`。
+## 端口、ALPS 和场
 
-## 单频点求解
+按[端口与装配](port-assembly-smoke.md)检查数值单模与 TFE 数值多模。解析 TE10 需要矩形截面，几何与方向测试见 [apm_winding_smoke.mjs](../../scripts/apm_winding_smoke.mjs)。非矩形端口的解析方式应被拒绝。高阶端口本征求解异常见[失败特征](../validation/failure-signatures.md)。
 
 ```powershell
-.\build\Release\bp_fem_solver.exe --aedt wg_bp_filter.aedt --mesh current.ngmesh --out result --max-sweep-points 1
+$W = 'tests/fixtures/rectangular-waveguide'
+& $Exe --aedt "$W/waveguide.aedt" --mesh "$W/waveguide.ngmesh" --out "$Out/alps" --sweep alps --alps-order 6 --sweep-points 5 --linear-solver direct --no-write-all-fields
+& $Exe --aedt "$W/waveguide.aedt" --mesh "$W/waveguide.ngmesh" --out "$Out/field" --sweep direct --s-output legacy --sweep-points 1 --linear-solver direct --basis-order 1 --field-output-order 1
 ```
 
-期望结果：
-
-- 工程和网格被正确导入。
-- 日志显示完成一个频点求解。
-- 日志显示 `Nedelec basis order: 0`。
-- 日志显示 `Local basis functions per tetrahedron: 6`。
-- 写出 `result/result_DIRECT/s_parameters.csv`。
-- 开启场输出时写出 `result/result_DIRECT/field_last.vtu`。
-
-## 一阶层次棱元烟测
-
-```powershell
-.\build\Release\bp_fem_solver.exe --aedt wg_bp_filter.aedt --mesh current.ngmesh --out result --max-sweep-points 1 --basis-order 1
-```
-
-期望结果：
-
-- 程序成功退出。
-- 日志显示 `Nedelec basis order: 1`。
-- 日志显示 `Field output order: 2`（一阶基函数下默认 p_out=2）。
-- 日志显示 `Local basis functions per tetrahedron: 20`。
-- 日志显示端口模式 DOF 数量大于零阶路径，以确认一阶端口边 DOF 和端口面 DOF 参与投影。
-- 写出 `result/result_DIRECT/s_parameters.csv`。
-- 写出 `result/result_DIRECT/field_last.vtu`，VTU 体积比零阶路径明显增大（每四面体 10 节点）。
-- 在通带频点上检查 `|S11|² + |S21|² ≤ 1 + ε`（无源情形下能量守恒，ε ≈ 1e-3 数值误差量级）。
-
-## 高阶可视化烟测
-
-```powershell
-.\build\Release\bp_fem_solver.exe --aedt wg_bp_filter.aedt --mesh current.ngmesh --out result --max-sweep-points 1 --basis-order 1 --field-output-order 3
-```
-
-期望结果：
-
-- 程序成功退出。
-- 日志显示 `Field output order: 3`。
-- 写出的 VTU 体积约为 p_out=2 的 2×（每四面体 20 节点：4 顶点 + 12 边内点 + 4 面心）。
-- 写出的 `s_parameters.csv` 与 p_out=2 的相同（`--field-output-order` 不影响求解结果）。
-- 在 ParaView (≥ 5.5) 打开后，cell 类型应被识别为 *VTK_LAGRANGE_TETRAHEDRON*，按 p=3 多项式渲染。
-- VTU 中 `PointData` 应仅包含 `E_real / E_imag / H_real / H_imag` 四个矢量数组，不再有模值或 PEC 切向标量。
-
-## ALPS 快速扫频烟测
-
-```powershell
-.\build\Release\bp_fem_solver.exe --basis-order 1 --max-sweep-points 5 --sweep alps --alps-order 12 --no-write-all-fields --out result
-```
-
-期望结果：
-
-- 程序成功退出。
-- 日志显示 `ALPS expansion frequency: <band-center> GHz`。
-- 日志显示 `ALPS ROM dimension:` 数值（默认 q=30、Np=2 时通常为 60，可能因去冗（deflation）略小）。
-- 离线阶段（`buildOffline`）耗时占主导，在线阶段 `evaluate` 极快（单点亚秒）。
-- 写出 `result/result_ALPS/s_parameters.csv`、`result/result_ALPS/diagnostics.json` 和 `result/result_ALPS/field_last.vtu`；ALPS 只重构最后一个频点的场，不逐频点写 `field_*.vtu`。
-- 同等参数下 `--sweep alps` 与 `--sweep direct` 在每个频点的 |S| 偏差应远小于 0.01 dB（实际通常 < 1e-10）。
-
-如果材料含 σ > 0 的导率，会立即抛错并提示改用 `--sweep direct`。这是 MVP 阶段的 lossless 限定，详见 `../optimization/alps-sweep/plan.md` §7。
-
-## TFE（超限元，多模端口）烟测
-
-```powershell
-.\build\Release\bp_fem_solver.exe --basis-order 1 --max-sweep-points 5 --port-method tfe --tfe-modes-per-port 5 --no-write-all-fields --out result
-```
-
-期望结果：
-
-- 程序成功退出。
-- 日志显示 `Port-mode method: transfinite (TFE numerical eigenmodes, 5 modes/port)`。
-- 日志显示每个端口的 `rectangular dimensions (informational): a=… mm, b=… mm` 与 `TFE retained modes: 5`。
-- 写出的 `s_parameters.csv` 与 `--port-method numerical` 在 TE10 主模主导频段偏差通常 < 0.1 dB；S11 deep nulls 和接近 TE20 截止的频段（41.6 GHz）可能偏差 ~ 0.5 dB（多模 TFE 物理上更准）。
-- `--tfe-modes-per-port 1` 时 S 参数与 `--port-method numerical`（默认）等价到机器精度，二者共用同一二维 H(curl) 本征求解。
-- 与 `--sweep alps` 组合使用时（`--port-method tfe --sweep alps --alps-order 12`），ALPS 自动按 (face, mode) 展开虚拟端口，扫频结果与 `--sweep direct` 一致到 ~1e-11。
-
-非矩形截面端口同样可用：TFE 的 `rectangular detection` 仅作信息日志，本征求解器直接吃端口面三角网。
-
-## NPM（数值端口模，默认）烟测
-
-```powershell
-.\build\Release\bp_fem_solver.exe --basis-order 1 --max-sweep-points 5 --no-write-all-fields --out result
-```
-
-期望结果：
-
-- 程序成功退出。等价命令 `--port-method numerical`。
-- 日志显示 `Port-mode method: numerical (2D H(curl) port eigensolve, dominant mode)`。
-- 日志显示每个端口 `numerical mode: k_c^2=… (k_c=… rad/m)`，矩形端口下 $k_c\approx\pi/a$。
-- 写出的 `s_parameters.csv` 与 `--port-method tfe --tfe-modes-per-port 1` 字节级等价。
-- 与 `--port-method analytic` 在 TE10 主导频段偏差 ~ 1e-4 dB（端口网格对解析形状的几何拟合误差，物理上 NPM 更准）。
-- 在通带频点上 `|S11|² + |S21|² ≤ 1 + ε`，ε ≈ 1e-3。
-
-如果端口本征求解 fatal `LAPACKE_dsygv info > N`，参考 `../validation/failure-signatures.md` 中
-"端口本征求解 fatal `LAPACKE_dsygv info > N`" 一节排查面基函数线性独立性与端口求积阶。
-
-## APM（解析端口模，闭式 TE10 参考）烟测
-
-```powershell
-.\build\Release\bp_fem_solver.exe --basis-order 1 --max-sweep-points 5 --port-method analytic --no-write-all-fields --out result
-```
-
-期望结果：
-
-- 程序成功退出。
-- 日志显示 `Port-mode method: analytic (TE10 closed-form, rectangular only)`。
-- 日志显示每个端口的 `rectangular dimensions: a=… mm, b=… mm`。
-- 写出的 `s_parameters.csv` 与默认 `--port-method numerical` 在通带 / 阻带平坦区域偏差通常 < 0.01 dB（端口网格几何拟合误差量级）。
-- 在通带频点上 `|S11|² + |S21|² ≤ 1 + ε`，ε ~ 1e-2。
-- 非矩形端口面会立即抛错：`face N is not a recognizable rectangular port`；遇此情况请改用默认 `--port-method numerical` 或 `--port-method tfe`。
-
-## 失败时优先检查
-
-- 输入文件路径是否存在。
-- 构建配置是否与命令路径一致。
-- MKL 是否被正确找到或是否已 fallback。
-- 求解残差是否过高。
+ALPS 检查 `result_ALPS/s_parameters.csv` 的五个频点、首端口入射的 S11/S21、展开点与诊断。Padé 阶数不能用来直接推定公共 ROM 的维数。场例检查 `result_DIRECT/field_last.vtu` 和复数 CSV。对照相同基阶、频点下的默认场输出，改变场采样阶数不应改变求解结果。若要验证三阶采样，需用 `-DBPFEM_OUTPUT_PARAVIEW=ON` 构建后再传 `--field-output-order 3`。

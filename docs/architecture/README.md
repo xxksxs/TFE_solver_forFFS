@@ -1,27 +1,11 @@
 # 架构文档索引
 
-本目录将工程架构说明拆分为多个专题文档。Phase 1 接口化（见
-`../optimization/strategy-interfaces/plan.md`）后，运行时分发全部走工厂 +
-抽象接口；架构文档已同步反映这一点。
+从一个输入文件追到最终散射矩阵，按下列顺序阅读。
 
-## 阅读顺序
+1. [模块布局](module-layout.md)列出构建目标、源文件清单和运行入口。
+2. [依赖方向](dependency-direction.md)说明模型所有权、策略注入、缓存与发布边界。
+3. [求解器选择](solver-selection.md)区分扫频策略、线性求解后端和预条件器。
+4. [数学过程与源码](algorithm-map.md)按算法列出公式、实现符号、共用步骤及复核入口。
+5. [风险点](risk-points.md)列出修改端口、自由度与异常路径时需保持的约定。
 
-1. **模块布局**：`module-layout.md`，理解静态库 / 可执行 / 源码目录。
-2. **依赖方向**：`dependency-direction.md`，含"加新策略最小改动集"。
-3. **求解器选择**：`solver-selection.md`，含 CLI 路由表与 CMake 构建标志。
-4. **风险点**：`risk-points.md`，跨模块耦合不变量。
-
-## 文档列表
-
-- **`module-layout.md`**：顶层目标、模块职责、`bc` / `sweep` / `factory` 的位置。
-- **`dependency-direction.md`**：依赖方向、设计原则、加新条目的最小改动清单。
-- **`solver-selection.md`**：CLI 路由 (`--linear-solver`、`--precon`、`--sweep`)、
-  CMake `BPFEM_USE_MKL` 行为、`SolveResult` 契约。
-- **`risk-points.md`**：端口模式 / Dirichlet / 单位 / 场重构 / 求解器路径不变量。
-
-## 与其它文档的关系
-
-- 设计意图与 PR 拆分：`../optimization/strategy-interfaces/plan.md`
-- 接口契约（参数、调用顺序、错误模型）：`../optimization/strategy-interfaces/api.md`
-- 加新策略示例：`../optimization/strategy-interfaces/example.md`
-- 任务模板：`../task-splitting/strategy-interfaces-step{1..5}-*.md`
+[工程参考](../engineering-reference.md)记录 CLI、输出和比较口径。[接口化早期设计](../optimization/strategy-interfaces/plan.md)与[早期扩展示例](../optimization/strategy-interfaces/example.md)保留迁移背景。现有调用关系以本目录和当前源码为准。

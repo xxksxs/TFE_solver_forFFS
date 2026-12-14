@@ -118,7 +118,7 @@ function runCase({ name, aedt, mesh, method, frequencyHz, analyticCutoffs,
     }
 
     const runRoot = path.join(out, name);
-    const cli = ["--aedt", aedt, "--mesh", mesh, "--sweep", "direct", "--basis-order", "0",
+    const cli = ["--aedt", aedt, "--mesh", mesh, "--sweep", "direct", "--s-output", "legacy", "--basis-order", "0",
       "--port-method", method, "--tfe-modes-per-port", String(modesPerPort),
       "--linear-solver", settings.linearSolver, "--tolerance", String(settings.linearResidualTolerance),
       "--max-sweep-points", String(frequencyHz.length), "--no-write-all-fields", "--out", runRoot];

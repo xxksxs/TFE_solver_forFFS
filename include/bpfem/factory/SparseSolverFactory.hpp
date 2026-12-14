@@ -1,6 +1,6 @@
 #pragma once
 
-#include "bpfem/app/Application.hpp"   // Options, LinearSolverKind
+#include "bpfem/core/SimulationConfig.hpp"   // Options, LinearSolverKind
 #include "bpfem/linalg/ISparseSolver.hpp"
 
 #include <memory>
@@ -24,4 +24,3 @@ namespace fem::factory {
 std::unique_ptr<linalg::ISparseSolver> makeSparseSolver(const Options& options);
 
 }  // namespace fem::factory
-

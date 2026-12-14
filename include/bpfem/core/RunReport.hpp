@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -36,11 +37,46 @@ struct FrequencyStat {
     double s21Db = 0.0;
 };
 
+struct SMatrixPortReport {
+    int aedtPortId;
+    std::string name;
+    int faceId;
+    double cutoffHz;
+    std::optional<double> lumpedResistanceOhm;
+    bool polarityAligned = false;
+    double deembedDistanceMeters = 0.0;
+    std::optional<double> targetReferenceOhm;
+};
+
+struct MatrixFieldReport {
+    int incidentChannel;
+    double frequencyHz;
+    std::string relativePath;
+};
+
+struct InputPortLine {
+    int startEdgeId;
+    int endEdgeId;
+    Vec3 startMeters;
+    Vec3 endMeters;
+};
+
+struct InputPairingReport {
+    std::string manifestSha256;
+    std::string design;
+    std::string variation;
+    std::string setup;
+    std::string sweep;
+    double startHz;
+    double endHz;
+    std::map<int, InputPortLine> portLines;
+};
+
 // Aggregate run report. Built incrementally over the run, then dumped to
 // `<outDir>/run.json` near the end. Kept hand-written (no third-party JSON
 // dep) -- the format is small enough.
 struct RunReport {
-    int schema = 2;
+    int schema = 3;
     std::string status = "fatal";
     std::string solverVersion;
     std::string buildString;
@@ -56,7 +92,19 @@ struct RunReport {
     std::string outputDirectory;
     std::string aedtSha256;
     std::string meshSha256;
+    std::optional<InputPairingReport> inputPairing;
     std::string executableSha256;
+    std::string sParametersSha256;
+    std::string sMatrixSha256;
+    std::string sMatrixPortsSha256;
+    std::string sMatrixCalibratedSha256;
+    std::string vfTrainingMatrixSha256;
+    std::string vfValidationMatrixSha256;
+    std::string vfProbeMatrixSha256;
+    std::string vfDiagnosticsSha256;
+    std::vector<std::pair<std::string, std::string>> vfExperimentHashes;
+    std::vector<SMatrixPortReport> sMatrixPorts;
+    std::vector<MatrixFieldReport> matrixFields;
     int mklMaxThreads = 0;
     int mklPardisoMaxThreads = 0;
     std::string ompNumThreads;
@@ -94,7 +142,16 @@ struct RunReport {
 // RunEnvironment plus the parsed Options. Does not touch phases / sweep.
 void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, const Options& options);
 void captureRunInputs(RunReport& report, const Options& options, const char* executable);
+void captureInputPairing(RunReport& report, const Options& options);
+void captureCalibratedMatrixRunOutput(RunReport& report, const std::filesystem::path& matrix);
+void captureVfRunOutputs(RunReport& report, const std::filesystem::path& directory, bool hasValidation,
+                         const std::string& diagnosticMode);
 void verifyRunInputs(const RunReport& report, const Options& options);
+void captureRunOutputs(RunReport& report, const std::filesystem::path& sParameters);
+void captureMatrixRunOutputs(RunReport& report, const std::filesystem::path& matrix,
+                             const std::filesystem::path& portTable);
+bool writeSMatrixPortTable(const std::filesystem::path& path,
+                           const std::vector<SMatrixPortReport>& ports);
 
 // Write the report to disk. Returns true on success. Hand-rolled JSON; no
 // schema validation.

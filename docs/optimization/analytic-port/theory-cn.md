@@ -1,4 +1,4 @@
-# 超限元端口建模 (Transfinite Element, TFE)
+# 解析端口模 (Analytic Port Mode, APM)
 
 ## 1. 背景与动机
 
@@ -11,7 +11,7 @@ n × E_t = 0                                 在 ∂Γ_p
 
 这一路径由 `PortModeSolver` 实现，对**任意**端口截面均适用，但要做一次小规模 LAPACK 广义本征求解 + 后续的 mass 投影。在 BP filter 基准上：每端口约 1100 dofs，对 LAPACKE_dsygv 一次开销 ~1 s，共两端口 ~2 s。
 
-**TFE 的核心思想**：当端口截面是规则几何（矩形 / 圆 / 同轴）时，端口模可写成解析形式，直接代入投影即可，**无需求本征值**。这在大规模问题（端口面 dof 数 > 10⁴）或扫频 + h 自适应（端口拓扑频繁变化）场景下能省下显著时间。
+规则截面可以使用解析模并直接投影到端口面的有限元空间。APM 的截止值和入射模由解析表达式给出。现行 TFE 工程入口使用端口面数值本征模，详见 [TFE 专题](../transfinite-element/README.md)。
 
 本 MVP 仅实现**矩形波导 + TE10 主模**，因为 BP filter 例题正是这种几何，物理可与 NPM 直接对照验证。
 
@@ -47,19 +47,19 @@ k_c² = (π / a)²
 
 ## 3. 端口几何探测
 
-每个端口面的 (`origin`, `axisU`, `axisV`, `normal`, `a`, `b`) 由 `TransfinitePortBuilder::detectRectangular(faceId)` 自动估计：
+每个端口面的 (`origin`, `axisU`, `axisV`, `normal`, `a`, `b`) 由 `AnalyticPortBuilder::detectRectangular(faceId)` 自动估计。
 
 1. 收集 `faceId` 上所有 surface triangles。
-2. 累积面元法向（外积加权）→ `normal`。
+2. 对三角形外积确定同向符号，再按面积累计 `normal`。
 3. 顶点投影到端口平面，做平面内 PCA：协方差矩阵的两个特征向量给出主轴。
 4. 沿主轴的 bounding box 给出 `a`（长）、`b`（短）。
 5. `axisU` 取长边方向，`axisV` 取短边方向，使 TE10 的 E 沿 `v̂`。
 
-这一探测对**严格矩形**的端口面是无误差的；对略偏的端口（曲面或几何变形）会产生 PCA 拟合残差，进而影响 TFE 端口模的形状。
+几何拟合会影响解析模的形状和截止值。当前矩形识别使用投影包围盒，审查中的剪切平行四边形也可能被接受。
 
 ## 4. 离散与 FE 投影
 
-NPM 路径里端口模通过本征求解直接得到 FE 空间的 dof：`dofs^T M dofs = 1`，并把 `couplingWeights = M·dofs` 喂给 `FEMAssembler` / `ResultExtractor`。TFE 路径要让外部模块感知不到差异，必须输出**相同形状的 PortMode 结构体**。
+NPM 的离散本征向量以 `dofs^T M dofs = 1` 归一化。NPM 和 APM 都通过 `PortMode` 将 `couplingWeights = M·dofs` 提供给 `FEMAssembler` 和 `ResultExtractor`。
 
 具体步骤（与 NPM 严格对应）：
 
@@ -96,21 +96,15 @@ PortMode = {
 };
 ```
 
-`FEMAssembler::applyWavePorts`、`ResultExtractor::portProjection`、`poyntingPowerIntegral` 三处都不感知端口模式的来源——TFE 把数据塞进 `PortModeSolver` 的 cache 后，整个下游管线照常运行。
+APM 通过 `PortModeSolver` 的缓存给 `FEMAssembler::applyWavePorts`、`ResultExtractor::portProjection` 和 `poyntingPowerIntegral` 提供端口模。
 
-## 6. 与 NPM 的物理等价性
+## 6. 与 NPM 的对照
 
-理论上：当端口截面**严格矩形**且网格在端口面上能精确表达解析 TE10 时，TFE 与 NPM 给出**相同**的 `couplingWeights`（仅相差一个全局相位/符号，由 mass-Cholesky 与本征求解的归一化约定决定）。
+理想矩形的两条路径对应同一连续 TE10 模。给定有限网格，NPM 求离散本征模，APM 求解析 TE10 的 L2 投影。对照复数 S 参数时需要统一端口模的全局相位或符号。
 
-实际：
+早期实现的 BP filter 历史对照如下。
 
-- 网格离散（边数有限）让 NPM 求得的本征模在 FE 空间内是 `e_t^analytic` 的 L2 最佳近似（带离散误差）。
-- TFE 直接给出 `e_t^analytic` 的同种 L2 最佳近似。
-- 两者在严格矩形几何下等价；非矩形几何下 NPM 跟踪实际几何，TFE 受 PCA 拟合限制。
-
-实测对照（BP filter，5 个频点）：
-
-| 频点 | NPM S21_dB | TFE S21_dB | 偏差 |
+| 频点 | NPM S21_dB | APM S21_dB | 偏差 |
 |---|---|---|---|
 | 40.0 GHz | -10.910 | -10.900 | 0.010 |
 | 40.75 GHz | -0.000160 | -0.000325 | < 0.001 |
@@ -118,22 +112,22 @@ PortMode = {
 | 42.25 GHz | -12.636 | -12.653 | 0.017 |
 | 43.0 GHz | -29.32 | -29.34 | 0.02 |
 
-S11 在 deep nulls（如 40.75 GHz S11 ≈ -44 dB）上 TFE 与 NPM 偏差可达 3 dB，这是端口模"形状"在反射极深点的极端敏感性，TFE 的 PCA 矩形拟合会在这里放大几何误差。
+该历史工况在 40.75 GHz 附近的深零点记录到约 3 dB 的 S11 差异。此处适合同时查看复数绝对差和对数幅值差。
 
-## 7. 性能
+## 7. 历史性能记录与扩展方向
 
 - **NPM**：每端口约 1 s（LAPACK 广义本征 + mass 投影），两端口 ~2 s 一次。
-- **TFE**：端口几何探测 < 1 ms，mass 装配 + Cholesky ~50 ms，总耗时与 NPM 相同量级。MVP 阶段未见明显加速；但当 NPM 求本征因为高阶 hierarchical 让端口面 dof 增长到 10⁴ 时，TFE 的 Cholesky 仍是 O(n³) 但常数更小（无本征求解），并且天然支持多模、多端口快速重建（仅改 `(a, b, mode index)`）。
+- **APM** 的历史记录为几何探测小于 1 ms，端口质量矩阵装配和 Cholesky 约 50 ms。大端口的耗时和多模扩展尚待实测。
 
 主要价值不在 BP filter 这种小算例，而在以下场景：
 
 - **大端口面**：端口面网格几何加密 / 高阶基函数让 NPM 端口面 dof 数到 5×10⁴ 以上，本征求解 LAPACK 单线程 O(n³) 开销超过 100 s。
-- **多模端口**：NPM 取前 N 个本征模；TFE 直接生成 TE_mn / TM_mn 各阶解析模。
+- 支持更多解析模需要逐一实现 TE_mn、TM_mn 的形状、截止值及模态组合。
 - **几何参数化扫描**：端口尺寸 (a, b) 改变只需重新评估解析公式；NPM 必须重新装配 + 求本征。
 
 ## 8. 适用范围与限制
 
-| 场景 | TFE | NPM |
+| 场景 | APM | NPM |
 |------|-----|-----|
 | 矩形波导主模 | ✓（MVP） | ✓ |
 | 矩形波导高阶模 | 计划中 | ✓ |
@@ -142,22 +136,22 @@ S11 在 deep nulls（如 40.75 GHz S11 ≈ -44 dB）上 TFE 与 NPM 偏差可达
 | Floquet 周期端口 | ✗ | 计划中 |
 | 端口几何明显非矩形 | 拟合误差大 | 受网格影响 |
 | 工程容差 0.05 dB 通带验证 | ✓ | ✓ |
-| S11 < -40 dB deep nulls | 偏差 ~ 1 ~ 3 dB | 准确 |
+| BP filter 历史深零点 | 与 NPM 差约 1–3 dB | 对照路径 |
 
 ## 9. CLI 与代码入口
 
 ```
---port-method numerical|tfe       # 默认 numerical（保持与历史行为一致）
+--port-method numerical|analytic
 ```
 
 代码：
 
 | 角色 | 文件 |
 |------|------|
-| 公共类型 | `include/bpfem/tfe/TransfinitePortBuilder.hpp` |
-| 实现 | `src/tfe/TransfinitePortBuilder.cpp` |
+| 公共类型 | `include/bpfem/apm/AnalyticPortBuilder.hpp` |
+| 实现 | `src/apm/AnalyticPortBuilder.cpp` |
 | 注入接口 | `PortModeSolver::setPrecomputed(faceId, PortMode)` |
-| 应用层分流 | `src/app/Application.cpp`（按 `Options::portMethod` 调用 TFE，再让 `PortModeSolver` 走 cache-first） |
+| 应用层分流 | `src/app/Application.cpp`（`PortMethod::Analytic` 路径构建解析模并填入缓存） |
 
 ## 10. 待办
 
@@ -172,4 +166,4 @@ S11 在 deep nulls（如 40.75 GHz S11 ≈ -44 dB）上 TFE 与 NPM 偏差可达
 
 ## 11. 与 ALPS 的关系
 
-ALPS 模块（`fem::sweep::AlpsSweep`）依赖 `FEMAssembler::buildAffineSystem` 给出 `(K, M, m_p, k_c²)`。TFE 替换的是 `m_p` 和 `k_c²` 的来源，**不影响** ALPS 的下游逻辑。`--port-method tfe --sweep alps` 同时启用是合法组合。
+ALPS 使用 `FEMAssembler::buildAffineSystem` 给出的 `(K, M, m_p, k_c²)`。`--port-method analytic --sweep alps` 可使用 APM 提供的耦合向量和截止值。展开点仍须满足 ALPS 的传播模约束。

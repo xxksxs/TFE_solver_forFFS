@@ -25,10 +25,10 @@ PEC 零 Dirichlet 约束通过 DOF mask 批量施加。`FEMAssembler` 应先收�
 再调用 `SparseMatrix::imposeZeroDirichlet` 设置对角项。矩阵内部只存储对称上三角 CSR，因此修改 PEC 或约束逻辑时应检查：
 
 - 被约束的边集合是否正确。
-- 端口边是否被排除。
+- 端口内部迹是否保留。与外壁共边的自由度仍可能受约束。
 - RHS 是否在约束 DOF 上保持为 0。
 - 上三角半存储中的对应列项是否被一次性清除。
-- 修改端口集合 / 表面三角形 / faceId 解析后必须把 `constrainedDofsCached_` 与 `elementCacheBuilt_` 重置，否则后续频点会复用过期约束。
+- 端口集合、表面三角形或面映射变化后重新构造模型，避免使用旧拓扑、约束与单元缓存。
 
 ## 对称装配双计数
 
@@ -44,22 +44,13 @@ PEC 零 Dirichlet 约束通过 DOF mask 批量施加。`FEMAssembler` 应先收�
 
 VTU 输出来自边自由度重构，不是节点标量未知量。修改输出时必须理解边元场的重构方式。
 
-## 求解器路径
+## 边界条件和求解器
 
-MKL 直接求解和 BiCGSTAB fallback 两条路径都应保持可构建。Phase 1 之后唯一
-允许出现 `BPFEM_USE_MKL` 求解器分支的文件是
-`src/factory/SparseSolverFactory.cpp`；其它代码通过 `ISparseSolver*` 接口
-访问。新增求解器后端不要在其它文件加 `#ifdef BPFEM_USE_MKL`。
+- [ModelBuilder](../../src/app/ModelBuilder.cpp) 注册边界。Direct 与 VF 使用无激励高次模的出射条件。仿射路径使用自己的高次模约定。两种端接在截止以下存在差异，比较前须确认端口条件相同。
+- [SparseSolverFactory](../../src/factory/SparseSolverFactory.cpp) 选择后端。后端、特征求解和 VF 拟合各有编译条件，不能凭一处宏判断所有能力都可用。
+- ALPS 离线建模也使用调用方的求解器。分解会话绑定具体算子和求解器，矩阵值改变后重新数值分解。相同稀疏结构只支持复用符号分析。
+- 投影、正交化和端口观测使用的转置约定各自独立。WCAWE 正交使用共轭内积，投影使用普通转置。核对方式见[算法映射](algorithm-map.md)。
 
-## 边界条件分发
+## 结果身份
 
-`FEMAssembler` 的 `assemble` / `sparsityPattern` / `buildAffineSystem` 都通过
-注册的 `IBoundaryCondition` 列表分发。不要把新边界条件硬编码进 FEMAssembler，
-应该新建 `bc/` 下的类。详见 `../optimization/strategy-interfaces/example.md`。
-
-## 扫频与求解器解耦
-
-`ISweepStrategy` 实现可以使用 `SweepContext::solver`（DirectSweep 这样做）或
-内部建一个直接求解器（AlpsSweep 这样做，因为 ALPS 的 offline 因式分解需要
-独立生命周期）。两条路径不要混用——sweep 内部的求解器不要把状态泄漏到
-ctx.solver。
+检查 `run.json`、实际输出文件和端口映射的绑定。输出失败后检查本轮退出码和日志，不能用上一次的结果目录判断本轮成功。

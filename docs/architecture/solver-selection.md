@@ -1,91 +1,27 @@
-# 求解器选择
+# 线性求解器、预条件与扫频策略
 
-本文说明应用层如何选择线性求解器、预条件和扫频策略。Phase 1 接口化后，
-应用层通过工厂分发。构建宏也用于条件编译求解器后端。
+`--sweep` 决定在哪些频率建立全阶系统以及如何求响应。`--linear-solver` 决定如何解每个线性系统。因此 `--sweep direct` 也可以配合迭代后端，`--linear-solver direct` 则明确要求 PARDISO。
 
-## 选择逻辑
+## 后端路由
 
-### 线性求解器（`--linear-solver`）
+[makeSparseSolver](../../src/factory/SparseSolverFactory.cpp) 读取 [Options](../../include/bpfem/core/SimulationConfig.hpp)。使用实际构建特性和 `run.json` 中的后端信息核对一次运行。
 
-- **`auto`**（默认）：`BPFEM_USE_MKL` 已定义时返回 `PardisoBackend`，否则返回
-  `BiCGStabBackend`。这条路径与 Phase 1 之前的编译期选择字节级一致。
-- **`direct`**：始终返回 `PardisoBackend`。若构建时 `BPFEM_USE_MKL=OFF`，
-  在 `solve()` 调用时抛出 runtime_error，提示重新构建或回退到 bicgstab。
-- **`bicgstab`**：始终返回 `BiCGStabBackend`，即使有 MKL。
-- **`gmres`**：复数 GMRES，默认重启长度 30，用 `--gmres-restart` 调整。
-- **`mumps`**：可选复数直接后端。需使用 `-DBPFEM_USE_MUMPS=ON` 配置，支持 `--mumps-mode incore|ooc|blr`。
-- PARDISO 可用 `--pardiso-mode incore|ooc`。迭代后端支持 `--iterative-spmv native|mkl`，MKL 路径要求 oneMKL 构建。
+| 参数 | 运行行为 |
+|---|---|
+| `auto` | 默认值。启用 oneMKL 时选择 PARDISO，否则选择 BiCGSTAB。 |
+| `direct` | 要求 oneMKL PARDISO，支持 `--pardiso-mode incore` 或 `ooc`。缺少编译支持时报错。 |
+| `mumps` | 可选多波前直接法，要求显式配置 MUMPS。可选 `incore`、`ooc`、`blr`。 |
+| `bicgstab` | 复数 BiCGSTAB。 |
+| `gmres` | 重启式 GMRES，`--gmres-restart` 默认为 30。 |
 
-实现位于 `src/factory/SparseSolverFactory.cpp::makeSparseSolver(options)`。
-此处负责运行时后端选择和选项组合校验。
+`BPFEM_USE_MKL=ON` 表示尝试查找 oneMKL。要求构建必须包含它时再设置 `BPFEM_REQUIRE_MKL=ON`。仅设置前者且未找到依赖时，CMake 发出警告并继续构建。MUMPS 由 `BPFEM_USE_MUMPS` 单独启用。Native 下应核对不支持能力的报错，不能据此推断对应后端的数值正确性。
 
-### 预条件（`--precon`）
+## 预条件
 
-- **`none`**（默认）：无预条件，BiCGSTAB / GMRES 走原始未修改的迭代序列。
-- **`jacobi`**：对向量应用复对角逆，极小或缺失的对角项使用保护处理。
-- **`ilu0`**：零填充 ILU 因式分解。
+`--precon` 适用于 BiCGSTAB 和 GMRES，可选 `none`（默认）、`jacobi`、`ilu0`、`schwarz`。直接后端忽略预条件并告警。Schwarz 使用重叠子域，`--schwarz-local-solver pardiso|mumps` 指定局部求解器，要求相应构建支持。局部 MUMPS 只支持 `incore` 或 `blr`。迭代矩阵乘选择 `--iterative-spmv mkl` 时须有 oneMKL。
 
-- **`schwarz`**：重叠子域预条件。局部后端由 `--schwarz-local-solver pardiso|mumps` 选择，要求相应构建支持。局部 MUMPS 仅支持 `incore` 或 `blr`。
+## 扫频与状态
 
-以下是旧版 BP filter 试验记录。适用范围为当时的配置，详细参数待核实。
+[SweepStrategyFactory.cpp](../../src/factory/SweepStrategyFactory.cpp) 按配置选择 Direct、AWE、GAWE、MGAWE、WCAWE、ALPS 或 VF。默认策略为 Direct。完整矩阵可用于满足条件的 Direct、MGAWE、WCAWE 和 VF。VF 需要完整矩阵。其余策略的端口与输出范围见[算法映射](algorithm-map.md)。
 
-| 配置 | iter | residual |
-|---|---|---|
-| BiCGSTAB + Jacobi | 4000 | 0.91 |
-| GMRES(50) + ILU(0) | 1500 | 0.98 |
-
-频域 H(curl) 不定系统的收敛取决于离散、预条件器和频点，应报告残差、迭代上限及未收敛点。当前新增后端的性能与发布状态待验证。
-
-预条件只对 `bicgstab` / `gmres` 生效。选中 PARDISO 或 MUMPS 时，工厂忽略预条件并输出警告。
-
-**当前推荐**：默认 PARDISO；GMRES + ILU(0) 框架作为后续 AMS 等更复杂预条件的 plug-in 接口保留，**不**作为现阶段 BP filter 求解路径推荐。
-
-### 扫频策略（`--sweep`）
-
-- **`direct`**（默认）：`sweep::DirectSweep`。每个频点重装配 + 直接求解 + 后处理。
-  唯一支持 per-frequency VTU 输出的路径。
-- **`alps`**：单点双边 Lanczos–Padé，见 [ALPS 专题](../optimization/alps-sweep/README.md)。
-- **`awe`、`gawe`、`mgawe`、`wcawe`**：详见[工程参考](../engineering-reference.md)和[公式复现](../optimization/awe-family/paper-reproduction.md)。
-
-实现位于 `src/factory/SweepStrategyFactory.cpp::makeSweepStrategy(...)`。
-
-## CMake 构建标志
-
-`BPFEM_USE_MKL` 控制是否尝试启用 Intel oneMKL PARDISO：
-
-- **`BPFEM_USE_MKL=ON`（默认）且找到 MKL**：定义编译宏 `BPFEM_USE_MKL` 并链接
-  `MKL::MKL`。`PardisoBackend` 走真实 PARDISO；`auto` 默认选 PARDISO。
-- **`BPFEM_USE_MKL=OFF`**：不定义宏，不链接 MKL。`auto` 选 BiCGSTAB。
-  显式 `--linear-solver direct` 在 solve() 时抛错。
-- **`BPFEM_USE_MKL=ON` 但未找到 MKL**：CMake 打印 warning 并相当于 `OFF`。
-
-## `SolveResult` 契约
-
-所有 `ISparseSolver` 实现返回相同语义的 `SolveResult`：
-
-- `field`：复数边自由度向量。
-- `iterations`：迭代次数（直接求解器返回 1 作为哨兵）。
-- `residual`：相对残差 `||A x - b|| / ||b||`。
-
-修改求解器后端时必须保持此契约稳定。
-
-## 修改求解器 / 预条件 / 扫频时的要求
-
-- **保持 `--linear-solver auto` / `--precon none` / `--sweep direct` 默认行为
-  与 main 分支字节级一致**，否则下游脚本会回归。
-- **新增条目走"接口实现 + 工厂枚举 + CLI 字符串映射"三步法**，不要直接在
-  `Application.cpp` 里加 `if/else`。详见
-  `docs/architecture/dependency-direction.md` 第 "具体策略加新条目时的最小改动集"
-  段。
-- **保持 MKL 和非 MKL 两种构建均可编译**。`PardisoBackend` 的非 MKL fallback
-  必须在 solve() 时抛 runtime_error 而不是构造时；构造侧要做到无副作用，
-  让 `factory` 始终能 `make_unique`。
-- **CMake 修改后至少验证一次 `-DBPFEM_USE_MKL=OFF` 构建**。
-- **求解结果差异先看残差**：BiCGSTAB 默认 tol = 1e-7 与 PARDISO 直接解差到
-  1e-7 级别属于正常；只有当残差 < tol 而 S 参数仍大幅偏离参考时才追根因。
-
-## 扩展示例
-
-加新条目的可执行示例见
-`docs/optimization/strategy-interfaces/example.md`（用 Impedance BC + GMRES
-backend 的虚构组合演示完整流程）。
+`SolveResult` 保存场、迭代数、绝对残差、归一化残差与状态。普通线性求解的收敛、降阶基的数值退化、Taylor 近似和 VF 留出误差各有判据，详见[残差说明](../validation/residual-expectations.md)。比较效率时分开统计符号分析、数值分解和 RHS 数量。把多列 RHS 合在一次后端调用中仍需保留列数。

@@ -8,6 +8,7 @@
 #include "bpfem/post/ResultExtractor.hpp"
 
 #include <complex>
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <vector>
@@ -18,11 +19,14 @@ namespace fem::sweep {
 //
 // solver 是应用层选定的线性求解后端。ALPS 与 AWE-family 通过能力接口
 // 在离线阶段复用展开点分解，迭代后端则自动回退到普通 solve。
-struct SweepContext {
+struct SweepModel {
     const ProjectDefinition& project;
     const FEMAssembler& assembler;
     const PortModeSolver& portModeSolver;
     const ResultExtractor& extractor;
+};
+
+struct SweepContext : SweepModel {
     linalg::ISparseSolver& solver;
     Logger& log;
     std::filesystem::path outputDirectory;
@@ -51,6 +55,11 @@ struct SweepContext {
     // Direct backends ignore both.
     int linearMaxIterations = 400;
     double linearTolerance = 1.0e-7;
+    bool fullSMatrix = false;
+
+    // Matrix fields are selected by zero-based incident channel and frequency in Hz.
+    std::function<void(std::size_t, double, const std::vector<std::complex<double>>&)> onMatrixFieldSolved;
+    std::function<bool(std::size_t, double)> wantsMatrixField;
 };
 
 // Output of a sweep run.
@@ -70,6 +79,7 @@ struct SweepResult {
     double orthogonalizationSec = 0.0;
     double romProjectionSec = 0.0;
     double onlineSweepSec = 0.0;
+    std::vector<SParameterMatrixPoint> matrixPoints;
 };
 
 // Frequency-sweep strategy interface.
@@ -92,4 +102,3 @@ public:
 };
 
 }  // namespace fem::sweep
-

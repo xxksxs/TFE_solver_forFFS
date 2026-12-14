@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
-  compareAgainstDirect, compareModelSettings, publishComparison, readRunReport, validateReportedGrid,
+  compareAgainstDirect, compareModelSettings, publishComparison, readRunReport, readRunSParameters,
+  validateReportedGrid,
 } from "./compare_direct_fastsweeps.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -216,12 +217,12 @@ if (options.help) {
     "Usage: node scripts/compare_ios_fastsweeps.mjs [--results-root <dir>] [--direct | --include-alps]\n" +
     "--direct compares MGAWE and WCAWE with a matched Direct run.\n" +
     "--run SWEEP=directory selects an explicit run (repeatable); default is result_<SWEEP>.\n" +
-    "--allow-legacy allows old reports without input hashes; only recorded paths are checked.\n");
+    "--allow-legacy allows old reports without a verifiable S-parameter SHA-256.\n");
   process.exit(0);
 }
 if (options.direct) {
   if (includeAlps) throw new Error("--direct and --include-alps cannot be combined");
-  const directory = compareAgainstDirect(resultsRoot, readCsv, writeCsv, runDirectories, options["allow-legacy"]);
+  const directory = compareAgainstDirect(resultsRoot, parseCsv, writeCsv, runDirectories, options["allow-legacy"]);
   fs.writeSync(process.stdout.fd, `Wrote Direct comparison to ${directory}\n`);
   process.exit(0);
 }
@@ -239,7 +240,8 @@ if (hfss.length !== 101 || hfss.some((row) => !Number.isFinite(row.freqGHz + row
 for (const run of runs) {
   run.directory = runDirectories[run.name] ?? run.directory;
   run.report = readRunReport(run.directory, run.name, options["allow-legacy"]);
-  const samples = readCsv(path.join(run.directory, "s_parameters.csv"));
+  const { rows: samples, outputVerification } = readRunSParameters(run.directory, run.report, parseCsv);
+  run.outputVerification = outputVerification;
   validateReportedGrid(run.report, samples.map((row) => Number(row.freq_Hz)), run.directory);
   run.rows = samples.map((row) => ({
     freqGHz: Number(row.freq_Hz) / 1e9,
@@ -393,6 +395,7 @@ const report = {
   reference: "IOStructure_S_parameters.csv",
   referenceSha256: createHash("sha256").update(fs.readFileSync(hfssPath)).digest("hex"),
   inputVerification,
+  outputVerification: Object.fromEntries(runs.map((run) => [run.name, run.outputVerification])),
   solverInputs: referenceRun.report.inputs ?? null,
   solverDirectories: Object.fromEntries(runs.map((run) => [run.name, run.directory])),
   algorithms: summaryRows,

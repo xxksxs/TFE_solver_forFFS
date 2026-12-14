@@ -1,0 +1,21 @@
+target_sources(bpfem_fem PRIVATE
+    src/apm/AnalyticPortBuilder.cpp
+    src/bc/AbsorbingBC.cpp
+    src/bc/FiniteConductorBC.cpp
+    src/bc/ImpedanceBC.cpp
+    src/bc/WavePortBC.cpp
+    src/fem/AffineAssembly.cpp
+    src/fem/EdgeTopology.cpp
+    src/fem/ElementIntegration.cpp
+    src/fem/FEMAssembler.cpp
+    src/fem/MaterialAssignment.cpp
+    src/fem/PecConstraints.cpp
+    src/fem/PortEigenproblem.cpp
+    src/fem/PortIntegrationLine.cpp
+    src/fem/PortModeSolver.cpp
+    src/fem/PortNormalization.cpp
+    src/io/AEDTParser.cpp
+    src/io/NGMeshParser.cpp
+    src/io/PortFaceResolver.cpp
+    src/tfe/TransfiniteElementBuilder.cpp
+)

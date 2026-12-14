@@ -1,67 +1,35 @@
 # 模块布局
 
-本工程采用"可复用静态库 + 轻量命令行入口"的结构。Phase 1 接口化 (见
-`docs/optimization/strategy-interfaces/plan.md`) 之后，*策略选择* 全部走
-工厂 + 抽象接口，新增策略只动新文件 + 工厂的一行注册，不再触碰 Application
-和核心装配。
+## 构建与交付
 
-## 顶层目标
+[CMakeLists.txt](../../CMakeLists.txt) 将六个对象库编入静态库 `bp_fem_core`。命令行程序 `bp_fem_solver` 与测试程序链接该库。`bpfem_config` 是传播头文件路径、编译宏和后端配置的接口目标。当前构建没有独立的 TFE、MGAWE、ALPS 或后处理 DLL。第三方求解器所需的运行时动态库另计。
 
-- **`bp_fem_core`**：单一静态库，包含解析、FEM 装配、边界条件、线性代数、
-  扫频策略、降阶模型、后处理。
-- **`bp_fem_solver`**：链接 `bp_fem_core` 的 CLI 程序。
+| 对象目标 | 源文件清单 | 主要职责 |
+|---|---|---|
+| `bpfem_base` | [CoreSources](../../cmake/CoreSources.cmake) | 数学、基础类型、日志、运行环境与报告 |
+| `bpfem_linalg` | [LinearAlgebraSources](../../cmake/LinearAlgebraSources.cmake) | 对称稀疏矩阵、直接与迭代后端、预条件 |
+| `bpfem_fem` | [ModelSources](../../cmake/ModelSources.cmake) | AEDT、NGMesh、材料、拓扑、体积分、端口和边界 |
+| `bpfem_algorithms` | [SweepSources](../../cmake/SweepSources.cmake) | 公共矩运算、全阶采样、七种扫频策略 |
+| `bpfem_post` | [PostSources](../../cmake/PostSources.cmake) | 模态投影、校准、诊断、场重构、CSV 与 VTU |
+| `bpfem_application` | [ApplicationSources](../../cmake/ApplicationSources.cmake) | CLI、模型构建、两个工厂、运行和发布 |
 
-## 目录结构
+新增源文件应进入所属清单。对象库按编译职责划分，最终链接时仍由同一静态库提供实现。
 
-```text
-include/bpfem/
-  app/        命令行应用门面 (Options + runApplication)
-  core/       常量、数学、共享类型、日志、工具
-  io/         AEDT 与 NGMesh 输入前端
-  fem/        Nedelec 边拓扑、curl-curl 装配、PortModeSolver (NPM)
-  bc/         IBoundaryCondition 抽象 + WavePortBC + Absorbing/Impedance/FiniteConductor 占位
-  linalg/     稀疏矩阵 + ISparseSolver / IPreconditioner 抽象 + 后端实现
-  sweep/      ISweepStrategy 抽象 + DirectSweep + AlpsSweep
-  factory/    SparseSolverFactory + SweepStrategyFactory（按 Options 路由）
-  apm/        解析端口模 (Analytic Port Mode)
-  tfe/        超限元端口模 (Transfinite Element)
-  mor/        [DEPRECATED] AlpsSweep 旧路径，转发到 sweep/
-  post/       S 参数提取 + VTU/CSV 输出
+## 从输入到输出
 
-src/                       镜像 include 目录
-src/main.cpp               轻量入口，调用 fem::runApplication
-```
+1. [main.cpp](../../src/main.cpp) 调用 [runApplication](../../src/app/Application.cpp)。[CommandLine.cpp](../../src/app/CommandLine.cpp) 解析参数，默认值在 [SimulationConfig.hpp](../../include/bpfem/core/SimulationConfig.hpp)。
+2. [SimulationRunner.cpp](../../src/app/SimulationRunner.cpp) 编排计算。[ModelBuilder.cpp](../../src/app/ModelBuilder.cpp) 调用输入前端，解析端口与材料，构造拓扑和模态并注册边界。
+3. [SparseSolverFactory](../../src/factory/SparseSolverFactory.cpp) 选择线性求解后端。[SweepStrategyFactory](../../src/factory/SweepStrategyFactory.cpp) 选择扫频策略。`SweepContext` 传入模型引用、求解器、日志和回调。
+4. [ResultExtractor.cpp](../../src/post/ResultExtractor.cpp) 将场或端口投影转换成散射参数。[SMatrixCalibration.cpp](../../src/post/SMatrixCalibration.cpp) 处理矩阵校准。[RunPublisher.cpp](../../src/app/RunPublisher.cpp) 管理待发布目录、运行记录和成功或失败收尾。
 
-## 模块职责
+## 有限元与端口内部边界
 
-- **`app`**：CLI 参数解析；端到端 setup + 调用工厂 + 调用 sweep。**不**做策略
-  分发——策略选择全部委托给 `factory/*Factory`。
-- **`core`**：共享常量、共享类型、日志、工具函数。无外部依赖。
-- **`io`**：把 AEDT 和 NGMesh 文件转换为内部数据结构。**不**做 FEM 计算。
-- **`fem`**：电磁离散、`PortModeSolver` (NPM 数值端口模) 和体积装配。
-  `FEMAssembler::setBoundaryConditions(...)` 接收 `IBoundaryCondition` 列表，
-  `assemble` / `sparsityPattern` / `buildAffineSystem` 通过列表分发，**不**硬编码
-  wave port 概念。
-- **`bc`**：边界条件抽象层。`WavePortBC` 是当前唯一的具体实现，封装现 NPM/APM/TFE
-  的多模波端口装配。`AbsorbingBC` / `ImpedanceBC` / `FiniteConductorBC` 是已注册
-  到构建系统的占位骨架，等待具体实现。
-- **`linalg`**：稀疏矩阵存储 (`SparseMatrix`)、抽象求解器 (`ISparseSolver`) 和抽象
-  预条件 (`IPreconditioner`)、具体后端 (`PardisoBackend` / `BiCGStabBackend` /
-  `PreconJacobi`)。CMake 宏 `BPFEM_USE_MKL` 仅在 `factory/SparseSolverFactory.cpp`
-  内部参与 Auto 路由。后端及端口本征求解也有各自的编译条件。
-- **`sweep`**：扫频策略抽象。`DirectSweep` (per-freq assemble + solve)；
-  `AlpsSweep`（单展开点双边 Lanczos–Padé）以及 AWE、GAWE、MGAWE 和 WCAWE。`SweepContext` 携带一个 `onFieldSolved`
-  回调让 Application 提供 VTU 写出钩子，避免 Sweep 与 OutputWriter 直接耦合。
-- **`factory`**：根据 `Options` 实例化具体策略。**唯一**包含 `BPFEM_USE_MKL`
-  分支的求解器路由代码就在这里。
-- **`apm` / `tfe`**：端口模式建立路径。把得到的 `PortMode` / `MultiPortMode`
-  注入 `PortModeSolver` 缓存；`WavePortBC::apply` 在装配时读取。
-- **`mor`**：deprecated 别名层；保留一个 release 周期。新代码应直接 include
-  `bpfem/sweep/AlpsSweep.hpp`。
-- **`post`**：S 参数提取 (`ResultExtractor`) 和场输出 (`OutputWriter`)。
+| 路径（相对 `src/fem/`） | 关键处理 |
+|---|---|
+| `EdgeTopology.cpp`、`ElementIntegration.cpp` | 构建有向自由度与单元缓存。每个四面体有 6 或 20 个局部基。每个求积点对每个基求值一次，再累加局部上三角矩阵。 |
+| `PecConstraints.cpp`、`MaterialAssignment.cpp` | 核对电壁、磁壁、端口占面及材料指派。 |
+| `FEMAssembler.cpp`、`AffineAssembly.cpp` | 前者按频点装配含边界的系统，后者提取无损仿射分量和端口向量，并提供质量矩阵作用。 |
+| `PortModeSolver.cpp`、`PortEigenproblem.cpp` | 分别管理模态缓存及求解截面广义特征问题。 |
+| `PortIntegrationLine.cpp`、`PortNormalization.cpp` | 分别计算积分线权重和极性、截止频率与功率归一化。 |
 
-## 入口约束
-
-`src/main.cpp` 应保持精简，只调用 `fem::runApplication(argc, argv)`。
-`Application::runApplication` 主体本身已瘦身：策略分发占 < 10 行，剩余是
-io / port-mode setup / 结果导出。
+`src/apm/` 负责矩形解析端口，`src/tfe/` 组织数值多模端口。[WavePortBC.cpp](../../src/bc/WavePortBC.cpp) 将模态变为边界项。`AbsorbingBC`、`ImpedanceBC`、`FiniteConductorBC` 虽进入编译清单，仍须以输入解析和实际装配支持的边界为准。

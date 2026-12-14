@@ -9,7 +9,7 @@
 期望：
 
 - 每个 `PortDefinition::faceId` 至少对应一个 `SurfaceTriangle`。
-- 端口 face 上的边不会被 PEC 约束清零。
+- 端口与 PEC 允许共边。确认受约束的外轮廓边已过滤，端口内部仍有有效切向迹。显式 PEC 不得覆盖端口三角面。
 
 ## 模态合理性
 
@@ -30,7 +30,7 @@
 
 对激励端口检查：
 
-- 入射幅度使用配置的幅度和相位。
+- 兼容输出采用工程首端口的幅度和相位。矩阵模式逐列施加 1 W、0° 单位入射。
 - 端口边上的 RHS 非零。
 - RHS 和吸收项应使用端口质量矩阵投影权重 `M_port * e_mode`，不能直接使用本征向量裸 DOF。
 - 一阶层次棱元下，一阶边 DOF 和端口面 DOF 的 RHS/吸收项也应参与端口边界装配。
@@ -40,6 +40,7 @@
 
 以下模块必须共享同一端口约定：
 
-- `../../src/fem/PortModeSolver.cpp`
-- `../../src/fem/FEMAssembler.cpp`
-- `../../src/post/ResultExtractor.cpp`
+- [截面本征求解](../../src/fem/PortEigenproblem.cpp)、[积分线定向](../../src/fem/PortIntegrationLine.cpp)、[功率归一化](../../src/fem/PortNormalization.cpp)
+- [端口缓存](../../src/fem/PortModeSolver.cpp)与[边界装配](../../src/bc/WavePortBC.cpp)
+- [逐频装配](../../src/fem/FEMAssembler.cpp)及[仿射装配](../../src/fem/AffineAssembly.cpp)
+- [网络参数提取](../../src/post/ResultExtractor.cpp)与[端口对照范围](../testing/port-assembly-smoke.md)

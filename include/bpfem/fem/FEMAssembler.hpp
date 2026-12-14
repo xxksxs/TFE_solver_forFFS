@@ -8,6 +8,7 @@
 
 #include <complex>
 #include <memory>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 
@@ -24,19 +25,24 @@ public:
     // sheets. Order of registration matches
     // the order BCs are applied (apply / declareSparsity / affineContributions).
     //
-    // Default: no BCs registered. Application.cpp must register at least
+    // Default: no BCs registered. ModelBuilder must register at least
     // a WavePortBC for waveport projects.
     void setBoundaryConditions(std::vector<std::shared_ptr<bc::IBoundaryCondition>> bcs);
 
-    SparseMatrix assemble(double frequencyHz, std::vector<std::complex<double>>& rhs) const;
+    SparseMatrix assemble(double frequencyHz, std::vector<std::complex<double>>& rhs,
+                          std::optional<std::size_t> incidentPort = std::nullopt) const;
+    std::vector<std::complex<double>> buildUnitPortRhs(double frequencyHz,
+                                                       std::size_t incidentPort) const;
+    void validateWavePortFrequencyDerivative() const;
+    void applyLosslessVolumeMass(const std::vector<std::complex<double>>& field,
+                                 std::vector<std::complex<double>>& result) const;
 
     // Frequency-independent affine decomposition of A(omega) for fast-sweep
     // model-order reduction (ALPS / Krylov MOR). For lossless problems
     //     A(omega) = K - k0(omega)^2 * M + j * sum_p beta_p(omega) * m_p m_p^T
     // where K and M are real-valued and pre-built from the element cache.
-    // Conductive losses are not yet supported by this affine path; if any
-    // material has a non-zero conductivity, AffineSystem::lossless is set to
-    // false and the caller should fall back to the per-frequency direct path.
+    // Material losses are outside this affine path. AffineSystem::lossless is
+    // false for any nonzero conductivity or electric or magnetic loss tangent.
     struct AffineSystem {
         SparseMatrix K;                                                          // sum_e (1/mu_r,e) * K_e
         SparseMatrix M;                                                          // sum_e (eps_r,e) * M_e
@@ -46,7 +52,7 @@ public:
         std::vector<int> projectPortIndex;                                       // index into ProjectDefinition::ports (drives excitation phase / magnitude)
         std::vector<bool> isExcitationMode;                                      // true only for the excited mode of an excited port
         std::unordered_set<int> constrainedDofs;                                 // PEC zero-Dirichlet mask
-        bool lossless = true;                                                    // false if any sigma > 0
+        bool lossless = true;
     };
 
     AffineSystem buildAffineSystem() const;
@@ -64,11 +70,12 @@ private:
     // first assemble() call; sized once for the lifetime of the assembler since
     // mesh/topology are fixed.
     struct ElementMatrices {
-        bool valid = false;     // false for degenerate or unmapped tets
+        bool valid = false;     // set after validating the tetrahedron
         int dof = 0;            // localDof, mirrored from EdgeTopology
-        double invMu = 1.0;     // 1 / relative permeability
-        double epsR = 1.0;      // relative permittivity
+        std::complex<double> invMu = 1.0;  // inverse passive relative permeability
+        std::complex<double> epsR = 1.0;   // relative permittivity including dielectric loss tangent
         double conductivity = 0.0;  // S/m, multiplied by -j/(omega eps0) at solve time
+        bool hasMaterialLoss = false;
         // Upper-triangle packed (size dof*(dof+1)/2) using upperTriIndex(a,b,dof).
         std::vector<double> curlCurlGeo;
         std::vector<double> massGeo;
@@ -80,8 +87,9 @@ private:
     const PortModeSolver& portModeSolver_;
     std::vector<std::shared_ptr<bc::IBoundaryCondition>> bcs_;
 
-    Material materialForBody(int bodyId) const;
-    void applyBoundaryConditions(SparseMatrix& matrix, std::vector<std::complex<double>>& rhs, double frequencyHz, const std::unordered_set<int>& constrainedDofs) const;
+    void applyBoundaryConditions(SparseMatrix& matrix, std::vector<std::complex<double>>& rhs,
+                                 double frequencyHz, const std::unordered_set<int>& constrainedDofs,
+                                 std::optional<std::size_t> incidentPort) const;
     std::unordered_set<int> collectPecConstrainedDofs() const;
     std::shared_ptr<const SparsePattern> sparsityPattern(const std::unordered_set<int>& constrainedDofs) const;
     void ensureElementCache() const;
@@ -96,6 +104,7 @@ private:
     mutable std::unordered_set<int> sparsityPatternConstrainedDofs_;
     mutable std::vector<ElementMatrices> elementCache_;
     mutable bool elementCacheBuilt_ = false;
+    mutable bool elementCacheLossless_ = true;
     mutable std::unordered_set<int> constrainedDofsCache_;
     mutable bool constrainedDofsCached_ = false;
 };

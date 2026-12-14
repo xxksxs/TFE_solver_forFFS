@@ -7,6 +7,7 @@
 
 #include <complex>
 #include <cstddef>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -27,6 +28,7 @@ struct AssemblyContext {
     const EdgeTopology& topology;
     const PortModeSolver& portModeSolver;
     const std::unordered_set<int>& constrainedDofs;
+    std::optional<std::size_t> unitIncidentPort = std::nullopt;
 };
 
 // Builder used during the sparsity-pattern phase. Wraps the per-row column

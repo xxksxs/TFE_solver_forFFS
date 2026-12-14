@@ -7,6 +7,7 @@
 #include "bpfem/post/ResultExtractor.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -35,7 +36,8 @@ struct Coefficients {
 
 
 Coefficients coefficientsAt(const ProjectDefinition& project, const PortModeSolver& modes,
-    const FEMAssembler::AffineSystem& affine, double frequencyHz, const PortTaylorSeries* series) {
+    const FEMAssembler::AffineSystem& affine, double frequencyHz, const PortTaylorSeries* series,
+    std::optional<std::size_t> incidentPort = std::nullopt) {
     const double k0 = 2.0 * pi * frequencyHz / c0;
     const double k0Sq = k0 * k0;
     const double coordinate = series ? series->coordinate(frequencyHz) : 0.0;
@@ -44,6 +46,9 @@ Coefficients coefficientsAt(const ProjectDefinition& project, const PortModeSolv
     const auto portCount = affine.portCoupling.size();
     coefficients.admittance.resize(portCount);
     coefficients.excitation.resize(portCount);
+    const int unitVirtualPort = incidentPort && !series
+        ? dominantVirtualPortsByProject(modes, affine, static_cast<int>(project.ports.size())).at(*incidentPort)
+        : -1;
     for (std::size_t v = 0; v < portCount; ++v) {
         const auto index = static_cast<std::size_t>(v);
         if (series) {
@@ -52,14 +57,19 @@ Coefficients coefficientsAt(const ProjectDefinition& project, const PortModeSolv
             continue;
         }
         const double cutoff = affine.portCutoffSquared[index];
-        const double beta = bc::wavePortAdmittance(k0Sq, cutoff);
-        coefficients.admittance[index] = beta;
-        if (k0Sq > cutoff && affine.isExcitationMode[index]) {
-            const auto& mode = virtualPortMode(modes, affine, static_cast<int>(v));
+        const auto& mode = virtualPortMode(modes, affine, static_cast<int>(v));
+        const double admittance = bc::wavePortAdmittance(k0Sq, cutoff, mode);
+        coefficients.admittance[index] = admittance;
+        const bool excited = incidentPort ? static_cast<int>(v) == unitVirtualPort : affine.isExcitationMode[index];
+        if (k0Sq > cutoff && excited) {
+            if (incidentPort) {
+                coefficients.excitation[index] = bc::unitPowerWavePortCoefficient(mode, frequencyHz);
+                continue;
+            }
             const auto& port = project.ports[static_cast<std::size_t>(affine.projectPortIndex[index])];
             const double amplitude = std::sqrt(std::max(port.magnitudeW, 0.0))
                 * powerNormalizationFactor(mode, frequencyHz);
-            coefficients.excitation[index] = Complex(0.0, 2.0 * beta)
+            coefficients.excitation[index] = Complex(0.0, 2.0 * admittance)
                 * std::polar(amplitude, port.phaseDeg * pi / 180.0);
         }
     }
@@ -131,21 +141,23 @@ bool nearPortCutoff(const FEMAssembler::AffineSystem& affine, double frequencyHz
 }
 
 bool hasLosslessExcitation(const ProjectDefinition& project, const PortModeSolver& modes,
-                           const FEMAssembler::AffineSystem& affine, double frequencyHz) {
-    const auto rhs = assembleRhs(affine, coefficientsAt(project, modes, affine, frequencyHz, nullptr));
+                           const FEMAssembler::AffineSystem& affine, double frequencyHz,
+                           std::optional<std::size_t> incidentPort) {
+    const auto rhs = assembleRhs(affine, coefficientsAt(project, modes, affine, frequencyHz, nullptr, incidentPort));
     return std::any_of(rhs.begin(), rhs.end(), [](Complex value) { return value != Complex{}; });
 }
 
 SweepResidualSample losslessResiduals(
     const ProjectDefinition& project, const PortModeSolver& modes,
     const FEMAssembler::AffineSystem& affine, double frequencyHz,
-    const std::vector<Complex>& field, const PortTaylorSeries* series) {
+    const std::vector<Complex>& field, const PortTaylorSeries* series,
+    std::optional<std::size_t> incidentPort) {
     SweepResidualSample sample;
     sample.frequencyHz = frequencyHz;
     sample.nearCutoff = nearPortCutoff(affine, frequencyHz);
     const auto stiffness = affine.K.multiply(field);
     const auto mass = affine.M.multiply(field);
-    const auto exact = coefficientsAt(project, modes, affine, frequencyHz, nullptr);
+    const auto exact = coefficientsAt(project, modes, affine, frequencyHz, nullptr, incidentPort);
     const auto trueNorms = residualNorms(affine, field, stiffness, mass, exact);
     sample.zeroRhs = trueNorms.rhs == 0.0;
     if (std::isfinite(trueNorms.absolute)) {
@@ -173,12 +185,13 @@ void GalerkinReducedModel::build(
     const PortModeSolver& portModeSolver,
     std::vector<std::vector<Complex>> basis,
     const std::vector<std::vector<Complex>>& portVectors,
-    Projection projection) {
+    Projection projection, std::optional<std::size_t> incidentPort) {
     if (basis.empty()) {
         throw std::runtime_error("GalerkinReducedModel: basis is empty");
     }
     lastSolveSucceeded_ = true;
     projection_ = projection;
+    incidentPort_ = incidentPort;
     const auto testProduct = projection == Projection::Hermitian ? hdot : bilinear;
     project_ = &project;
     affine_ = &affine;
@@ -237,7 +250,7 @@ GalerkinReducedModel::solveReduced(double frequencyHz, const PortTaylorSeries* s
         throw std::runtime_error("GalerkinReducedModel::solveReduced called before build");
     }
 
-    const auto coefficients = coefficientsAt(*project_, *portModeSolver_, *affine_, frequencyHz, series);
+    const auto coefficients = coefficientsAt(*project_, *portModeSolver_, *affine_, frequencyHz, series, incidentPort_);
     const int q = romDim_;
     std::vector<Complex> Atilde(static_cast<std::size_t>(q) * static_cast<std::size_t>(q),
                                 Complex(0.0, 0.0));
@@ -281,6 +294,32 @@ GalerkinReducedModel::solveReduced(double frequencyHz, const PortTaylorSeries* s
     return xTilde;
 }
 
+std::vector<GalerkinReducedModel::Complex> GalerkinReducedModel::evaluateMatrixColumn(
+    double frequencyHz, const PortTaylorSeries* series, std::vector<Complex>* field, double* liftSeconds) const {
+    if (!incidentPort_) {
+        throw std::logic_error("Galerkin matrix evaluation requires a unit incident port");
+    }
+    const auto reduced = solveReduced(frequencyHz, series);
+    const auto dominant = dominantVirtualPortsByProject(*portModeSolver_, *affine_, numProjectPorts_);
+    std::vector<Complex> projections;
+    projections.reserve(dominant.size());
+    for (int virtualPort : dominant) {
+        if (virtualPort < 0) {
+            throw std::runtime_error("Galerkin matrix evaluation is missing a receive port mode");
+        }
+        projections.push_back(bilinear(portModeReduced_.at(static_cast<std::size_t>(virtualPort)), reduced));
+    }
+    auto column = ResultExtractor(*project_, *portModeSolver_).extractMatrixColumnFromProjections(
+        frequencyHz, *incidentPort_, projections);
+    if (field) {
+        using Clock = std::chrono::steady_clock;
+        const auto start = liftSeconds ? Clock::now() : Clock::time_point{};
+        *field = liftField(reduced);
+        if (liftSeconds) *liftSeconds += std::chrono::duration<double>(Clock::now() - start).count();
+    }
+    return column;
+}
+
 // 在指定频率求解 ROM 后，从主导输入/输出端口投影中提取 S11 和 S21。
 SParameterPoint GalerkinReducedModel::evaluate(double frequencyHz, const PortTaylorSeries* series) const {
     SParameterPoint sp;
@@ -312,11 +351,15 @@ SParameterPoint GalerkinReducedModel::evaluate(double frequencyHz, const PortTay
 // 将 reduced 坐标按基向量线性组合回全阶场，用于 VTU 场文件输出。
 std::vector<GalerkinReducedModel::Complex>
 GalerkinReducedModel::reconstructField(double frequencyHz, const PortTaylorSeries* series) const {
-    const auto xTilde = solveReduced(frequencyHz, series);
+    return liftField(solveReduced(frequencyHz, series));
+}
+
+std::vector<GalerkinReducedModel::Complex>
+GalerkinReducedModel::liftField(const std::vector<Complex>& coordinates) const {
     std::vector<Complex> field(static_cast<std::size_t>(fullDim_), Complex(0.0, 0.0));
     for (int j = 0; j < romDim_; ++j) {
         const auto& v = basis_[static_cast<std::size_t>(j)];
-        const Complex coeff = xTilde[static_cast<std::size_t>(j)];
+        const Complex coeff = coordinates[static_cast<std::size_t>(j)];
         for (int i = 0; i < fullDim_; ++i) {
             field[static_cast<std::size_t>(i)] += coeff * v[static_cast<std::size_t>(i)];
         }
@@ -326,10 +369,17 @@ GalerkinReducedModel::reconstructField(double frequencyHz, const PortTaylorSerie
 
 double GalerkinReducedModel::relativeResidual(double frequencyHz, const PortTaylorSeries* series) const {
     const auto x = reconstructField(frequencyHz, series);
-    const auto coefficients = coefficientsAt(*project_, *portModeSolver_, *affine_, frequencyHz, series);
+    const auto coefficients = coefficientsAt(*project_, *portModeSolver_, *affine_, frequencyHz, series, incidentPort_);
     const auto norms = residualNorms(*affine_, x, affine_->K.multiply(x),
                                      affine_->M.multiply(x), coefficients);
     return norms.absolute / std::max(norms.rhs, 1.0e-300);
+}
+
+// Return the same storage to the next adaptive expansion and invalidate this projection.
+std::vector<std::vector<GalerkinReducedModel::Complex>> GalerkinReducedModel::releaseBasis() && {
+    auto basis = std::move(basis_);
+    *this = GalerkinReducedModel{};
+    return basis;
 }
 
 // 返回当前 ROM 基的最大正交性误差。

@@ -16,7 +16,7 @@
 可能原因：
 
 - RHS 激励缺失。
-- 端口边被 PEC 约束。
+- 有效端口迹全部被 PEC 约束。
 - 端口模式无效。
 - 端口 faceId 匹配失败。
 
@@ -48,8 +48,8 @@
 
 优先检查：
 
-- `PortModeSolver::evaluateBasis` 与 `FEMAssembler::evaluateBasis` 的 face bubble 公式是否一致且线性独立。
-- `PortModeSolver::computeMode` 中端口三角形求积是否 ≥ degree 4（当前为 7 点 Wandzura, degree 5）。
+- [端口基函数](../../src/fem/PortBasis.hpp)与[体基函数](../../src/fem/ElementIntegration.cpp) 的 face bubble 公式是否一致且线性独立。
+- [PortModeSolver::computeMultiMode](../../src/fem/PortEigenproblem.cpp) 中端口三角形求积是否 ≥ degree 4（当前为 7 点 Wandzura, degree 5）。
 
 ## 场图呈现块状或单元级异常振荡
 

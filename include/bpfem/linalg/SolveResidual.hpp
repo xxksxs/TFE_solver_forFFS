@@ -62,14 +62,15 @@ inline double vectorNorm(const std::vector<std::complex<double>>& vector) {
     return norm.value();
 }
 
-inline void checkResidual(
+// Return the actual A*x from this check, without changing the stable solver norm.
+inline std::vector<std::complex<double>> checkResidualWithProduct(
     const SparseMatrix& matrix, const std::vector<std::complex<double>>& rhs,
     double tolerance, SolveResult& result,
     SolveStatus failure = SolveStatus::ResidualTooLarge) {
     if (rhs.size() != matrix.size() || result.field.size() != matrix.size()) {
         throw std::invalid_argument("Linear solve returned incompatible vector dimensions");
     }
-    const auto product = matrix.multiply(result.field);
+    auto product = matrix.multiply(result.field);
     VectorNorm errorNorm;
     VectorNorm rhsNorm;
     for (std::size_t i = 0; i < rhs.size(); ++i) {
@@ -87,6 +88,14 @@ inline void checkResidual(
     } else {
         result.status = failure;
     }
+    return product;
+}
+
+inline void checkResidual(
+    const SparseMatrix& matrix, const std::vector<std::complex<double>>& rhs,
+    double tolerance, SolveResult& result,
+    SolveStatus failure = SolveStatus::ResidualTooLarge) {
+    (void)checkResidualWithProduct(matrix, rhs, tolerance, result, failure);
 }
 
 inline const char* solveStatusName(SolveStatus status) {

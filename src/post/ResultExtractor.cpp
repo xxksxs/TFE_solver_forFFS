@@ -3,11 +3,103 @@
 #include "bpfem/core/Constants.hpp"
 
 #include <cmath>
+#include <stdexcept>
+#include <string>
+#include <unordered_set>
 
 namespace fem {
 
 ResultExtractor::ResultExtractor(const ProjectDefinition& project, const PortModeSolver& portModeSolver)
     : project_(project), portModeSolver_(portModeSolver) {}
+
+void ResultExtractor::validatePortExcitation(const ProjectDefinition& project) {
+    if (project.ports.empty()) {
+        throw std::runtime_error("S11/S21 requires positive-power excitation on the first port, but no wave ports were found");
+    }
+    const auto& input = project.ports.front();
+    if (!input.excited || !std::isfinite(input.magnitudeW) || input.magnitudeW <= 0.0) {
+        throw std::runtime_error("S11/S21 requires positive finite incident power on the first port (AEDT ID "
+            + std::to_string(input.id) + ")");
+    }
+    if (!std::isfinite(input.phaseDeg)) {
+        throw std::runtime_error("S11/S21 requires a finite incident phase on the first port (AEDT ID "
+            + std::to_string(input.id) + ")");
+    }
+    for (std::size_t i = 1; i < project.ports.size(); ++i) {
+        const auto& port = project.ports[i];
+        if (port.excited && port.magnitudeW > 0.0) {
+            throw std::runtime_error("S11/S21 accepts positive incident power on the first port only. AEDT ports "
+                + std::to_string(input.id) + " and " + std::to_string(port.id) + " are both excited");
+        }
+    }
+}
+
+void ResultExtractor::validateMatrixPorts(const std::vector<double>& frequencies) const {
+    if (project_.ports.empty() || frequencies.empty()) {
+        throw std::runtime_error("S matrix requires wave ports and at least one frequency");
+    }
+    std::unordered_set<int> ids;
+    std::unordered_set<int> faces;
+    for (const auto& port : project_.ports) {
+        const auto label = "S matrix port AEDT ID " + std::to_string(port.id);
+        if (port.id < 0 || !ids.insert(port.id).second) {
+            throw std::runtime_error(label + " has an invalid or duplicate ID");
+        }
+        if (port.faceId < 0 || !faces.insert(port.faceId).second) {
+            throw std::runtime_error(label + " has an invalid or duplicate mesh face");
+        }
+        const auto* multi = portModeSolver_.multiMode(port.faceId);
+        if (port.modes != 1 || (multi && multi->modes.size() != 1)) {
+            throw std::runtime_error(label + " requires exactly one retained mode");
+        }
+        const auto& mode = portModeSolver_.solve(port.faceId);
+        if (mode.couplingWeights.empty()) {
+            throw std::runtime_error(label + " has no mode coupling");
+        }
+        for (double frequency : frequencies) {
+            const double norm = powerNormalizationFactor(mode, frequency);
+            if (!std::isfinite(norm) || norm <= 0.0) {
+                throw std::runtime_error(label + " has no propagating power-wave normalization at "
+                                         + std::to_string(frequency) + " Hz");
+            }
+        }
+    }
+}
+
+std::vector<std::complex<double>> ResultExtractor::extractMatrixColumn(
+    double frequencyHz, std::size_t incidentPort,
+    const std::vector<std::complex<double>>& edgeDofs) const {
+    std::vector<std::complex<double>> projections;
+    projections.reserve(project_.ports.size());
+    for (const auto& port : project_.ports) {
+        projections.push_back(portProjection(edgeDofs, port.faceId));
+    }
+    return extractMatrixColumnFromProjections(frequencyHz, incidentPort, projections);
+}
+
+std::vector<std::complex<double>> ResultExtractor::extractMatrixColumnFromProjections(
+    double frequencyHz, std::size_t incidentPort,
+    const std::vector<std::complex<double>>& projections) const {
+    if (projections.size() != project_.ports.size() || incidentPort >= projections.size()) {
+        throw std::invalid_argument("S matrix column has an invalid port index or projection count");
+    }
+    std::vector<std::complex<double>> column;
+    column.reserve(projections.size());
+    for (std::size_t i = 0; i < projections.size(); ++i) {
+        const auto& port = project_.ports[i];
+        const double norm = powerNormalizationFactor(portModeSolver_.solve(port.faceId), frequencyHz);
+        if (!std::isfinite(norm) || norm <= 0.0) {
+            throw std::runtime_error("S matrix receive channel cannot be normalized for AEDT ID "
+                                     + std::to_string(port.id));
+        }
+        const auto value = projections[i] / norm - (i == incidentPort ? 1.0 : 0.0);
+        if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
+            throw std::runtime_error("S matrix column contains a non-finite scattering coefficient");
+        }
+        column.push_back(value);
+    }
+    return column;
+}
 
 SParameterPoint ResultExtractor::extract(double frequencyHz, const std::vector<std::complex<double>>& edgeDofs) const {
     if (project_.ports.size() < 2) {
@@ -34,7 +126,16 @@ SParameterPoint ResultExtractor::extractFromPortProjections(double frequencyHz,
     const auto& mOut = portModeSolver_.solve(project_.ports[1].faceId);
     const double sIn = powerNormalizationFactor(mIn, frequencyHz);
     const double sOut = powerNormalizationFactor(mOut, frequencyHz);
-    if (sIn <= 0.0) {
+    return extractFromPortProjections(frequencyHz, inputProjection, outputProjection, sIn, sOut);
+}
+
+SParameterPoint ResultExtractor::extractFromPortProjections(double frequencyHz,
+                                                           std::complex<double> inputProjection,
+                                                           std::complex<double> outputProjection,
+                                                           double sIn, double sOut) const {
+    SParameterPoint sp;
+    sp.frequencyHz = frequencyHz;
+    if (project_.ports.size() < 2 || sIn <= 0.0) {
         sp.s11 = 0.0;
         sp.s21 = 0.0;
         return sp;

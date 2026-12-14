@@ -7,6 +7,7 @@
 
 #include <complex>
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace fem::fastsweep {
@@ -35,7 +36,12 @@ public:
         const FEMAssembler::AffineSystem& affine,
         double expansionHz,
         int count,
-        Variable variable);
+        Variable variable,
+        std::optional<std::size_t> incidentPort = std::nullopt);
+
+    static std::vector<Complex> buildUnitPortRhs(
+        const PortModeSolver& modes, const FEMAssembler::AffineSystem& affine,
+        double frequencyHz, std::size_t incidentPort);
 
     static std::vector<Complex> applyMatrixCoefficient(
         const FEMAssembler::AffineSystem& affine,
@@ -43,6 +49,12 @@ public:
         const std::vector<std::vector<Complex>>& ports,
         std::size_t order,
         const std::vector<Complex>& x);
+
+    // Use the sparse port support only when the complete volume coefficient vanishes.
+    static std::optional<std::vector<Complex>> applyPortCombination(
+        const FEMAssembler::AffineSystem& affine, const PortTaylorSeries& series,
+        std::size_t order, const std::vector<std::vector<Complex>>& basis,
+        const std::vector<Complex>& action);
 
     static std::vector<Complex> rhsCoefficient(
         const PortTaylorSeries& series,

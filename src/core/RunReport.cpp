@@ -1,7 +1,9 @@
 #include "bpfem/core/RunReport.hpp"
+#include "ReportFormatting.hpp"
 
-#include "bpfem/app/Application.hpp"
+#include "bpfem/core/SimulationConfig.hpp"
 #include "bpfem/core/RunEnvironment.hpp"
+#include "bpfem/core/Utilities.hpp"
 
 #include <array>
 #include <cmath>
@@ -11,18 +13,11 @@
 #include <iomanip>
 #include <limits>
 #include <locale>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-
-#if __has_include("BpfemBuildProvenance.hpp")
-#include "BpfemBuildProvenance.hpp"
-#else
-#define BPFEM_GIT_REVISION "unknown"
-#define BPFEM_GIT_STATE "unknown"
-#define BPFEM_SOURCE_SHA256 ""
-#endif
 
 #ifdef BPFEM_USE_MKL
 #include <mkl.h>
@@ -84,136 +79,6 @@ std::string sha256(const std::filesystem::path& path) {
     return result.str();
 }
 
-std::string precise(double value) {
-    std::ostringstream out;
-    out.imbue(std::locale::classic());
-    out << std::setprecision(std::numeric_limits<double>::max_digits10) << value;
-    return out.str();
-}
-
-// Minimal JSON string escape for the values we actually emit (no embedded
-// newlines / control chars expected, but quotes and backslashes do appear in
-// Windows paths).
-std::string jsonEscape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 2);
-    for (char c : s) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20U) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out += c;
-                }
-        }
-    }
-    return out;
-}
-
-class JsonWriter {
-public:
-    explicit JsonWriter(std::ostream& os) : os_(os) {}
-
-    void beginObject() {
-        if (!suppressIndent_) sep();
-        maybeIndent();
-        os_ << "{";
-        needComma_.push_back(false);
-        indent_++;
-        nl();
-    }
-    void endObject() {
-        indent_--;
-        nl();
-        for (int i = 0; i < indent_; ++i) os_ << "  ";
-        os_ << "}";
-        needComma_.pop_back();
-    }
-    void beginArray() {
-        if (!suppressIndent_) sep();
-        maybeIndent();
-        os_ << "[";
-        needComma_.push_back(false);
-        indent_++;
-        nl();
-    }
-    void endArray() {
-        indent_--;
-        nl();
-        for (int i = 0; i < indent_; ++i) os_ << "  ";
-        os_ << "]";
-        needComma_.pop_back();
-    }
-
-    void key(const std::string& k) {
-        sep();
-        for (int i = 0; i < indent_; ++i) os_ << "  ";
-        os_ << "\"" << jsonEscape(k) << "\": ";
-        suppressIndent_ = true;
-    }
-    void value(const std::string& s) { write_("\"" + jsonEscape(s) + "\""); }
-    void value(int v)                { write_(std::to_string(v)); }
-    void value(std::size_t v)        { write_(std::to_string(v)); }
-    void value(double v)             {
-        if (!std::isfinite(v)) {
-            write_("null");
-            return;
-        }
-        write_(precise(v));
-    }
-    void valueRaw(const std::string& v) { write_(v); }
-
-private:
-    void maybeIndent() {
-        if (suppressIndent_) {
-            suppressIndent_ = false;
-            return;
-        }
-        for (int i = 0; i < indent_; ++i) os_ << "  ";
-    }
-    void sep() {
-        if (!needComma_.empty() && needComma_.back()) {
-            os_ << ",";
-            nl();
-        }
-        if (!needComma_.empty()) {
-            needComma_.back() = true;
-        }
-    }
-    void write_(const std::string& s) {
-        if (!suppressIndent_) {
-            sep();
-            for (int i = 0; i < indent_; ++i) os_ << "  ";
-        }
-        suppressIndent_ = false;
-        os_ << s;
-    }
-    void nl() { os_ << "\n"; }
-
-    std::ostream& os_;
-    std::vector<bool> needComma_;
-    int indent_ = 0;
-    bool suppressIndent_ = false;
-};
-
-std::string optionValue(const RunReport& report, const std::string& key) {
-    for (const auto& [k, v] : report.options) {
-        if (k == key) {
-            return v;
-        }
-    }
-    return {};
-}
-
 }  // namespace
 
 void captureRunInputs(RunReport& report, const Options& options, const char* executable) {
@@ -243,9 +108,117 @@ void verifyRunInputs(const RunReport& report, const Options& options) {
     if (report.aedtSha256 != sha256(options.aedt) || report.meshSha256 != sha256(options.mesh)) {
         throw std::runtime_error("AEDT or mesh changed during project import");
     }
+    if (report.inputPairing && report.inputPairing->manifestSha256 != sha256(options.inputPairing)) {
+        throw std::runtime_error("Input pairing manifest changed during project import");
+    }
+}
+
+void captureInputPairing(RunReport& report, const Options& options) {
+    if (options.inputPairing.empty()) return;
+    const auto digest = sha256(options.inputPairing);
+    std::istringstream text(readTextFile(options.inputPairing));
+    std::map<std::string, std::string> fields;
+    std::string line;
+    while (std::getline(text, line)) {
+        line = trim(std::move(line));
+        if (line.empty() || line.front() == '#') continue;
+        const auto equal = line.find('=');
+        if (equal == std::string::npos) {
+            throw std::runtime_error("Invalid input pairing manifest line: " + line);
+        }
+        const auto key = trim(line.substr(0, equal));
+        const auto value = trim(line.substr(equal + 1));
+        if (key.empty() || value.empty() || !fields.emplace(key, value).second) {
+            throw std::runtime_error("Empty or repeated input pairing manifest field: " + key);
+        }
+    }
+    const auto get = [&](const std::string& key) -> const std::string& {
+        const auto field = fields.find(key);
+        if (field == fields.end()) throw std::runtime_error("Missing input pairing manifest field: " + key);
+        return field->second;
+    };
+    if (get("format") != "bp-fem-input-pairing-1") {
+        throw std::runtime_error("Unsupported input pairing manifest format");
+    }
+    if (get("aedt_sha256") != report.aedtSha256 || get("mesh_sha256") != report.meshSha256) {
+        throw std::runtime_error("Input pairing manifest has an AEDT or NGMesh hash mismatch");
+    }
+    const auto frequency = [&](const std::string& key) {
+        const auto& token = get(key);
+        std::size_t end = 0;
+        double value = 0.0;
+        try {
+            value = std::stod(token, &end);
+        } catch (const std::exception&) {
+            throw std::runtime_error("Invalid frequency in input pairing manifest field: " + key);
+        }
+        if (end != token.size() || !std::isfinite(value) || value <= 0.0) {
+            throw std::runtime_error("Invalid frequency in input pairing manifest field: " + key);
+        }
+        return value;
+    };
+    const double startHz = frequency("start_hz");
+    const double endHz = frequency("end_hz");
+    if (startHz > endHz) throw std::runtime_error("Input pairing manifest frequency band is reversed");
+    InputPairingReport pairing{digest, get("design"), get("variation"), get("setup"),
+        get("sweep"), startHz, endHz, {}};
+    const std::string linePrefix = "port_line.";
+    for (const auto& [key, value] : fields) {
+        if (key.compare(0, linePrefix.size(), linePrefix) != 0) continue;
+        const auto idText = key.substr(linePrefix.size());
+        std::istringstream idStream(idText);
+        int id = -1;
+        if (!(idStream >> id) || id < 0 || idStream.peek() != std::char_traits<char>::eof()) {
+            throw std::runtime_error("Invalid AEDT port ID in input pairing manifest field: " + key);
+        }
+        std::istringstream entries(value);
+        entries.imbue(std::locale::classic());
+        InputPortLine portLine{};
+        const auto comma = [&] {
+            char separator = '\0';
+            return (entries >> separator) && separator == ',';
+        };
+        const auto point = [&](Vec3& coordinates) {
+            return (entries >> coordinates.x) && comma() && (entries >> coordinates.y)
+                && comma() && (entries >> coordinates.z) && std::isfinite(coordinates.x)
+                && std::isfinite(coordinates.y) && std::isfinite(coordinates.z);
+        };
+        if (!(entries >> portLine.startEdgeId) || !comma() || !(entries >> portLine.endEdgeId)
+            || portLine.startEdgeId < 0 || portLine.endEdgeId < 0
+            || !comma() || !point(portLine.startMeters) || !comma() || !point(portLine.endMeters)
+            || !(entries >> std::ws).eof() || !pairing.portLines.emplace(id, portLine).second) {
+            throw std::runtime_error("Invalid CAD edge integration line in input pairing manifest field: " + key);
+        }
+    }
+    report.inputPairing = std::move(pairing);
+}
+
+void captureCalibratedMatrixRunOutput(RunReport& report, const std::filesystem::path& matrix) {
+    report.sMatrixCalibratedSha256 = sha256(matrix);
+}
+
+void captureVfRunOutputs(RunReport& report, const std::filesystem::path& directory, bool hasValidation,
+                         const std::string& diagnosticMode) {
+    if (diagnosticMode.empty()) report.vfTrainingMatrixSha256 = sha256(directory / "fit_training_matrix.csv");
+    if (hasValidation) report.vfValidationMatrixSha256 = sha256(directory / "fit_validation_matrix.csv");
+    const auto probe = directory / "fit_probe_matrix.csv";
+    if (std::filesystem::exists(probe)) report.vfProbeMatrixSha256 = sha256(probe);
+    report.vfDiagnosticsSha256 = sha256(directory / "diagnostics.json");
+    const auto capture = [&](const char* filename, const char* key) {
+        report.vfExperimentHashes.emplace_back(key, sha256(directory / filename));
+    };
+    if (!diagnosticMode.empty()) {
+        capture("vf_full_order_samples.csv", "vf_full_order_samples_sha256");
+        capture("vf_full_order_sample_timing.csv", "vf_full_order_sample_timing_sha256");
+        if (diagnosticMode == "derivative") capture("vf_derivative_check.csv", "vf_derivative_check_sha256");
+    }
+    if (std::filesystem::exists(directory / "vf_model.json")) capture("vf_model.json", "vf_model_sha256");
+    if (std::filesystem::exists(directory / "fit_slope_matrix.csv")) capture("fit_slope_matrix.csv", "fit_slope_matrix_sha256");
+    if (std::filesystem::exists(directory / "vf_slope_stats.csv")) capture("vf_slope_stats.csv", "vf_slope_stats_sha256");
 }
 
 void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, const Options& options) {
+    if (options.fullSMatrix) report.schema = 4;
     report.solverVersion = env.solverVersion;
     report.buildString = env.buildString;
     report.runtimeString = env.runtimeString;
@@ -263,10 +236,11 @@ void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, con
     add("mesh", options.mesh.u8string());
     add("outDir", options.outDir.u8string());
     add("maxSweepPoints", std::to_string(options.maxSweepPoints));
+    if (options.sweepPoints) add("sweepPoints", std::to_string(*options.sweepPoints));
     add("maxIterations", std::to_string(options.maxIterations));
     add("basisOrder", std::to_string(options.basisOrder));
     add("fieldOutputOrder", std::to_string(options.fieldOutputOrder));
-    add("tolerance", precise(options.tolerance));
+    add("tolerance", report::precise(options.tolerance));
     add("writeAllFields", options.writeAllFields ? "true" : "false");
     {
         std::string s = "direct";
@@ -277,40 +251,63 @@ void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, con
             case SweepStrategy::Gawe:   s = "gawe"; break;
             case SweepStrategy::Mgawe:  s = "mgawe"; break;
             case SweepStrategy::Wcawe:  s = "wcawe"; break;
+            case SweepStrategy::Vf:     s = "vf"; break;
         }
         add("sweepStrategy", s);
     }
     add("alpsOrder", std::to_string(options.alpsOrder));
-    add("alpsExpansionFrequencyHz", precise(options.alpsExpansionFrequencyHz));
+    add("alpsExpansionFrequencyHz", report::precise(options.alpsExpansionFrequencyHz));
     add("aweOrder", std::to_string(options.aweOrder));
-    add("aweExpansionFrequencyHz", precise(options.aweExpansionFrequencyHz));
+    add("aweExpansionFrequencyHz", report::precise(options.aweExpansionFrequencyHz));
     add("gaweOrder", std::to_string(options.gaweOrder));
-    add("gaweExpansionFrequencyHz", precise(options.gaweExpansionFrequencyHz));
-    add("gaweDropTolerance", precise(options.gaweDropTolerance));
+    add("gaweExpansionFrequencyHz", report::precise(options.gaweExpansionFrequencyHz));
+    add("gaweDropTolerance", report::precise(options.gaweDropTolerance));
     add("mgawePointCount", std::to_string(options.mgawePointCount));
     add("mgaweOrder", std::to_string(options.mgaweOrder));
-    add("mgaweDropTolerance", precise(options.mgaweDropTolerance));
+    add("mgaweDropTolerance", report::precise(options.mgaweDropTolerance));
     add("wcaweOrder", std::to_string(options.wcaweOrder));
-    add("wcaweExpansionFrequencyHz", precise(options.wcaweExpansionFrequencyHz));
-    add("wcaweDropTolerance", precise(options.wcaweDropTolerance));
+    add("wcaweExpansionFrequencyHz", report::precise(options.ignoredWcaweExpansionFrequencyHz));
+    if (options.sweepStrategy == SweepStrategy::Vf) {
+        add("vfSampling", options.vfSampling);
+        if (!options.vfSlope.empty()) add("vfSlope", options.vfSlope);
+        if (!options.vfDiagnostic.empty()) add("vfDiagnostic", options.vfDiagnostic);
+        add("vfPoleCount", std::to_string(options.vfPoleCount));
+        add("vfMaxIterations", std::to_string(options.vfMaxIterations));
+        if (options.vfSampling == "adaptive-probe") {
+            add("vfSeedCount", std::to_string(options.vfSeedCount));
+            add("vfSeedLayout", options.vfChebyshevSeeds ? "chebyshev" : "uniform");
+            add("vfMaxGapHz", report::precise(options.vfMaxGapHz));
+            add("vfSolveBudget", std::to_string(options.vfSolveBudget));
+        } else {
+            add("vfTrainingPoints", std::to_string(options.vfTrainingPoints));
+        }
+        add("vfValidationPoints", std::to_string(options.vfValidationPoints));
+        add("vfAbsoluteTolerance", report::precise(options.vfAbsoluteTolerance));
+        add("vfRelativeTolerance", report::precise(options.vfRelativeTolerance));
+    }
+    add("wcaweDropTolerance", report::precise(options.wcaweDropTolerance));
     add("aweFieldPade", options.aweFieldPade ? "true" : "false");
     add("mgaweAdaptive", options.mgaweAdaptive ? "true" : "false");
     add("mgaweAdaptiveTrueResidual", options.mgaweAdaptiveTrueResidual ? "true" : "false");
-    add("mgaweTrueResidualTolerance", precise(options.mgaweTrueResidualTolerance));
+    add("mgaweTrueResidualTolerance", report::precise(options.mgaweTrueResidualTolerance));
     add("mgawe2001", options.mgawe2001 ? "true" : "false");
     std::string expansions;
     for (const auto& [frequency, order] : options.mgaweExpansions) {
         if (!expansions.empty()) expansions += ',';
-        expansions += precise(frequency) + ':' + std::to_string(order);
+        expansions += report::precise(frequency) + ':' + std::to_string(order);
     }
     add("mgaweExpansions", expansions);
     add("wcaweCheckMoments", options.wcaweCheckMoments ? "true" : "false");
     add("wcaweResidualDiagnostics", options.wcaweResidualDiagnostics ? "true" : "false");
+    if (options.reportedTrueResidualTolerance) {
+        add("reportedTrueResidualTolerance", report::precise(*options.reportedTrueResidualTolerance));
+    }
     add("portMethod",
         options.portMethod == PortMethod::Analytic    ? "analytic"
       : options.portMethod == PortMethod::Transfinite ? "tfe"
                                                        : "numerical");
     add("tfeModesPerPort", std::to_string(options.tfeModesPerPort));
+    add("wavePortExtraModes", std::to_string(options.wavePortExtraModes));
     {
         std::string ls = "auto";
         switch (options.linearSolver) {
@@ -336,196 +333,20 @@ void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, con
     add("iterativeSpmv", options.iterativeMklSpmv ? "mkl" : "native");
     add("pardisoMode", options.pardisoOutOfCore ? "ooc" : "incore");
     add("mumpsMode", options.mumpsMode);
-    add("mumpsBlrTolerance", precise(options.mumpsBlrTolerance));
+    add("mumpsBlrTolerance", report::precise(options.mumpsBlrTolerance));
     add("schwarzSubdomains", std::to_string(options.schwarzSubdomains));
     add("schwarzOverlap", std::to_string(options.schwarzOverlap));
     add("schwarzLocalSolver", options.schwarzLocalMumps ? "mumps" : "pardiso");
 }
 
-bool writeRunReport(const std::filesystem::path& path, const RunReport& report) {
-    std::ofstream out(path, std::ios::out | std::ios::trunc);
-    if (!out.good()) {
-        return false;
-    }
-    JsonWriter w(out);
-    w.beginObject();
-      w.key("schema");           w.value(report.schema);
-      w.key("status");           w.value(report.status);
-      w.key("solver_version");   w.value(report.solverVersion);
-      w.key("build");            w.value(report.buildString);
-      w.key("runtime");          w.value(report.runtimeString);
-      w.key("host");             w.value(report.hostName);
-      w.key("os");               w.value(report.osDescription);
-      w.key("cpu");              w.value(report.cpuDescription);
-      w.key("memory");           w.value(report.memoryDescription);
-      w.key("cmdline");          w.value(report.commandLine);
-      w.key("cwd");              w.value(report.workingDirectory);
-      w.key("result_directory"); w.value(report.outputDirectory);
-      w.key("inputs");
-      w.beginObject();
-        w.key("aedt_sha256"); w.value(report.aedtSha256);
-        w.key("mesh_sha256"); w.value(report.meshSha256);
-      w.endObject();
-      w.key("provenance");
-      w.beginObject();
-        w.key("git_revision"); w.value(BPFEM_GIT_REVISION);
-        w.key("git_worktree_state"); w.value(BPFEM_GIT_STATE);
-        w.key("source_sha256"); w.value(BPFEM_SOURCE_SHA256);
-        w.key("executable_sha256"); w.value(report.executableSha256);
-      w.endObject();
-      w.key("threads");
-      w.beginObject();
-        w.key("mkl_max_threads");
-        if (report.mklMaxThreads > 0) w.value(report.mklMaxThreads);
-        else w.value(std::numeric_limits<double>::quiet_NaN());
-        w.key("mkl_pardiso_max_threads");
-        if (report.mklPardisoMaxThreads > 0) w.value(report.mklPardisoMaxThreads);
-        else w.value(std::numeric_limits<double>::quiet_NaN());
-        w.key("omp_num_threads_env"); w.value(report.ompNumThreads);
-      w.endObject();
-      w.key("sweep_strategy");   w.value(report.sweepStrategyName);
-      w.key("linear_solver_backend"); w.value(report.linearSolverBackend);
-      w.key("offline_build_s"); w.value(report.offlineBuildSec);
-      w.key("port_linearization_s"); w.value(report.portLinearizationSec);
-      w.key("lanczos_operator_s"); w.value(report.lanczosOperatorSec);
-      w.key("pole_decomposition_s"); w.value(report.poleDecompositionSec);
-      w.key("orthogonalization_s"); w.value(report.orthogonalizationSec);
-      w.key("rom_projection_s"); w.value(report.romProjectionSec);
-      w.key("online_sweep_s"); w.value(report.onlineSweepSec);
-      w.key("symbolic_analysis_count");
-      w.value(static_cast<std::size_t>(report.symbolicAnalysisCount));
-      w.key("symbolic_analysis_s"); w.value(report.symbolicAnalysisSec);
-      w.key("numeric_factorization_count");
-      w.value(static_cast<std::size_t>(report.numericFactorizationCount));
-      w.key("numeric_factorization_s"); w.value(report.numericFactorizationSec);
-      w.key("factorized_rhs_solve_count");
-      w.value(static_cast<std::size_t>(report.factorizedRhsSolveCount));
-      w.key("factorized_rhs_solve_s"); w.value(report.factorizedRhsSolveSec);
-      w.key("factorized_solve_call_count");
-      w.value(static_cast<std::size_t>(report.factorizedSolveCallCount));
-      w.key("batch_rhs_max");
-      w.value(static_cast<std::size_t>(report.batchRhsMax));
-      w.key("estimated_solver_peak_kib");
-      w.value(static_cast<std::size_t>(report.estimatedSolverPeakKiB));
-
-      w.key("options");
-      w.beginObject();
-        for (const auto& [k, v] : report.options) {
-            w.key(k);
-            w.value(k == "outDir" && !report.outputDirectory.empty() ? report.outputDirectory : v);
-        }
-      w.endObject();
-
-      w.key("phases");
-      w.beginArray();
-        for (const auto& p : report.phases) {
-            w.beginObject();
-              w.key("name");           w.value(p.name);
-              w.key("elapsed_s");      w.value(p.elapsedSec);
-              w.key("end_current_mb"); w.value(p.endCurrentMb);
-              w.key("end_peak_mb");    w.value(p.endPeakMb);
-            w.endObject();
-        }
-      w.endArray();
-
-      w.key("sweep");
-      w.beginArray();
-        for (const auto& fp : report.sweep) {
-            w.beginObject();
-              w.key("freq_hz");     w.value(fp.frequencyHz);
-              w.key("assemble_s");  w.value(fp.assembleSec);
-              w.key("solve_s");     w.value(fp.solveSec);
-              w.key("residual");    w.value(fp.residual);
-              if (!fp.linearSolveStatus.empty()) {
-                  w.key("absolute_residual"); w.value(fp.absoluteResidual);
-                  w.key("linear_solve_status"); w.value(fp.linearSolveStatus);
-              }
-              w.key("iterations");  w.value(fp.iterations);
-              w.key("s11_db");      w.value(fp.s11Db);
-              w.key("s21_db");      w.value(fp.s21Db);
-            w.endObject();
-        }
-      w.endArray();
-
-      w.key("total_elapsed_s"); w.value(report.totalElapsedSec);
-      w.key("peak_memory_mb");  w.value(report.peakMemoryMb);
-    w.endObject();
-    out << "\n";
-    out.close();
-    return out.good();
+void captureRunOutputs(RunReport& report, const std::filesystem::path& sParameters) {
+    report.sParametersSha256 = sha256(sParameters);
 }
 
-bool writeTimingReport(const std::filesystem::path& path, const RunReport& report) {
-    std::ofstream out(path, std::ios::out | std::ios::trunc);
-    if (!out.good()) {
-        return false;
-    }
-
-    double totalAssembleSec = 0.0;
-    double totalSolveSec = 0.0;
-    for (const auto& fp : report.sweep) {
-        totalAssembleSec += fp.assembleSec;
-        totalSolveSec += fp.solveSec;
-    }
-
-    JsonWriter w(out);
-    w.beginObject();
-      w.key("schema");              w.value(1);
-      w.key("status");              w.value(report.status);
-      w.key("algorithm");           w.value(report.sweepStrategyName.empty()
-                                              ? optionValue(report, "sweepStrategy")
-                                              : report.sweepStrategyName);
-      w.key("basis_order");         w.value(optionValue(report, "basisOrder"));
-      w.key("max_sweep_points");    w.value(optionValue(report, "maxSweepPoints"));
-      w.key("linear_solver");       w.value(optionValue(report, "linearSolver"));
-      w.key("pardiso_mode");        w.value(optionValue(report, "pardisoMode"));
-      w.key("mumps_mode");          w.value(optionValue(report, "mumpsMode"));
-      w.key("iterative_spmv");      w.value(optionValue(report, "iterativeSpmv"));
-      w.key("schwarz_local_solver"); w.value(optionValue(report, "schwarzLocalSolver"));
-      w.key("linear_solver_backend"); w.value(report.linearSolverBackend);
-      w.key("preconditioner");      w.value(optionValue(report, "preconditioner"));
-      w.key("offline_build_s");      w.value(report.offlineBuildSec);
-      w.key("port_linearization_s"); w.value(report.portLinearizationSec);
-      w.key("lanczos_operator_s");   w.value(report.lanczosOperatorSec);
-      w.key("pole_decomposition_s"); w.value(report.poleDecompositionSec);
-      w.key("orthogonalization_s");   w.value(report.orthogonalizationSec);
-      w.key("rom_projection_s");      w.value(report.romProjectionSec);
-      w.key("online_sweep_s");         w.value(report.onlineSweepSec);
-      w.key("symbolic_analysis_count");
-      w.value(static_cast<std::size_t>(report.symbolicAnalysisCount));
-      w.key("symbolic_analysis_s");    w.value(report.symbolicAnalysisSec);
-      w.key("numeric_factorization_count");
-      w.value(static_cast<std::size_t>(report.numericFactorizationCount));
-      w.key("numeric_factorization_s"); w.value(report.numericFactorizationSec);
-      w.key("factorized_rhs_solve_count");
-      w.value(static_cast<std::size_t>(report.factorizedRhsSolveCount));
-      w.key("factorized_rhs_solve_s"); w.value(report.factorizedRhsSolveSec);
-      w.key("factorized_solve_call_count");
-      w.value(static_cast<std::size_t>(report.factorizedSolveCallCount));
-      w.key("batch_rhs_max");
-      w.value(static_cast<std::size_t>(report.batchRhsMax));
-      w.key("total_elapsed_s");     w.value(report.totalElapsedSec);
-      w.key("peak_memory_mb");      w.value(report.peakMemoryMb);
-      w.key("frequency_points");    w.value(report.sweep.size());
-      w.key("total_assemble_s");    w.value(totalAssembleSec);
-      w.key("total_solve_s");       w.value(totalSolveSec);
-      w.key("estimated_solver_peak_kib");
-      w.value(static_cast<std::size_t>(report.estimatedSolverPeakKiB));
-      w.key("phases");
-      w.beginArray();
-        for (const auto& p : report.phases) {
-            w.beginObject();
-              w.key("name");           w.value(p.name);
-              w.key("elapsed_s");      w.value(p.elapsedSec);
-              w.key("end_current_mb"); w.value(p.endCurrentMb);
-              w.key("end_peak_mb");    w.value(p.endPeakMb);
-            w.endObject();
-        }
-      w.endArray();
-    w.endObject();
-    out << "\n";
-    out.close();
-    return out.good();
+void captureMatrixRunOutputs(RunReport& report, const std::filesystem::path& matrix,
+                             const std::filesystem::path& portTable) {
+    report.sMatrixSha256 = sha256(matrix);
+    report.sMatrixPortsSha256 = sha256(portTable);
 }
 
 }  // namespace fem

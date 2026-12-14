@@ -5,6 +5,7 @@
 #include "bpfem/linalg/IterativeOperator.hpp"
 #include "bpfem/linalg/MumpsBackend.hpp"
 #include "bpfem/linalg/PardisoBackend.hpp"
+#include "bpfem/linalg/PreconIlu0.hpp"
 #include "bpfem/linalg/PreconSchwarz.hpp"
 
 #include <cmath>
@@ -163,6 +164,30 @@ void checkFactoryPreconditionerIsolation(LinearSolverKind kind) {
     check(first.solve(firstMatrix.multiply(otherExpected)), otherExpected);
 }
 
+void checkIlu0Dimensions() {
+    SparseMatrix matrix(2);
+    matrix.add(0, 0, {2.0, 0.0});
+    matrix.add(1, 1, {4.0, 0.0});
+    PreconIlu0 preconditioner;
+    preconditioner.setup(matrix);
+
+    Vector field{{2.0, 4.0}, {8.0, -4.0}};
+    preconditioner.apply(field, field);
+    require(field == Vector{{1.0, 2.0}, {2.0, -1.0}},
+            "ILU(0) changed the valid in-place solve");
+
+    for (const std::size_t size : {3, 1, 0}) {
+        Vector output;
+        bool rejected = false;
+        try {
+            preconditioner.apply(Vector(size), output);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected, "ILU(0) accepted an input length outside the prepared matrix");
+    }
+}
+
 template<class Backend>
 void testIteration(const SparseMatrix& matrix) {
     Backend solver;
@@ -238,6 +263,7 @@ void testIteration(const SparseMatrix& matrix) {
 int main() {
     try {
         const auto matrix = testMatrix();
+        checkIlu0Dimensions();
         testIteration<GmresBackend>(matrix);
         testIteration<BiCGStabBackend>(matrix);
         GmresBackend concurrent;

@@ -208,6 +208,9 @@ void PreconIlu0::apply(const std::vector<std::complex<double>>& x,
         y = x;
         return;
     }
+    if (x.size() != n_) {
+        throw std::invalid_argument("ILU(0) input size does not match the prepared matrix");
+    }
     if (y.size() != x.size()) {
         y.assign(x.size(), std::complex<double>(0.0, 0.0));
     }

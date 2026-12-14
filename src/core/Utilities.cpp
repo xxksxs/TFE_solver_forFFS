@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <regex>
 #include <sstream>
@@ -27,10 +28,11 @@ std::string trim(std::string s) {
     return s;
 }
 
-double parseEngineeringValue(std::string value) {
+double parseEngineeringValue(std::string value, EngineeringQuantity expected, std::optional<double> bareScale) {
     value = trim(value);
-    value.erase(std::remove(value.begin(), value.end(), '\''), value.end());
-    value.erase(std::remove(value.begin(), value.end(), '"'), value.end());
+    if (value.size() >= 2 && (value.front() == '\'' || value.front() == '"') && value.front() == value.back()) {
+        value = value.substr(1, value.size() - 2);
+    }
 
     static const std::regex pattern(R"(^\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*([A-Za-z]*)\s*$)");
     std::smatch match;
@@ -41,27 +43,56 @@ double parseEngineeringValue(std::string value) {
     const double numeric = std::stod(match[1].str());
     const std::string unit = match[2].str();
 
-    static const std::unordered_map<std::string, double> multipliers = {
-        {"", 1.0}, {"m", 1.0}, {"mm", 1.0e-3}, {"um", 1.0e-6}, {"nm", 1.0e-9},
-        {"Hz", 1.0}, {"kHz", 1.0e3}, {"MHz", 1.0e6}, {"GHz", 1.0e9},
-        {"THz", 1.0e12}, {"deg", 1.0}, {"W", 1.0}, {"cel", 1.0}, {"ps", 1.0e-12}
+    using Q = EngineeringQuantity;
+    struct Unit { Q quantity; double multiplier; };
+    static const std::unordered_map<std::string, Unit> units = {
+        {"m", {Q::Length, 1.0}}, {"cm", {Q::Length, 1.0e-2}}, {"mm", {Q::Length, 1.0e-3}},
+        {"um", {Q::Length, 1.0e-6}}, {"nm", {Q::Length, 1.0e-9}},
+        {"in", {Q::Length, 0.0254}}, {"mil", {Q::Length, 2.54e-5}},
+        {"Hz", {Q::Frequency, 1.0}}, {"kHz", {Q::Frequency, 1.0e3}}, {"MHz", {Q::Frequency, 1.0e6}},
+        {"GHz", {Q::Frequency, 1.0e9}}, {"THz", {Q::Frequency, 1.0e12}},
+        {"ohm", {Q::Resistance, 1.0}}, {"Ohm", {Q::Resistance, 1.0}}, {"Ohms", {Q::Resistance, 1.0}},
+        {"deg", {Q::Angle, 1.0}}, {"W", {Q::Power, 1.0}}, {"cel", {Q::Temperature, 1.0}}, {"ps", {Q::Time, 1.0e-12}}
     };
 
-    auto it = multipliers.find(unit);
-    return numeric * (it == multipliers.end() ? 1.0 : it->second);
+    double scale = bareScale.value_or(1.0);
+    if (!unit.empty()) {
+        const auto found = units.find(unit);
+        if (found == units.end()) throw std::runtime_error("Unsupported engineering unit: " + unit);
+        if (expected != Q::Any && expected != found->second.quantity) {
+            throw std::runtime_error("Incompatible engineering unit in " + value);
+        }
+        scale = found->second.multiplier;
+    } else if (!bareScale && numeric != 0.0) {
+        throw std::runtime_error("Explicit unit required for " + value);
+    }
+    if (!std::isfinite(numeric * scale)) throw std::runtime_error("Non-finite engineering value: " + value);
+    return numeric * scale;
 }
 
-std::vector<double> buildFrequencies(const SweepDefinition& sweep, int maxPoints) {
-    const int count = std::max(1, maxPoints > 0 ? std::min(maxPoints, sweep.count) : sweep.count);
+std::vector<double> buildFrequencies(const SweepDefinition& sweep, int maxPoints,
+                                     std::optional<int> requestedPoints) {
+    if (requestedPoints && (*requestedPoints < 1 || !std::isfinite(sweep.startHz)
+        || !std::isfinite(sweep.endHz) || sweep.startHz <= 0.0 || sweep.endHz < sweep.startHz
+        || (*requestedPoints > 1 && sweep.startHz == sweep.endHz))) {
+        throw std::runtime_error("--sweep-points requires a finite positive sweep band and a valid point count");
+    }
+    const int count = requestedPoints.value_or(
+        std::max(1, maxPoints > 0 ? std::min(maxPoints, sweep.count) : sweep.count));
     std::vector<double> frequencies;
     frequencies.reserve(static_cast<std::size_t>(count));
     if (count == 1) {
-        frequencies.push_back(sweep.setupFrequencyHz > 0.0 ? sweep.setupFrequencyHz : sweep.startHz);
+        frequencies.push_back(requestedPoints ? 0.5 * sweep.startHz + 0.5 * sweep.endHz
+            : (sweep.setupFrequencyHz > 0.0 ? sweep.setupFrequencyHz : sweep.startHz));
         return frequencies;
     }
     for (int i = 0; i < count; ++i) {
         const double t = static_cast<double>(i) / static_cast<double>(count - 1);
-        frequencies.push_back((1.0 - t) * sweep.startHz + t * sweep.endHz);
+        const double frequency = (1.0 - t) * sweep.startHz + t * sweep.endHz;
+        if (requestedPoints && !frequencies.empty() && frequency <= frequencies.back()) {
+            throw std::runtime_error("--sweep-points does not produce distinct frequencies in this band");
+        }
+        frequencies.push_back(frequency);
     }
     return frequencies;
 }

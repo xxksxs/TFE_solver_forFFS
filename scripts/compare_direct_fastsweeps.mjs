@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 const channels = ["S11", "S21"];
 const styles = {
   WCAWE: { color: "#b5471c", dash: "", marker: "circle" },
   MGAWE: { color: "#0066a1", dash: ' stroke-dasharray="7 4"', marker: "square" },
 };
+const validHash = (value) => typeof value === "string" && /^[a-f0-9]{64}$/i.test(value);
 
 export function readRunReport(directory, name, allowLegacy) {
   if (path.basename(directory).startsWith(".bpfem-pending-")
@@ -17,29 +18,58 @@ export function readRunReport(directory, name, allowLegacy) {
   if (report.status !== "ok" || report.sweep_strategy !== name.toLowerCase()) {
     throw new Error(`${directory}: expected a successful ${name} run`);
   }
-  const validHash = (value) => typeof value === "string" && /^[a-f0-9]{64}$/i.test(value);
-  if (report.schema >= 2 || report.inputs !== undefined) {
+  const schema = report.schema === undefined ? 1 : report.schema;
+  if (!Number.isInteger(schema) || schema < 1 || schema > 4) {
+    throw new Error(`${directory}: unsupported run report schema`);
+  }
+  if (schema === 4 && report.s_output !== "matrix") {
+    throw new Error(`${directory}: invalid schema-4 output kind`);
+  }
+  if (schema < 3) {
+    if (report.outputs !== undefined) {
+      throw new Error(`${directory}: output hashes require run report schema 3`);
+    }
+    if (!allowLegacy) {
+      throw new Error(`${directory}: legacy report has no output hash; use --allow-legacy`);
+    }
+  }
+  if (schema >= 2 || report.inputs !== undefined) {
     if (!validHash(report.inputs?.aedt_sha256) || !validHash(report.inputs?.mesh_sha256)) {
       throw new Error(`${directory}: missing or invalid recorded input SHA-256`);
     }
-  } else if (!allowLegacy) {
-    throw new Error(`${directory}: legacy report has no input hashes; use --allow-legacy to compare recorded paths`);
   }
   return report;
 }
 
+export function readRunSParameters(directory, report, parseCsv) {
+  const file = path.join(directory, "s_parameters.csv");
+  const bytes = fs.readFileSync(file);
+  let outputVerification = "legacy-unverified";
+  if (report.schema >= 3) {
+    const expected = report.outputs?.s_parameters_sha256;
+    if (!validHash(expected)) {
+      throw new Error(`${file}: missing or invalid recorded S-parameter SHA-256`);
+    }
+    if (createHash("sha256").update(bytes).digest("hex") !== expected.toLowerCase()) {
+      throw new Error(`${file}: S-parameter SHA-256 differs from run.json`);
+    }
+    outputVerification = "sha256";
+  }
+  return { rows: parseCsv(bytes.toString("utf8")), outputVerification };
+}
+
 export function validateReportedGrid(report, frequencies, directory) {
-  if (report.schema < 2 && !Array.isArray(report.sweep)) return;
+  if ((report.schema ?? 1) < 2 && !Array.isArray(report.sweep)) return;
   if (!Array.isArray(report.sweep) || report.sweep.length !== frequencies.length
       || frequencies.some((f, i) => !Number.isFinite(f) || report.sweep[i].freq_hz !== f)) {
     throw new Error(`${directory}: frequency samples differ between CSV and run.json`);
   }
 }
 
-function readRun(directory, name, readCsv, allowLegacy) {
+function readRun(directory, name, parseCsv, allowLegacy) {
   const report = readRunReport(directory, name, allowLegacy);
   const file = path.join(directory, "s_parameters.csv");
-  const rows = readCsv(file);
+  const { rows, outputVerification } = readRunSParameters(directory, report, parseCsv);
   if (!rows.length) throw new Error(`${file}: no frequency samples`);
   const readNumber = (row, column, index) => {
     const value = row[column];
@@ -65,7 +95,7 @@ function readRun(directory, name, readCsv, allowLegacy) {
     throw new Error(`${directory}: a reduced solve failed`);
   }
   validateReportedGrid(report, samples.map(({ frequencyHz }) => frequencyHz), directory);
-  return { name, directory, report, diagnostics, samples };
+  return { name, directory, report, diagnostics, samples, outputVerification };
 }
 
 export function modelSettings({ report }) {
@@ -242,9 +272,9 @@ function drawComparison(rows, names) {
   return `${svg.join("\n")}\n`;
 }
 
-export function compareAgainstDirect(resultsRoot, readCsv, writeCsv, runDirectories = {}, allowLegacy = false) {
+export function compareAgainstDirect(resultsRoot, parseCsv, writeCsv, runDirectories = {}, allowLegacy = false) {
   const load = (name) => readRun(runDirectories[name] ?? path.join(resultsRoot, `result_${name}`),
-    name, readCsv, allowLegacy);
+    name, parseCsv, allowLegacy);
   const direct = load("DIRECT");
   const models = Object.keys(styles).map(load);
   const settings = modelSettings(direct);
@@ -258,6 +288,7 @@ export function compareAgainstDirect(resultsRoot, readCsv, writeCsv, runDirector
     modelSettings: settings,
     inputs: direct.report.inputs ?? null,
     inputVerification: verification,
+    outputVerification: Object.fromEntries([direct, ...models].map((run) => [run.name, run.outputVerification])),
     directDirectory: direct.directory,
     sampleCount: rows.length,
     frequencyRangeHz: [frequencies[0], frequencies.at(-1)],

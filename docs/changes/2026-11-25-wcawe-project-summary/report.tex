@@ -1,0 +1,243 @@
+% Compile with XeLaTeX from this directory. Keep the two archived figures in figures/.
+\documentclass[UTF8,a4paper,11pt]{ctexart}
+
+\usepackage[left=22mm,right=22mm,top=23mm,bottom=24mm,headheight=15pt]{geometry}
+\usepackage{amsmath}
+\usepackage{array,booktabs,tabularx}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[unicode,colorlinks=true,allcolors=ReportBlue]{hyperref}
+
+\definecolor{ReportBlue}{HTML}{17436D}
+\definecolor{ReportGray}{HTML}{52616E}
+\hypersetup{
+  pdftitle={BP-FEM 项目审查与 WCAWE 对照汇总},
+  pdfsubject={两档 IOStructure 的 WCAWE 与 HFSS Fast Sweep 对照}
+}
+
+\ctexset{
+  section={format=\Large\bfseries\sffamily\color{ReportBlue}},
+  subsection={format=\large\bfseries\sffamily}
+}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em plus 0.12em minus 0.08em}
+\setlength{\abovecaptionskip}{0.45em}
+\setlength{\belowcaptionskip}{0.35em}
+\renewcommand{\arraystretch}{1.22}
+\setlength{\emergencystretch}{2em}
+\pagestyle{plain}
+
+% Evidence links follow the repository layout when the PDF stays beside this source.
+\newcommand{\record}[2]{\href{run:#1}{#2}}
+\newcommand{\archive}[2]{%
+  \href{run:../../../../../benchmark/comparisons/2026-11-25-wcawe-hfss-fast-sweep/#1}{#2}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcolumntype{Y}{>{\raggedleft\arraybackslash}X}
+
+\begin{document}
+
+{\color{ReportBlue}\rule{\linewidth}{1.2pt}\par}
+\vspace{0.9em}
+{\sffamily\bfseries\color{ReportBlue}\fontsize{24}{32}\selectfont
+ BP-FEM 项目审查与 WCAWE 对照汇总\par}
+\vspace{0.35em}
+{\sffamily\large\color{ReportGray}两档 IOStructure 的 HFSS Fast Sweep 幅值对照\hfill 2026-11-25\par}
+
+审查涵盖 AEDT 与网格输入、端口及有限元装配、扫频与降阶、稀疏解法、结果发布和归档。代码基线为
+\code{72318cb139f9d27e96d135f485a1092709ae8fde}，整改保留在未提交的本地工作树。
+两档正式算例各有 101 个配对频点。
+\record{../2026-11-24-bpfem-project-audit.md}{项目审查}
+\quad\record{../2026-11-24-p1-run-correctness.md}{端口与出参整改}
+\quad\archive{WCAWE-HFSS-Fast-Sweep.md}{正式算例报告}
+
+\section{已定策略与实现}
+
+\textbf{MGAWE 与 WCAWE 的实现边界。}
+两者共用网格、端口和 PEC 的物理定义，以及 S 参数提取。MGAWE 将各展开点的局部矩并入统一 Galerkin 基，WCAWE 在单展开点使用上三角校正递推，并投影各阶多项式系数。展开点、投影空间和在线方程相同时，两种方法可以在精确算术下得到相同响应。验证递推时同时核对局部矩、投影基与在线方程。
+\record{../../../src/sweep/MgaweSweep.cpp}{MGAWE 构基}
+\quad\record{../../../src/sweep/WcaweSweep.cpp}{WCAWE 实现}
+\quad\record{../../optimization/awe-family/paper-reproduction.md}{公式与适用条件}
+
+\textbf{WCAWE 展开点。}
+取实际输出起止频率的算术平均值，单点运行取该频率。求解器忽略旧选项
+\allowbreak\code{--wcawe-expansion} 并记录提示。烟测验证了 9 和 10\,GHz 两点的 9.5\,GHz 展开点、单点展开，以及传入旧选项前后 CSV 字节一致。
+\record{../../../tmp/rg-1795577522214/residual-smoke/true-residual-acceptance-smoke.json}{CLI 烟测记录}
+
+\textbf{阶数与停止条件。}
+MGAWE 每个已选展开点完成配置的矩数。局部 16 阶用例由旧版提前停在 13 阶改为完成 16 阶。相关列仍可剔除，\code{local\_orders} 与 \code{rom\_dimension} 分别记录完成的矩数与全局基维数。自适应模式完成本点的矩计算后决定是否追加展开点，\code{--mgawe-points} 保持为点数上限。
+WCAWE 按设置尝试构造目标维数。U 接近数值奇异或新列数值相关时，可以在保留有效基的情况下以较低维数结束，并记录击穿位置和原因。回代失败、递推验证失败或无可用基时仍报错。
+\record{../../../tmp/hard-order-1795525766482/red/true-residual-acceptance-smoke.json}{MGAWE 旧版复现}
+\quad\record{../../../src/fastsweep/PolynomialWcaweRecurrence.cpp}{WCAWE 递推}
+
+\textbf{真实残差报告。}
+\code{--report-true-residual} 使用最终重构场计算真实无损算子残差。超差时结果照常发布，\code{diagnostics.json} 记录 \code{unmet} 和相应频点。旧 \code{--require-true-residual} 是兼容别名。报告阈值只控制诊断状态，阶数和展开点按原策略确定。工程 MGAWE 仍按自身的残差准则自适应选点。超差用例检查了启用报告选项前后的输出 CSV 哈希一致。
+\record{../../engineering-reference.md}{现行工程参考}
+\quad\record{../../../tmp/rg-1795577522214/residual-smoke/true-residual-acceptance-smoke.json}{残差与输出回归}
+
+\textbf{ALPS 投影保护。}
+look-ahead 接受候选时，在模型可用及极点分解前逐列核对整个 $T=W^TGV$，包括三对角线外元素。归一化差超过 $10^{-8}$ 或出现非有限值就终止构建。循环置换与非相邻投影反例均覆盖分离和成对算子入口。普通五点回归通过，未触发 look-ahead，共 47 个 RHS、25 次回代调用，计数与修复前一致。完整块递推及高阶矩匹配仍待验证。
+\record{../../../src/fastsweep/LanczosPadeModel.cpp}{投影检查}
+\quad\record{../../../tests/fastsweep_tests.cpp}{单元测试}
+\quad\record{../../../tmp/ag-1795576734133/ordinary-alps.json}{普通路径回归}
+
+小波导功能验证还覆盖 AWE 的默认端口投影 Padé、逐场 Padé，使用实际端口频率律的单点工程 GAWE，以及采用端口 P1 线性化和标量 Lanczos-Padé 的 ALPS。
+\record{../2026-11-24-bpfem-project-audit.md}{各方法的审查范围}
+
+\section{项目稳定性与验证}
+
+\textbf{端口面与入射约束。}
+解析直接面编号和 sheet 后检查最终 NGMesh 面是否重复。S11/S21 要求第一物理端口提供有限正功率和有限相位，其他物理端口无正功率激励。重复面、缺激励、零功率、仅后端口入射和多物理端口入射五类小波导输入均受控失败。波导和 Pillbox 单模、双模装配烟测通过，共检查 28 个频率位置的边界装配、功率与残差。
+\record{../../../src/io/PortFaceResolver.cpp}{面解析}
+\quad\record{../../../src/post/ResultExtractor.cpp}{激励校验}
+\quad\record{../../../tmp/p1v-mwun1swq/f-port/port-assembly-smoke.json}{装配记录}
+
+\textbf{CLI 数值、材料与 APM。}
+整数和实数转换验证完整输入。具体回归为 \code{--max-sweep-points 2junk}、\code{--basis-order 0.5}、\code{--tolerance 1e-10Hz}，三者均返回非零且指出错误参数。无损仿射装配对正、负非零电导率统一标记为不适用，快扫按现有无损限制拒绝。APM 对齐同一端口平面上相反的三角形法向再累计，混合绕序波导五点烟测通过。
+\record{../../../src/app/Application.cpp}{CLI 数值入口}
+\quad\record{../../../src/fem/FEMAssembler.cpp}{材料装配}
+\quad\record{../../../src/apm/AnalyticPortBuilder.cpp}{APM 法向}
+\quad\record{../../../tmp/p2apm/apm-green-final.log}{混合绕序回归}
+
+\textbf{ILU(0) 与稀疏后端。}
+ILU(0) 检查输入长度，正常长度和原地调用通过，错误长度受控拒绝。早期小波导回归涵盖 PARDISO、ZMUMPS、GMRES、BiCGSTAB 及预条件配置。40 个配置中 21 个成功、19 个受控失败。OOC、BLR 和 Schwarz 的证据限于代表夹具功能。
+\record{../../../src/linalg/PreconIlu0.cpp}{输入长度检查}
+\quad\record{../../../tests/sparse_solver_tests.cpp}{ILU(0) 单测}
+\quad\record{../../../tmp/linalg-mwun1swq/cases-vhb1aj/summary.json}{后端回归}
+
+\textbf{AEDT Radiation。}
+导入时拒绝 Radiation 边界，诊断包含类型、名称或记录标签，以及可读的 AEDT ID。面记录和对象记录分别经 WCAWE、Direct 入口验证，四项均在读取网格前退出，返回码为 1，未发布成功目录。有效边界的控制用例通过。辐射边界的物理装配延期。
+\record{../../../src/io/AEDTParser.cpp}{导入检查}
+\quad\record{../../../tmp/rg-1795577522214/red.json}{旧版记录}
+\quad\record{../../../tmp/rg-1795577522214/green.json}{整改版记录}
+
+\textbf{结果身份与发布。}
+schema 3 的 \code{run.json} 记录已写出的 S 参数 CSV 字节 SHA-256，以及 AEDT、网格、源码和可执行文件的身份。比较和归档校验实际读取的 CSV，拒绝被替换的 CSV 或缺少必需指纹的 schema 3 记录。显式历史兼容适用于旧 schema 的比较。四个入口的 32 项回归中，10 项允许、22 项受控拒绝。并发同名运行各自发布。
+\record{../../../src/core/RunReport.cpp}{指纹写出}
+\quad\record{../../../tmp/p1v-mwun1swq/f-output/status.json}{身份回归}
+
+\textbf{回归批次。}
+11 月 24 日审查版本的 Windows native Debug、native Release、mkl Release 和 mkl-mumps Release 各通过 3 项 CTest，共 12 项。11 月 25 日整改版的 native Release 和 mkl Release 各通过 fastsweep、IO parser、sparse solver 三组 CTest，共 6 项，另有 26 项 CLI 烟测通过。该批次 CLI 与两档正式 WCAWE 算例的可执行文件 SHA-256 一致。
+\record{../2026-11-24-bpfem-project-audit.md}{历史审查记录}
+\quad\record{../../../tmp/rg-1795577522214/release-build.log}{最新构建日志}
+\quad\record{../../../tmp/rg-1795577522214/residual-smoke/true-residual-acceptance-smoke.json}{最新 CLI 记录}
+
+\clearpage
+\section{WCAWE 与 HFSS Fast Sweep 正式结果}
+
+\subsection{工况与参考来源}
+
+WCAWE 两档均使用零阶棱元、数值波端口和单线程 PARDISO，唯一展开点为 95\,GHz。
+HFSS 参考为 HFSS 2020.1.0 的原生四端口 Touchstone，沿用导出时的端口归一化。导出头及求解记录确认
+\code{HFSSDesign1 / Setup2 : Sweep} 和 \code{HFSSDesign1 / RefinedB : Sweep} 均为 Fast Sweep。
+每档 NGMesh 的 SHA-256 与相应的 HFSS 网格导出记录一致。两档分别在 90--100\,GHz、0.1\,GHz 间隔的完整网格上配对，共 202 个频点配对，无插值。Setup2 的历史幅值 CSV 与原生 Touchstone 的频率、$S_{11}$ 和 $S_{21}$ 幅值逐项相同。
+\archive{reference-setup2/setup2.profile}{Setup2 求解记录}
+\quad\archive{reference-refinedb/refinedb.log}{RefinedB 求解记录}
+\quad\archive{comparison_summary.json}{比较方法与身份}
+
+\begin{table}[!htbp]
+\centering
+\caption{两档网格和 WCAWE 离线求解配置}
+\label{tab:cases}
+\small
+\begin{tabularx}{\linewidth}{@{}lYYY@{}}
+\toprule
+档位 & 有效四面体 & 请求阶数／实际维数 & 数值分解／RHS 回代 \\
+\midrule
+Setup2   & 290,856 & 12／12 & 1／12 \\
+RefinedB & 406,035 & 16／16 & 1／16 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/s_parameter_magnitudes.pdf}
+\caption{WCAWE 与实际 HFSS Fast Sweep 的线性幅值。上排为 Setup2（Q12），下排为 RefinedB（Q16），每档 101 个配对频点。左列为 $|S_{11}|$，右列为 $|S_{21}|$。}
+\label{fig:magnitudes}
+\end{figure}
+
+\subsection{相对偏差与绝对幅值差}
+
+令 $a_\mathrm{W}=|S_\mathrm{WCAWE}|$、$a_\mathrm{H}=|S_\mathrm{HFSS}|$。逐点相对幅值偏差为
+$100|a_\mathrm{W}-a_\mathrm{H}|/a_\mathrm{H}$，全带相对 $L_2$ 为
+$100\lVert\boldsymbol{a}_\mathrm{W}-\boldsymbol{a}_\mathrm{H}\rVert_2/\lVert\boldsymbol{a}_\mathrm{H}\rVert_2$。
+参考幅值在全部采样点均非零。
+\archive{comparison_points.csv}{逐点数据}
+\quad\archive{comparison_summary.json}{幅值统计}
+
+\begin{table}[!htbp]
+\centering
+\caption{101 点相对幅值统计与绝对幅值差。括号内为对应频率，单位为 GHz。}
+\label{tab:deviations}
+\small
+\begin{tabularx}{\linewidth}{@{}llrYYY@{}}
+\toprule
+档位 & 通道 & 全带相对 $L_2$ &
+最大相对偏差（频率） & 该点绝对差 & 最大绝对差（频率） \\
+\midrule
+Setup2 & $S_{11}$ & 0.747\% & 28.96\%（90.2） & 0.002414 & 0.004978（99.8） \\
+Setup2 & $S_{21}$ & 1.054\% & 5.29\%（100.0） & 0.0002025 & 0.0002088（90.0） \\
+RefinedB & $S_{11}$ & 0.881\% & 33.35\%（90.2） & 0.005526 & 0.005569（90.1） \\
+RefinedB & $S_{21}$ & 0.269\% & 1.16\%（90.3） & 0.00006663 & 0.00006663（90.3） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/s_parameter_relative_deviation.pdf}
+\caption{相对实际 HFSS Fast Sweep 的逐点幅值偏差。Setup2（Q12）和 RefinedB（Q16）各 101 点。各通道按对应 HFSS 幅值归一化。}
+\label{fig:deviations}
+\end{figure}
+
+两档 $S_{11}$ 的最大相对偏差均发生在 90.2\,GHz。该点 HFSS 参考幅值约为 0.00834 和 0.01657，应结合表~\ref{tab:deviations} 的绝对差解读。
+原始相位随逐点表保留。Setup2 的 $S_{21}$ 原始序列呈接近 $180^\circ$ 的整体相位差，端口模符号与参考相位尚未独立对齐。统计结论限于幅值。两档网格和 WCAWE 阶数同时变化，按档分别解读结果。
+两份 HFSS 求解记录均注明自适应阶段未收敛。RefinedB 末次 Max $\Delta S$ 为 0.07956，目标为 0.01。
+\archive{reference-setup2/setup2.profile}{Setup2 自适应记录}
+\quad\archive{reference-refinedb/refinedb.log}{RefinedB 自适应记录}
+\quad\archive{WCAWE-HFSS-Fast-Sweep.md}{正式算例报告}
+
+\subsection{计时口径}
+
+\begin{table}[!htbp]
+\centering
+\caption{两档 WCAWE 运行与对应 HFSS Fast Sweep 阶段耗时}
+\label{tab:timing}
+\small
+\begin{tabularx}{\linewidth}{@{}lYYYY@{}}
+\toprule
+档位 & WCAWE 离线构基 & WCAWE 在线 101 点 & WCAWE 全流程 & HFSS 扫频阶段 \\
+\midrule
+Setup2   & 29.143\,s & 0.0169\,s & 33.564\,s & 57\,s \\
+RefinedB & 50.680\,s & 0.0111\,s & 56.382\,s & 77\,s \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+WCAWE 全流程从已有网格出发，包含工程读入和结果导出，使用 1 线程。HFSS 使用 4 核，所列耗时取归档的频率扫频阶段。两组耗时各按自身定义报告。
+\record{../../../../../benchmark/IOStructure/results/2026-11-25-wcawe-hfss-fast-sweep/run.json}{Setup2 WCAWE 运行}
+\quad\record{../../../../../benchmark/IOStructure_406035/results/2026-11-25-wcawe-hfss-fast-sweep/run.json}{RefinedB WCAWE 运行}
+
+\section{归档复核与后续}
+
+归档的 \code{replay.py} 已复算 202 个配对频点，逐点 CSV 字节和汇总 JSON 均与归档一致。按清单复核了正式比较目录 19 个文件、Setup2 和 RefinedB 两个运行目录各 7 个文件的 SHA-256。原始 Touchstone、工程、网格、输出以及可执行文件均可通过对应指纹追溯。归档批次为 \code{2026-11-25-wcawe-hfss-fast-sweep}。
+\archive{replay.py}{复算脚本}
+\quad\archive{SHA256SUMS.txt}{比较清单}
+\quad\record{../../../../../benchmark/IOStructure/results/2026-11-25-wcawe-hfss-fast-sweep/SHA256SUMS.txt}{Setup2 清单}
+\quad\record{../../../../../benchmark/IOStructure_406035/results/2026-11-25-wcawe-hfss-fast-sweep/SHA256SUMS.txt}{RefinedB 清单}
+
+\textbf{WCAWE 优先。}
+在同一网格、后端和频点下做阶数收敛及近截止压力测试，同步检查真实残差、U 对角和实际基维数。跨截止仍按传播支分段。对齐端口参考面、模符号和归一化后再评价复数相位。
+\record{../../optimization/awe-family/wcawe-implementation-skill.md}{WCAWE 实现规范}
+\quad\record{../../optimization/awe-family/validation.md}{验证口径}
+
+\textbf{原生 TFE 与广义散射矩阵。}
+当前 \code{--port-method tfe} 采用数值波端口模装配多模算子，现有烟测覆盖这一实现。模态自由度替换、倏逝支路、多激励和广义散射矩阵分别建立公式与基准。
+\record{../../optimization/transfinite-element/tfe-plan.md}{TFE 实施记录}
+
+\textbf{其余验证边界。}
+ALPS 完整块 look-ahead、矩匹配和奇点策略，以及 Radiation 的物理边界装配、APM 剪切端口识别和有损快扫需单独验证。报告的实现证据限于已列出的调用路径、夹具和 Windows MSVC 构建。原文算例的全面复现、Linux／macOS 运行验证，以及大型模型上的 OOC、BLR、Schwarz 性能均留作后续。
+\record{../../optimization/alps-sweep/README.md}{ALPS 方案}
+\quad\record{../2026-11-24-bpfem-project-audit.md}{审查边界}
+
+\end{document}

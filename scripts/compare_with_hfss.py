@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -37,33 +38,42 @@ import numpy as np
 import pandas as pd
 import matplotlib
 
+from run_output_identity import verify_s_parameters
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
-def _load_solver(path: Path) -> pd.DataFrame:
-    df = pd.read_csv(path, float_precision="round_trip").copy()
+def _load_solver(contents: bytes) -> pd.DataFrame:
+    df = pd.read_csv(io.BytesIO(contents), float_precision="round_trip").copy()
     df["freq_GHz"] = df["freq_Hz"].astype(float) / 1e9
     df["S11_mag"] = np.hypot(df["S11_real"], df["S11_imag"])
     df["S21_mag"] = np.hypot(df["S21_real"], df["S21_imag"])
     return df.sort_values("freq_GHz").reset_index(drop=True)
 
 
-def _validate_run(path, data, allow_legacy):
+def _load_run(path, allow_legacy):
     if path.parent.name.startswith(".bpfem-pending-") or os.path.lexists(path.parent / "run.json.pending"):
         raise ValueError(f"{path}: unfinished or failed run")
+    sidecar = path.parent / "run.json"
+    report = None
+    if os.path.lexists(sidecar):
+        report = json.loads(sidecar.read_text(encoding="utf-8"))
+        if not isinstance(report, dict) or report.get("status") != "ok":
+            raise ValueError(f"{path}: expected a successful solver run report")
+    elif not allow_legacy:
+        raise ValueError(f"{path}: missing run.json; use --allow-legacy for historical CSVs")
+    contents = path.read_bytes()
+    digest = None if report is None else verify_s_parameters(report, contents, path, allow_legacy=allow_legacy)
+    data = _load_solver(contents)
     frequencies = data["freq_Hz"].to_numpy(dtype=float)
     if (not len(frequencies) or not np.all(np.isfinite(data[["freq_Hz", "S11_mag", "S21_mag"]]))
             or frequencies[0] <= 0 or np.any(np.diff(frequencies) <= 0)):
         raise ValueError(f"{path}: expected finite S parameters at distinct positive frequencies")
-    sidecar = path.parent / "run.json"
-    report = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.exists() else None
+    verification = {"csv": str(path.resolve()), "output_verification": "sha256" if digest else "legacy-unverified"}
     if report is None:
-        if allow_legacy:
-            return {"csv": str(path.resolve()), "verification": "legacy-csv-only"}
-        raise ValueError(f"{path}: missing run.json; use --allow-legacy for historical CSVs")
-    if report.get("status") != "ok":
-        raise ValueError(f"{path}: solver run did not succeed")
+        verification["verification"] = "legacy-csv-only"
+        return data, verification
     samples = report.get("sweep")
     modern = report.get("schema", 1) >= 2 or "inputs" in report
     if modern or samples is not None:
@@ -74,20 +84,18 @@ def _validate_run(path, data, allow_legacy):
     port = options["portMethod"]
     physical = {"basis_order": int(options["basisOrder"]), "port_method": port,
                 "tfe_modes_per_port": int(options["tfeModesPerPort"]) if port == "tfe" else None}
-    verification = {"csv": str(path.resolve()), "physical": physical, "paths": {
+    verification.update(physical=physical, paths={
         key: str(Path(report["cwd"]) / options[key]) for key in ("aedt", "mesh")
-    }}
+    })
     if modern:
         fingerprints = report.get("inputs") or {}
         for key in ("aedt_sha256", "mesh_sha256"):
             if not re.fullmatch("[0-9a-f]{64}", str(fingerprints.get(key, "")).lower()):
                 raise ValueError(f"{path}: missing or invalid recorded input SHA-256")
         verification.update(verification="sha256", inputs=fingerprints)
-    elif allow_legacy:
-        verification["verification"] = "legacy-path-only"
     else:
-        raise ValueError(f"{path}: report has no input hashes; use --allow-legacy for historical runs")
-    return verification
+        verification["verification"] = "legacy-path-only"
+    return data, verification
 
 
 def _check_compatibility(records, grids, allow_physical_variation, interpolate):
@@ -168,7 +176,8 @@ def main(argv: list[str]) -> int:
         type=Path,
         help="Scan immediate child directories for s_parameters.csv and compare all runs.",
     )
-    parser.add_argument("--allow-legacy", action="store_true", help="Allow historical runs without input hashes.")
+    parser.add_argument("--allow-legacy", action="store_true",
+                        help="Allow historical runs without a verifiable S-parameter SHA-256.")
     parser.add_argument("--allow-physical-variation", action="store_true",
                         help="Allow deliberate changes to basis order or port formulation.")
     parser.add_argument("--interpolate", action="store_true",
@@ -184,8 +193,7 @@ def main(argv: list[str]) -> int:
         if label in source_records:
             parser.error(f"Repeated run label: {label}")
         path = Path(filename)
-        data = _load_solver(path)
-        source_records[label] = _validate_run(path, data, args.allow_legacy)
+        data, source_records[label] = _load_run(path, args.allow_legacy)
         return data
 
     baselines: dict[str, pd.DataFrame] = {}

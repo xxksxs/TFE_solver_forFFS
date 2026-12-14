@@ -5,7 +5,7 @@
 ## 检查项
 
 - 内部频率使用 Hz。
-- 坐标解释与 NGMesh 文件一致。
+- 核对 NGMesh 单位。无单位积分线坐标采用网格单位，非零去嵌距离须指定长度单位。
 - 相对介电常数、磁导率和电导率来自 AEDT 材料块。
 - 有损材料产生合理衰减。
 
@@ -23,4 +23,4 @@
 - `../../include/bpfem/core/Types.hpp`
 - `../../src/io/AEDTParser.cpp`
 - `../../src/io/NGMeshParser.cpp`
-- `../../src/fem/FEMAssembler.cpp`
+- [材料赋值](../../src/fem/MaterialAssignment.cpp)、[单元缓存](../../src/fem/ElementIntegration.cpp)与[逐频装配](../../src/fem/FEMAssembler.cpp)

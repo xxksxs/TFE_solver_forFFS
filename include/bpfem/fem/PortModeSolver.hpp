@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -23,6 +24,14 @@ struct PortMode {
     std::vector<std::pair<int, double>> edgeDofs;
     std::vector<std::pair<int, double>> couplingWeights;
     std::vector<PortQuadraturePoint> quadrature;
+    double relativePermittivity = 1.0;
+    double relativePermeability = 1.0;
+    std::optional<double> lumpedResistanceOhm;
+
+    // Geometric k_c² is independent of a uniform transverse filling.
+    double effectiveCutoffWavenumberSquared() const;
+    double cutoffFrequencyHz() const;
+    double boundaryAdmittanceScale() const;
 };
 
 // Multi-mode port description used by the transfinite-element (TFE) path.
@@ -43,6 +52,18 @@ public:
     PortModeSolver(const Mesh& mesh, const EdgeTopology& topology);
 
     const PortMode& solve(int faceId) const;
+
+    // Configure a uniform, lossless, isotropic port cross-section.
+    void setUniformMaterial(int faceId, double epsR, double muR) const;
+
+    // Sparse global weights for the line integral of the tangential FEM field.
+    // Both endpoints are in metres and the line direction is start to end.
+    std::vector<std::pair<int, double>> integrationLineWeights(
+        int faceId, const Vec3& start, const Vec3& end) const;
+    double modeVoltage(int faceId, const std::vector<std::pair<int, double>>& weights) const;
+    void orientSingleMode(int faceId, const std::vector<std::pair<int, double>>& weights) const;
+    void setLumpedPort(int faceId, const std::vector<std::pair<int, double>>& weights,
+                       double resistanceOhm) const;
 
     // Numerical multi-mode eigensolve on the port-face mesh. Returns the
     // lowest `count` non-spurious modes (ascending k_c^2) computed from the
@@ -76,7 +97,9 @@ private:
     std::unordered_map<std::uint64_t, std::pair<int, int>> edgeDofsByNodePair_;
     mutable std::map<int, PortMode> cache_;
     mutable std::map<int, MultiPortMode> multiCache_;
+    mutable std::map<int, std::pair<double, double>> uniformMaterials_;
 
+    void applyUniformMaterial(int faceId, PortMode& mode) const;
     PortMode computeMode(int faceId) const;
     std::pair<int, int> edgeDofsForNodes(int aNode, int bNode) const;
     static std::uint64_t edgeKey(int aNode, int bNode);

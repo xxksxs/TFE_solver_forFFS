@@ -1,13 +1,16 @@
 #include "bpfem/io/NGMeshParser.hpp"
 
+#include "bpfem/core/MeshValidation.hpp"
 #include "bpfem/core/Utilities.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
+#include <utility>
 
 namespace fem {
 
@@ -143,6 +146,10 @@ Mesh NGMeshParser::parse(const std::filesystem::path& path) const {
     }
     std::sort(mesh.pointIds.begin(), mesh.pointIds.end());
     removeBackgroundMesh(mesh);
+    for (const auto& tet : mesh.tetrahedra) checkedTetrahedron(mesh, tet);
+    for (const auto& tri : mesh.surfaceTriangles) {
+        checkedElementPoints(mesh, tri.vertexIds, "triangle", tri.id);
+    }
     return mesh;
 }
 
@@ -164,7 +171,10 @@ void NGMeshParser::parseBody(const std::string& line, Mesh& mesh) {
         }
     }
     if (body.id >= 0) {
-        mesh.bodies[body.id] = body;
+        const int id = body.id;
+        if (!mesh.bodies.emplace(id, std::move(body)).second) {
+            throw std::runtime_error("Duplicate NGMesh body ID " + std::to_string(id));
+        }
     }
 }
 
@@ -225,11 +235,17 @@ void NGMeshParser::parsePoint(const std::string& line, Mesh& mesh) {
     std::string token;
     int id = -1;
     Vec3 p;
-    ss >> token >> id >> token >> p.x >> p.y >> p.z;
-    if (id > 0) {
-        mesh.pointsById[id] = p;
-        mesh.pointIds.push_back(id);
+    if (!(ss >> token >> id) || id <= 0) {
+        throw std::runtime_error("Invalid NGMesh point ID in " + line);
     }
+    if (!(ss >> token) || token != "coords" || !(ss >> p.x >> p.y >> p.z)
+        || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+        throw std::runtime_error("Invalid NGMesh coordinates for point ID " + std::to_string(id));
+    }
+    if (!mesh.pointsById.emplace(id, p).second) {
+        throw std::runtime_error("Duplicate NGMesh point ID " + std::to_string(id));
+    }
+    mesh.pointIds.push_back(id);
 }
 
 int NGMeshParser::parseFacet(const std::string& line, Mesh& mesh) {

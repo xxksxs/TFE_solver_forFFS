@@ -10,7 +10,7 @@
 
 ## MVP 状态
 
-CLI 入口（默认）：
+通过以下 CLI 选项启用 APM。默认端口方法为 `numerical`。
 
 ```powershell
 .\build\Release\bp_fem_solver.exe --basis-order 1 --port-method analytic
@@ -20,6 +20,6 @@ CLI 入口（默认）：
 
 ## 与 TFE 的关系
 
-APM = TFE 在 `--tfe-modes-per-port 1` 时的退化情形。两条路径的数值结果在所有频点上等价到 1e-13 量级（同样的端口面 dof 集合、同样的解析 TE10 公式、同样的 mass-projection 流程）。
+当前 `--port-method tfe --tfe-modes-per-port 1` 与 NPM 都使用端口网格求得的数值主模。小波导五点验证中，这两条路径的复数 S 参数一致。APM 使用解析 TE10 再投影到端口网格，模场和相位受面方向与离散投影约定影响。
 
 如需多模端口建模，使用 `--port-method tfe`，详见 `../transfinite-element/`。

@@ -36,65 +36,30 @@ When OFF (default), emit VisIt-friendly cells: VTK_TETRA (type 10) at order 1 \
 and VTK_QUADRATIC_TETRA (type 24) at order 2. Order 3 is ParaView-only."
        OFF)
 
-add_library(bp_fem_core STATIC
-    src/app/Application.cpp
-    src/apm/AnalyticPortBuilder.cpp
-    src/bc/AbsorbingBC.cpp
-    src/bc/FiniteConductorBC.cpp
-    src/bc/ImpedanceBC.cpp
-    src/bc/WavePortBC.cpp
-    src/core/Logger.cpp
-    src/core/Math.cpp
-    src/core/RunEnvironment.cpp
-    src/core/RunReport.cpp
-    src/core/Types.cpp
-    src/core/Utilities.cpp
-    src/factory/SparseSolverFactory.cpp
-    src/factory/SweepStrategyFactory.cpp
-    src/fastsweep/FastSweepDiagnostics.cpp
-    src/fastsweep/GalerkinReducedModel.cpp
-    src/fastsweep/LinearAlgebra.cpp
-    src/fastsweep/LanczosPadeModel.cpp
-    src/fastsweep/PadeApproximant.cpp
-    src/fastsweep/PolynomialMomentRecurrence.cpp
-    src/fastsweep/PolynomialPortMomentBuilder.cpp
-    src/fastsweep/PolynomialWcaweRecurrence.cpp
-    src/fastsweep/PortModeUtilities.cpp
-    src/fastsweep/UpperTriangularBlockAction.cpp
-    src/fastsweep/WellConditionedBasisBuilder.cpp
-    src/fem/EdgeTopology.cpp
-    src/fem/FEMAssembler.cpp
-    src/fem/PortModeSolver.cpp
-    src/io/AEDTParser.cpp
-    src/io/NGMeshParser.cpp
-    src/io/PortFaceResolver.cpp
-    src/linalg/BiCGStabBackend.cpp
-    src/linalg/BiCGStabSolver.cpp
-    src/linalg/GmresBackend.cpp
-    src/linalg/GmresSolver.cpp
-    src/linalg/MklPardisoSolver.cpp
-    src/linalg/IterativeOperator.cpp
-    src/linalg/MumpsBackend.cpp
-    src/linalg/PardisoBackend.cpp
-    src/linalg/PreconIlu0.cpp
-    src/linalg/PreconJacobi.cpp
-    src/linalg/PreconSchwarz.cpp
-    src/linalg/SparseMatrix.cpp
-    src/post/OutputWriter.cpp
-    src/post/ResultExtractor.cpp
-    src/sweep/AlpsSweep.cpp
-    src/sweep/AweSweep.cpp
-    src/sweep/DirectSweep.cpp
-    src/sweep/GaweSweep.cpp
-    src/sweep/MgaweSweep.cpp
-    src/sweep/WcaweSweep.cpp
-    src/tfe/TransfiniteElementBuilder.cpp
-)
+# Each internal object is compiled once. Consumers still link one static bp_fem_core archive.
+add_library(bpfem_config INTERFACE)
+target_include_directories(bpfem_config INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+set(_bpfem_modules bpfem_base bpfem_linalg bpfem_fem bpfem_post bpfem_algorithms bpfem_application)
+add_library(bp_fem_core STATIC)
+target_link_libraries(bp_fem_core PUBLIC bpfem_config)
+foreach(_module IN LISTS _bpfem_modules)
+    add_library(${_module} OBJECT)
+    target_link_libraries(${_module} PRIVATE bpfem_config)
+    target_sources(bp_fem_core PRIVATE $<TARGET_OBJECTS:${_module}>)
+endforeach()
 
-target_include_directories(bp_fem_core
-    PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-)
+include(cmake/CoreSources.cmake)
+include(cmake/LinearAlgebraSources.cmake)
+include(cmake/ModelSources.cmake)
+include(cmake/PostSources.cmake)
+include(cmake/SweepSources.cmake)
+include(cmake/ApplicationSources.cmake)
+
+target_link_libraries(bpfem_linalg PRIVATE bpfem_base)
+target_link_libraries(bpfem_fem PRIVATE bpfem_base bpfem_linalg)
+target_link_libraries(bpfem_post PRIVATE bpfem_base bpfem_fem)
+target_link_libraries(bpfem_algorithms PRIVATE bpfem_base bpfem_linalg bpfem_fem bpfem_post)
+target_link_libraries(bpfem_application PRIVATE bpfem_base bpfem_linalg bpfem_fem bpfem_post bpfem_algorithms)
 
 find_package(Git QUIET)
 set(_provenance_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -104,15 +69,16 @@ add_custom_target(bpfem_build_provenance
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildProvenance.cmake"
     BYPRODUCTS "${_provenance_dir}/BpfemBuildProvenance.hpp"
     VERBATIM)
-add_dependencies(bp_fem_core bpfem_build_provenance)
-target_include_directories(bp_fem_core PRIVATE "${_provenance_dir}")
+add_dependencies(bpfem_base bpfem_build_provenance)
+target_include_directories(bpfem_base PRIVATE "${_provenance_dir}")
 if(NOT WIN32)
     find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+    target_link_libraries(bpfem_base PRIVATE OpenSSL::Crypto)
     target_link_libraries(bp_fem_core PRIVATE OpenSSL::Crypto)
 endif()
 
 if(BPFEM_OUTPUT_PARAVIEW)
-    target_compile_definitions(bp_fem_core PUBLIC BPFEM_OUTPUT_PARAVIEW)
+    target_compile_definitions(bpfem_config INTERFACE BPFEM_OUTPUT_PARAVIEW)
 endif()
 
 set(_solver_backends "GMRES, BiCGSTAB")
@@ -122,8 +88,9 @@ endif()
 if(BPFEM_USE_MKL)
     find_package(MKL CONFIG QUIET)
     if(MKL_FOUND)
-        target_compile_definitions(bp_fem_core PUBLIC BPFEM_USE_MKL)
-        target_link_libraries(bp_fem_core PUBLIC MKL::MKL)
+        target_compile_definitions(bpfem_config INTERFACE BPFEM_USE_MKL)
+        # Public MklPardisoSolver.hpp exposes MKL_INT and must use the same ABI as the archive.
+        target_link_libraries(bpfem_config INTERFACE MKL::MKL)
         string(APPEND _solver_backends ", oneMKL PARDISO")
     elseif(BPFEM_REQUIRE_MKL)
         message(FATAL_ERROR "oneMKL is required for this build. Set MKL_DIR to the directory with MKLConfig.cmake.")
@@ -143,8 +110,8 @@ if(BPFEM_USE_MUMPS)
     if(NOT BPFEM_MUMPS_LIBRARIES)
         message(FATAL_ERROR "Set BPFEM_MUMPS_LIBRARIES to the sequential ZMUMPS libraries and dependencies.")
     endif()
-    target_compile_definitions(bp_fem_core PUBLIC BPFEM_USE_MUMPS)
-    target_include_directories(bp_fem_core PRIVATE "${BPFEM_MUMPS_INCLUDE_DIR}")
+    target_compile_definitions(bpfem_config INTERFACE BPFEM_USE_MUMPS)
+    target_include_directories(bpfem_linalg PRIVATE "${BPFEM_MUMPS_INCLUDE_DIR}")
     if(BPFEM_MUMPS_LINK_DIRECTORIES)
         target_link_directories(bp_fem_core INTERFACE ${BPFEM_MUMPS_LINK_DIRECTORIES})
     endif()
@@ -157,17 +124,57 @@ add_executable(bp_fem_solver src/main.cpp)
 target_link_libraries(bp_fem_solver PRIVATE bp_fem_core)
 
 enable_testing()
-add_executable(fastsweep_tests tests/fastsweep_tests.cpp)
+add_executable(application_tests tests/application_tests.cpp)
+target_link_libraries(application_tests PRIVATE bp_fem_core)
+add_test(NAME application_tests COMMAND application_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/rectangular-waveguide")
+set_tests_properties(application_tests PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1")
+add_executable(fastsweep_tests
+    tests/fastsweep_tests.cpp
+    tests/fastsweep/SolverLifecycle.cpp
+    tests/fastsweep/MomentsAndPade.cpp
+    tests/fastsweep/Lanczos.cpp
+    tests/fastsweep/WcaweRecurrence.cpp
+    tests/fastsweep/GalerkinProjection.cpp
+    tests/fastsweep/WavePorts.cpp
+    tests/fastsweep/ScatteringMatrix.cpp
+    tests/fastsweep/Diagnostics.cpp
+)
 target_link_libraries(fastsweep_tests PRIVATE bp_fem_core)
 add_test(NAME fastsweep_tests COMMAND fastsweep_tests)
+add_executable(vector_fitting_tests tests/vector_fitting_tests.cpp)
+target_link_libraries(vector_fitting_tests PRIVATE bp_fem_core)
+add_test(NAME vector_fitting_tests COMMAND vector_fitting_tests)
+add_executable(vf_probe_sampling_tests tests/vf_probe_sampling_tests.cpp)
+target_link_libraries(vf_probe_sampling_tests PRIVATE bp_fem_core)
+add_test(NAME vf_probe_sampling_tests COMMAND vf_probe_sampling_tests)
+if(BPFEM_USE_MKL AND MKL_FOUND)
+    set_tests_properties(vector_fitting_tests PROPERTIES LABELS "vf;fit-onemkl")
+    set_tests_properties(vf_probe_sampling_tests PROPERTIES LABELS "vf;sampling;notch-onemkl")
+else()
+    set_tests_properties(vector_fitting_tests PROPERTIES LABELS "vf;fit-unavailable")
+    set_tests_properties(vf_probe_sampling_tests PROPERTIES LABELS "vf;sampling")
+endif()
 add_executable(io_parser_tests tests/io_parser_tests.cpp)
 target_link_libraries(io_parser_tests PRIVATE bp_fem_core)
 add_test(NAME io_parser_tests COMMAND io_parser_tests)
+add_executable(s_matrix_calibration_tests tests/s_matrix_calibration_tests.cpp)
+target_link_libraries(s_matrix_calibration_tests PRIVATE bp_fem_core)
+add_test(NAME s_matrix_calibration_tests COMMAND s_matrix_calibration_tests)
 add_executable(sparse_solver_tests tests/sparse_solver_tests.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(sparse_solver_tests PRIVATE bp_fem_core Threads::Threads)
 add_test(NAME sparse_solver_tests COMMAND sparse_solver_tests)
 
+set(_bpfem_executables
+    bp_fem_solver
+    application_tests
+    fastsweep_tests
+    vector_fitting_tests
+    vf_probe_sampling_tests
+    io_parser_tests
+    s_matrix_calibration_tests
+    sparse_solver_tests
+)
 set(_solver_runtime_files)
 if(WIN32 AND BPFEM_USE_MKL AND MKL_FOUND AND NOT MKL_LINK STREQUAL "static")
     # MKL loads architecture-specific kernels at runtime. They are not all
@@ -204,10 +211,9 @@ if(_solver_runtime_files)
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             ${_solver_runtime_files} "$<TARGET_FILE_DIR:bp_fem_solver>"
         VERBATIM)
-    add_dependencies(bp_fem_solver bpfem_solver_runtime)
-    add_dependencies(fastsweep_tests bpfem_solver_runtime)
-    add_dependencies(io_parser_tests bpfem_solver_runtime)
-    add_dependencies(sparse_solver_tests bpfem_solver_runtime)
+    foreach(_target IN LISTS _bpfem_executables)
+        add_dependencies(${_target} bpfem_solver_runtime)
+    endforeach()
 endif()
 
 # Logger uses GetProcessMemoryInfo (Psapi) on Windows for the working-set /
@@ -218,16 +224,10 @@ if(WIN32)
     target_link_libraries(bp_fem_core PRIVATE psapi bcrypt)
 endif()
 
-if(MSVC)
-    target_compile_options(bp_fem_core PRIVATE /W4 /permissive- /EHsc /utf-8)
-    target_compile_options(bp_fem_solver PRIVATE /W4 /permissive- /EHsc /utf-8)
-    target_compile_options(fastsweep_tests PRIVATE /W4 /permissive- /EHsc /utf-8)
-    target_compile_options(io_parser_tests PRIVATE /W4 /permissive- /EHsc /utf-8)
-    target_compile_options(sparse_solver_tests PRIVATE /W4 /permissive- /EHsc /utf-8)
-else()
-    target_compile_options(bp_fem_core PRIVATE -Wall -Wextra -pedantic)
-    target_compile_options(bp_fem_solver PRIVATE -Wall -Wextra -pedantic)
-    target_compile_options(fastsweep_tests PRIVATE -Wall -Wextra -pedantic)
-    target_compile_options(io_parser_tests PRIVATE -Wall -Wextra -pedantic)
-    target_compile_options(sparse_solver_tests PRIVATE -Wall -Wextra -pedantic)
-endif()
+foreach(_target IN LISTS _bpfem_modules _bpfem_executables)
+    if(MSVC)
+        target_compile_options(${_target} PRIVATE /W4 /permissive- /EHsc /utf-8)
+    else()
+        target_compile_options(${_target} PRIVATE -Wall -Wextra -pedantic)
+    endif()
+endforeach()
