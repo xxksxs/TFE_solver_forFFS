@@ -19,7 +19,7 @@ ctest --test-dir build_pardiso -C Release --output-on-failure
 .\build_pardiso\Release\bp_fem_solver.exe --aedt IOStructure.aedt --mesh current.ngmesh --sweep direct --linear-solver direct --max-sweep-points 1 --out result_smoke
 ```
 
-该示例使用 Visual Studio 多配置生成器。每次运行会重建指定输出根目录下该策略的结果子目录。做对照实验时使用独立的 `--out`。
+该示例使用 Visual Studio 多配置生成器。遇到已有的同名结果目录时，发布器会生成带运行标识的新目录。实际结果路径见日志和 `run.json`。对照实验建议使用独立的 `--out`。
 
 ## 查阅入口
 
@@ -27,6 +27,7 @@ ctest --test-dir build_pardiso -C Release --output-on-failure
 |---|---|
 | 构建、CLI、输入和输出 | [工程参考](engineering-reference.md) |
 | 调用链、模块、依赖、线性求解器 | [架构](architecture/README.md) · [求解器选择](architecture/solver-selection.md) · [文档地图](overview/document-map.md) |
+| 架构重构与回归证据 | [2026-12-16 变更记录](changes/2026-12-16-architecture.md) · [数学过程与源码](architecture/algorithm-map.md) |
 | 物理、装配、线性代数和不变量 | [原语](primitives/README.md) |
 | AWE、MGAWE、WCAWE 现行公式接线和命令 | [公式复现](optimization/awe-family/paper-reproduction.md) |
 | ALPS 现行实现 | [ALPS 专题](optimization/alps-sweep/README.md) |

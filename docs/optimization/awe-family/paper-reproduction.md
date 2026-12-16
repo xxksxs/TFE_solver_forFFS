@@ -1,5 +1,24 @@
 # AWE、MGAWE 与 WCAWE 公式复现
 
+## 第 4.6 节的固定多点对照
+
+本节下表描述原外积方程。选择 [显式模态替换](../transfinite-element/README.md) 时，仅支持固定 `--mgawe-model paper`。可输出完整矩阵。矩阵的端口交叉块和端口自块按频率更新并一起插值，激励在配对归一化下对频率为一次函数。真实残差按式 (6.139) 的紧凑坐标计算。
+
+沿用 `--sweep mgawe --mgawe-points 3 --mgawe-order 12`，通过 `--mgawe-model` 选择路径。新增三种路径使用 `--s-output legacy`，要求双端口各留一个传播模，仅端口 1 激励、无损、带宽大于零。原 N 端口矩阵入口保持原实现。
+
+| 模式 | 系数 | 局部递推 | 最终检验 |
+|---|---|---|---|
+| `taylor`（默认固定点） | 各点局部 Taylor | 原始矩 | Vᵀ |
+| `chebyshev` | 全带插值 | 原始矩 | Vᵀ |
+| `residual` | 全带插值 | 式 (3-6) 残差矩 | Vᵀ |
+| `paper` | 全带插值 | 式 (3-6) 残差矩 | 式 (3-7) Vᴴ |
+
+在频带归一化坐标 ξ 上，系统中 K−k²M 可精确表示到二次。保留端口耦合向量，使用相同 Chebyshev–Lobatto 节点插值导纳和激励。矩阵次数 `--mgawe-matrix-degree` 为 2 至 24，激励次数 `--mgawe-rhs-degree` 为 1 至 24，均默认 8。次数不同时在较高次数的网格上求系数，较低次项按目标截断。使用实坐标 ξ 替代 s=jξ 时相应幂次的 j 因子抵消。把同一套系数平移到各展开点，非节点处也使用插值的零阶项，在线仍使用这套全带系数。
+
+残差矩在每个展开点的局部空间内计算投影系数，再回代残差系数，局部正交后汇入全局空间。线性相关的候选方向不计入有效维数，仍执行设定的各阶回代。`--report-true-residual 1e-3` 对照原物理方程，只作报告。插值次数、局部阶数、最终有效维数和输出频点数分别记录。详见[变更说明](../../changes/2026-12-16-sweep46.md)。
+
+## 既有 Taylor 路径
+
 在支持的无损 FEM 工程上，三种方法使用局部坐标 t=(k−k₀)/k₀。
 对于 MGAWE 和 WCAWE，这也是论文变量 (s−s₀)/s₀（s=j2πf）。
 缩放后的第 r 阶系数是原坐标系数乘以相应尺度的 r 次幂。
@@ -10,9 +29,9 @@ GAWE 使用单展开点的 MGAWE 工程路径，在归一化波数平方坐标�
 | Reddy、Deshpande，NASA/CR-97-206261 | (21)–(22) Taylor 系数和场矩 | PolynomialPortMomentBuilder::buildTaylorSeries、PolynomialMomentRecurrence::generatePolynomialMoments |
 | 同上 | (24)–(26) Padé 线性方程与求值 | PadeApproximant::build；AweSweep 的 --awe-field-pade 逐场分量求值后再提取 S 参数 |
 | Slone 等，2001 MGAWE，第 III、V 节；2002 MGAWE，式 (9)、(12)–(16) | 局部矩、统一空间和在线投影。2001 使用共轭转置，2002 使用普通转置 | MgaweSweep::build、GalerkinReducedModel::build 和 solveReduced |
-| 同上 | (19)、(25)–(27) 残差驱动选点 | --mgawe-adaptive，MgaweSweep.cpp 中的 nextExpansion。每个选定点计算设定数量的矩 |
+| 同上 | (19)、(25)–(27) 残差驱动选点 | --mgawe-adaptive，[MgaweAdaptive.cpp 中的 nextExpansion](../../../src/sweep/mgawe/MgaweAdaptive.cpp)。每个选定点计算设定数量的矩 |
 | Slone、Lee、Lee，2003 WCAWE | (7)–(9) 校正递推和 MGS | PolynomialWcaweRecurrence、UpperTriangularBlockAction、WellConditionedBasisBuilder |
-| 同上 | (2)、(4)–(5)、Algorithm 1 | WcaweSweep::projectPolynomial 预投影每阶矩阵和右端项，solveReduced 用 Horner 求各频率的降阶系统 |
+| 同上 | (2)、(4)–(5)、Algorithm 1 | [WcaweSweep::projectPolynomial](../../../src/sweep/wcawe/WcaweProjection.cpp) 预投影每阶矩阵和右端项，solveReduced 用 Horner 求各频率的降阶系统 |
 
 参考原文：[AWE](https://ntrs.nasa.gov/api/citations/19980006278/downloads/19980006278.pdf) · [MGAWE 2002](https://bpb-us-w2.wpmucdn.com/u.osu.edu/dist/3/47088/files/2017/06/slon02a-1m1cnmt.pdf) · [WCAWE 2003](https://bpb-us-w2.wpmucdn.com/u.osu.edu/dist/3/47088/files/2017/06/slon03b-2med5w4.pdf)。
 [MGAWE 2001 作者公开全文](https://www.researchgate.net/publication/3011305_Multipoint_Galerkin_asymptotic_waveform_evaluation_for_model_order_reduction_of_frequency_domain_FEM_electromagnetic_radiation_problems)。

@@ -1,7 +1,7 @@
 #include "bpfem/sweep/direct/DirectSweep.hpp"
+#include "ModalDirect.hpp"
 
 #include "bpfem/fastsweep/FastSweepDiagnostics.hpp"
-#include "bpfem/post/SweepOutput.hpp"
 #include "bpfem/linalg/SolveResidual.hpp"
 #include "bpfem/sweep/FullOrderPortSampler.hpp"
 
@@ -36,7 +36,7 @@ SweepResult runDirectMatrix(const std::vector<double>& frequencies, const SweepC
     root.model = "unit_incident_s_matrix";
     std::vector<fastsweep::FastSweepDiagnostics> columns(n, root);
     for (double frequency : frequencies) {
-        auto sample = solveFullOrderMatrixSample(ctx, frequency,
+        auto sample = solveDirectMatrixSample(ctx, frequency,
             [&](std::size_t incident, const SolveResult& solve) {
                 if (ctx.onMatrixFieldSolved && ctx.wantsMatrixField && ctx.wantsMatrixField(incident, frequency)) {
                     ctx.onMatrixFieldSolved(incident, frequency, solve.field);
@@ -57,10 +57,10 @@ SweepResult runDirectMatrix(const std::vector<double>& frequencies, const SweepC
         output.matrixPoints.push_back(std::move(sample.point));
         output.lastFrequencyHz = frequency;
     }
-    const post::SweepOutput files(ctx.outputDirectory);
-    files.diagnostics(root);
+    const auto sink = ctx.output();
+    sink->diagnostics(root);
     for (std::size_t incident = 0; incident < n; ++incident) {
-        files.diagnostics(columns[incident], incident);
+        sink->diagnostics(columns[incident], incident);
     }
     return output;
 }
@@ -69,6 +69,7 @@ SweepResult runDirectMatrix(const std::vector<double>& frequencies, const SweepC
 
 SweepResult DirectSweep::run(const std::vector<double>& frequencies,
                              const SweepContext& ctx) {
+    if (ctx.modalTfe) return runModalDirect(frequencies, ctx);
     if (ctx.fullSMatrix) return runDirectMatrix(frequencies, ctx);
     SweepResult out;
     out.points.reserve(frequencies.size());
@@ -126,13 +127,14 @@ SweepResult DirectSweep::run(const std::vector<double>& frequencies,
         ctx.log.popContext();
     }
 
-    if (!ctx.outputDirectory.empty()) {
+    if (ctx.hasOutput()) {
         fastsweep::FastSweepDiagnostics diag;
         diag.algorithm = name();
         diag.romDimension = static_cast<int>(out.lastEdgeDofs.size());
         diag.reducedSolveSucceeded = true;
-        diag.maxPassivityError = fastsweep::maxPassivityError(out.points);
-        post::SweepOutput(ctx.outputDirectory).legacyDiagnostics(diag, ctx.log);
+        if (ctx.project.ports.size() == 2) diag.observeTwoPortPower(out.points);
+        else diag.maxPassivityError = fastsweep::maxPassivityError(out.points);
+        ctx.output()->legacyDiagnostics(diag, ctx.log);
     }
     return out;
 }

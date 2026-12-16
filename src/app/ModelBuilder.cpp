@@ -55,10 +55,10 @@ void configurePortMaterials(const Mesh& mesh, const ProjectDefinition& project,
             }
         }
         if (first.relativePermittivity == 1.0 && first.relativePermeability == 1.0) continue;
-        if ((options.sweepStrategy != SweepStrategy::Direct && options.sweepStrategy != SweepStrategy::Wcawe)
+        if ((!options.modalTfe && options.sweepStrategy != SweepStrategy::Direct && options.sweepStrategy != SweepStrategy::Wcawe)
             || port.modes != 1
-            || (options.portMethod == PortMethod::Transfinite && options.tfeModesPerPort != 1)) {
-            throw std::runtime_error(description + " with uniform material filling requires one mode and Direct or WCAWE");
+            || (!options.modalTfe && options.portMethod == PortMethod::Transfinite && options.tfeModesPerPort != 1)) {
+            throw std::runtime_error(description + " with uniform material filling requires one mode and Direct or WCAWE, or modal TFE");
         }
         modes.setUniformMaterial(port.faceId, first.relativePermittivity, first.relativePermeability);
     }
@@ -154,6 +154,9 @@ SimulationModel buildModel(Options& options, const RunEnvironment& env, RunRepor
         throw std::runtime_error("Driven Modal lumped ports require Direct, WCAWE or fixed MGAWE");
     }
     const bool requiresMatrix = containsLumped || referenceTransform;
+    if (options.modalTfe && (containsLumped || referenceTransform)) {
+        throw std::runtime_error("Modal TFE requires wave ports at their native modal reference planes and impedances");
+    }
     if (!options.fullSMatrix && !options.preferFullSMatrix) {
         if (requiresMatrix) {
             throw std::runtime_error("Lumped ports and port reference transformations require S-matrix output");
@@ -232,6 +235,7 @@ void SimulationModel::preparePorts(const Options& options, const RunReport& repo
             break;
     }
     log.info("Port-mode method: " + portMethodName);
+    if (options.modalTfe) log.info("Explicit TFE trace replacement, equation (6.139)");
     std::vector<PortMode> terminationModes;
     if (options.portMethod == PortMethod::Numerical) {
         // Solve the port eigenproblem once, including the outgoing
@@ -307,6 +311,10 @@ void SimulationModel::preparePorts(const Options& options, const RunReport& repo
                          + " rectangular detection skipped; using numerical eigenmodes only");
             }
             MultiPortMode multi = tfeBuilder.build(port.faceId);
+            if (options.modalTfe && multi.modes.size() != static_cast<std::size_t>(options.tfeModesPerPort)) {
+                throw std::runtime_error("Insufficient numerical TE modes for modal TFE on face " +
+                                         std::to_string(port.faceId));
+            }
             log.info("Port face " + std::to_string(port.faceId) + " TFE retained modes: "
                      + std::to_string(multi.modes.size()));
             for (std::size_t k = 0; k < multi.modes.size(); ++k) {
@@ -321,7 +329,7 @@ void SimulationModel::preparePorts(const Options& options, const RunReport& repo
     for (std::size_t i = 0; i < project.ports.size(); ++i) {
         const auto& port = project.ports[i];
         if (!port.parameters.lumpedResistanceOhm && !lineWeights[i].empty()) {
-            portModeSolver.orientSingleMode(port.faceId, lineWeights[i]);
+            portModeSolver.orientSingleMode(port.faceId, lineWeights[i], options.modalTfe);
             modeVoltages[i] = portModeSolver.modeVoltage(port.faceId, lineWeights[i]);
         }
         const auto& mode = portModeSolver.solve(port.faceId);
@@ -358,7 +366,7 @@ void SimulationModel::prepareSweep(Options& options, const RunEnvironment& env, 
         // Mandatory Direct matrix requests must reach full port validation, never silently fall back.
         const bool requireDirectMatrix = direct
             && (singlePortDirect || requiresMatrix || options.fieldIncidentChannel.has_value());
-        options.fullSMatrix = requireDirectMatrix || supportsDefaultMatrix(project, portModeSolver, frequencies);
+        options.fullSMatrix = options.modalTfe || requireDirectMatrix || supportsDefaultMatrix(project, portModeSolver, frequencies);
         if (!options.fullSMatrix) {
             if ((!direct && options.matrixFieldsRequested) || requiresMatrix) {
                 throw std::runtime_error("Requested field output requires a supported S-matrix port configuration. "
@@ -372,7 +380,7 @@ void SimulationModel::prepareSweep(Options& options, const RunEnvironment& env, 
         options.writeAllFields = options.matrixFieldsRequested && options.writeAllFields;
         report.options.clear();
         fillReportFromEnvironment(report, env, options);
-        extractor.validateMatrixPorts(frequencies);
+        extractor.validateMatrixPorts(frequencies, options.modalTfe);
         if (static_cast<std::size_t>(options.fieldIncidentChannel.value_or(1)) > project.ports.size()) {
             throw std::runtime_error("--field-incident exceeds the number of S-matrix channels");
         }

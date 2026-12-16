@@ -1,7 +1,6 @@
 #include "bpfem/sweep/gawe/GaweSweep.hpp"
 
 #include "bpfem/fastsweep/FastSweepDiagnostics.hpp"
-#include "bpfem/post/SweepOutput.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -84,7 +83,7 @@ SweepResult GaweSweep::run(const std::vector<double>& frequencies, const SweepCo
     if (!frequencies.empty()) {
         out.lastEdgeDofs = reconstructField(frequencies.back());
     }
-    if (!ctx.outputDirectory.empty()) {
+    if (ctx.hasOutput()) {
         fastsweep::FastSweepDiagnostics diag;
         diag.algorithm = name();
         diag.expansionFrequenciesHz = {expansionHz};
@@ -95,7 +94,7 @@ SweepResult GaweSweep::run(const std::vector<double>& frequencies, const SweepCo
         diag.basisOrthogonalityError = delegate_.basisOrthogonalityError();
         diag.reducedSolveSucceeded = delegate_.reducedSolveSucceeded();
         diag.maxPassivityError = fastsweep::maxPassivityError(out.points);
-        post::SweepOutput(ctx.outputDirectory).legacyDiagnostics(diag, ctx.log);
+        ctx.output()->legacyDiagnostics(diag, ctx.log);
     }
     (void)ctx.onFieldSolved;
     return out;

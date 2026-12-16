@@ -11,6 +11,9 @@ int main() try {
     testPardisoFactorizedLifecycle();
 #endif
     testPolynomialMomentRecurrence();
+    testTfeEquivalence();
+    testModalDirect();
+    testMgawePaper();
     testLosslessP1FiniteDifference();
     testPadeApproximant();
     testLanczosPadeModel();

@@ -189,6 +189,18 @@ void testWcawePortCombination() {
                            {{2, 0.75}, {3, -0.2}, {1, 0.0}}};
     const auto ports = Builder::buildPortVectors(affine, 4);
     Builder::PortTaylorSeries series;
+    series.excitation = {{{2.0, -1.0}}, {{1.0, 2.0}}};
+    // The legacy dense lift assigns the final weight at a repeated DOF.
+    // Distinct port contributions then add there, in virtual-port order.
+    const Vector expectedRhs{{2.,-1.}, {}, {0.625,1.5625}, {-0.2,-0.4}};
+    require(Builder::rhsCoefficient(series, ports, 4, 0) == expectedRhs, "Dense RHS fixture mismatch");
+    const fem::fastsweep::SparsePortVectors compact(affine, 4);
+    require(Builder::rhsCoefficient(series, compact, 0) == expectedRhs,
+            "Sparse excitation lost overlapping ports or changed repeated DOF semantics");
+    const Vector testColumn{{2., 1.}, 0., {4., -4.}, {5., 10.}};
+    require(compact.project(0, testColumn) == Complex{1.75,1.25} &&
+            compact.project(1, testColumn) == Complex{2.,-5.},
+            "Sparse port projection changed the bilinear test or reversed a coefficient");
     series.lambda = {0.0, 1.0, 1.0e-30, 0.0, 0.0};
     series.admittance = {{1.0, 2.0, 3.0, 4.0, 0.0}, {0.0, 0.5, 1.5, -2.0, 0.0}};
     const std::vector<Vector> basis{{1.0, 2.0, {1.0, -0.3}, 0.5},

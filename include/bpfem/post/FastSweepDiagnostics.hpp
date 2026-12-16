@@ -48,6 +48,13 @@ struct FastSweepDiagnostics : PadeDiagnostics, WcaweDiagnostics, LanczosDiagnost
     // Positive outgoing-power excess over tested unit incident columns.
     // This is not a bound on coherent excitations (that requires sigma_max).
     std::optional<double> maxPassivityError;
+    // Maximum |sum |S_ij|^2 - 1|. Only a conservation test for complete, lossless columns.
+    std::optional<double> maxPowerDeviation;
+    void observeTwoPortPower(const std::vector<SParameterPoint>& points);
+    int lanczosBlockSteps = 0;
+    int convergedRitzCount = 0;
+    std::vector<double> ritzFrequenciesHz;
+    std::vector<double> ritzResiduals;
     // Common statistics only. Each strategy owns its backend counts and acceptance policy.
     void mergeColumn(const FastSweepDiagnostics& column);
     void observeColumnPower(const std::vector<std::complex<double>>& values, std::size_t channels,

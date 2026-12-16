@@ -83,9 +83,9 @@ M_e[a,b] = ∫_T  N_a·N_b dV             （仅依赖几何 + 基函数）
 A_local(a,b)(ω) = invMu_e · K_e[a,b] − k0(ω)² · εc_e(ω) · M_e[a,b]
 ```
 
-其中 `invMu_e = 1/μ_r,e`、`εc_e(ω) = ε_r,e − jσ_e/(ωε_0)` 是按元素缓存的材料。`FEMAssembler::ensureElementCache()` 在第一次 `assemble()` 时一次性预计算 `(K_e, M_e)` + 材料数据，按 upper-triangle packed 存放。这把内层求积的 `Nq × dof²` 操作转为 `dof²` 标量 FMA，扫频时单点装配代价跨频点摊销后约 6× ~ 8× 加速。
+[ElementData](../../include/bpfem/fem/ElementData.hpp) 缓存材料的复逆磁导率、复介电常数及电导率，逐频装配再计算电导项 `−jσ/(ωε₀)`。K、M 分别保存在连续的上三角数组中，普通装配跨频复用。显式 TFE 使用的单元快照在转换后随最后一个持有者释放。早期记录的约 6–8 倍单点装配加速只适用于当时几何积分缓存与逐频积分的对照。
 
-修改材料模型（例如引入色散）或基函数族时，必须扩展 `ElementMatrices`：色散材料的 `εc(ω)` 已经按 ω 在 `assemble()` 中计算，但若引入张量 ε / μ，则 `K_e, M_e` 不再能用单个标量缩放，需要拆分为多分量缓存（参考 `optimization/materials.md`）。
+修改材料模型（例如引入色散）或基函数族时，必须扩展 `ElementData`：色散材料的 `εc(ω)` 已经按 ω 在 `assemble()` 中计算，但若引入张量 ε / μ，则 `K_e, M_e` 不再能用单个标量缩放，需要拆分为多分量缓存（参考 `optimization/materials.md`）。
 
 当前 `SparseMatrix` 只存储对称上三角 CSR。体单元局部矩阵和波端口边界项都是对称贡献，因此
 装配时每个非对角矩阵项只能写入一次。不要用完整双循环把 `(i, j)` 和 `(j, i)` 都加入

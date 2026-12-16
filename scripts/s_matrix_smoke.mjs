@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { compareModelSettings } from "./compare_direct_fastsweeps.mjs";
 
 const { values } = parseArgs({ options: { solver: { type: "string" }, out: { type: "string" } } });
 assert(values.solver && values.out, "Required: --solver <oneMKL executable> --out <new directory>");
@@ -142,6 +143,51 @@ const copy = originalMesh.split(/\r?\n/).flatMap(line => {
 fs.writeFileSync(fourMesh, originalMesh.replace("nvelems_on_body 216", "nvelems_on_body 432")
   .replace("facet_id 3 face_ids 3", "facet_id 3 face_ids 6") + "\n" + copy.join("\n") + "\n");
 const four = matrix("four-port", "direct", 4, fourPort, true, ["--mesh", fourMesh]);
+const modalArgs = ["--port-method", "tfe", "--tfe-formulation", "modal"];
+const modalOne = matrix("modal-one", "direct", 1, onePort, false, modalArgs);
+assert(Math.abs(Math.hypot(...modalOne[0].slice(3)) - 1) < 1e-8);
+const modalFour = matrix("modal-four", "direct", 4, fourPort, true,
+  [...modalArgs, "--mesh", fourMesh, "--field-incident", "3"], 3);
+for (const [, rx, tx, re, im] of modalFour) {
+  if ((rx - 1) === ((tx - 1) ^ 1)) assert(Math.hypot(re, im) > 0.95);
+  else if (rx !== tx) assert(Math.hypot(re, im) < 1e-10);
+  const reverse = modalFour[4 * (rx - 1) + tx - 1];
+  assert(Math.hypot(re - reverse[3], im - reverse[4]) < 1e-9);
+}
+const paper = run("modal-four-paper", "mgawe",
+  [...modalArgs, "--mesh", fourMesh, "--sweep-points", "5", "--mgawe-model", "paper",
+    "--mgawe-order", "12", "--mgawe-points", "3", "--field-incident", "4",
+    "--write-all-fields", "--report-true-residual", "1e-30"], fourPort);
+assert.equal(paper.status, 0, paper.log);
+const modalFolder = path.join(paper.outputRoot, "result_MGAWE_MATRIX");
+const modalRun = readJson(path.join(modalFolder, "run.json"));
+assert.equal(modalRun.options.tfeFormulation, "modal");
+const oldTfe = structuredClone(modalRun);
+delete oldTfe.options.tfeFormulation;
+assert.throws(() => compareModelSettings({report: modalRun}, {report: oldTfe}), /tfeFormulation/);
+assert.equal(modalRun.numeric_factorization_count, 3);
+assert.equal(modalRun.factorized_rhs_solve_count, 144);
+assert.equal(modalRun.matrix_fields.length, 5);
+assert(modalRun.matrix_fields.every(field => field.incident_channel === 4));
+const modalDiagnostics = readJson(path.join(modalFolder, "diagnostics.json"));
+assert.equal(modalDiagnostics.true_residual_acceptance, "unmet");
+const modalRows = rows(path.join(modalFolder, "s_matrix.csv"),
+  "freq_Hz,receive_channel,incident_channel,S_real,S_imag");
+assert.equal(modalRows.length, 80);
+assert(modalRows.filter(row => row[0] === 9.5e9).every((row, i) =>
+  Math.hypot(row[3] - modalFour[i][3], row[4] - modalFour[i][4]) < 1e-8));
+console.log("PASS modal-four-paper");
+for (const order of ["0", "1"]) {
+  const guide = matrix("modal-guide-" + order, "direct", 2, singleModeAedt, true,
+    [...modalArgs, "--basis-order", order]);
+  const beta = Math.sqrt((2 * Math.PI * 9.5e9 / 299792458) ** 2 - (Math.PI / 0.020) ** 2);
+  // The fixture has no integration lines, so either relative port sign is valid.
+  const [re, im] = guide[1].slice(3);
+  const error = Math.min(...[-1, 1].map(s =>
+    Math.hypot(re - s * Math.cos(beta * 0.020), im + s * Math.sin(beta * 0.020))));
+  assert(Math.abs(Math.hypot(re, im) ** 2 + Math.hypot(...guide[0].slice(3)) ** 2 - 1) < 1e-8);
+  assert(error < (order === "0" ? 0.2 : 0.02), "TE10 dispersion error: " + error);
+}
 assert.deepEqual(matrix("four-port-default", "direct", 4, fourPort, false, ["--mesh", fourMesh]), four);
 for (const [, receive, incident, re, im] of four) {
   const paired = (receive - 1) === ((incident - 1) ^ 1);
@@ -290,6 +336,32 @@ const lineReference = matrix("oriented-wave", "direct", 2, oriented);
 const reversed = path.join(out, "line-reversed.aedt");
 fs.writeFileSync(reversed, withPortLine(withPortLine(singleMode, 1), 2, true));
 const reversedS = matrix("reversed-line", "direct", 2, reversed);
+const threeModes = [...modalArgs, "--tfe-modes-per-port", "3"];
+const tfeLine = matrix("modal-oriented", "direct", 2, oriented, false, threeModes);
+const aboveSecond = path.join(out, "above-second.aedt");
+fs.writeFileSync(aboveSecond, singleMode.replace("9.5GHz", "18GHz")
+  .replace("9GHz", "17GHz").replace("10GHz", "19GHz"));
+const blockedSecond = run("modal-second-propagates", "direct", threeModes, aboveSecond);
+assert.equal(blockedSecond.status, 1);
+assert.match(blockedSecond.log, /below cutoff/);
+const unavailable = run("modal-unavailable", "direct",
+  [...modalArgs, "--tfe-modes-per-port", "200"], singleModeAedt);
+assert.equal(unavailable.status, 1);
+assert.match(unavailable.log, /Insufficient numerical TE modes/);
+const tfeFlip = matrix("modal-reversed", "direct", 2, reversed, false, threeModes);
+for (let i = 0; i < 4; i++) {
+  const sign = i === 1 || i === 2 ? -1 : 1;
+  assert(Math.hypot(tfeLine[i][3] - sign*tfeFlip[i][3], tfeLine[i][4] - sign*tfeFlip[i][4]) < 1e-9);
+}
+const multiPaper = run("modal-evanescent-paper", "mgawe",
+  [...threeModes, "--sweep-points", "5", "--mgawe-model", "paper"], oriented);
+assert.equal(multiPaper.status, 0, multiPaper.log);
+const multiRows = rows(path.join(multiPaper.outputRoot, "result_MGAWE_MATRIX", "s_matrix.csv"),
+  "freq_Hz,receive_channel,incident_channel,S_real,S_imag");
+assert.equal(multiRows.length, 20);
+for (const [i, row] of multiRows.slice(8, 12).entries()) {
+  assert(Math.hypot(row[3] - tfeLine[i][3], row[4] - tfeLine[i][4]) < 1e-8);
+}
 for (const [i, row] of lineReference.entries()) {
   const sign = i === 0 || i === 3 ? 1 : -1;
   assert(Math.hypot(reversedS[i][3] - sign * row[3], reversedS[i][4] - sign * row[4]) < 1e-10);
@@ -377,6 +449,17 @@ fs.writeFileSync(dielectricAedt, singleMode + "\n$begin 'Materials'\n$begin 'fil
   + "permittivity='1.21'\npermeability='1.1'\n$end 'fill'\n$end 'Materials'\n");
 fs.writeFileSync(dielectricMesh, fs.readFileSync(mesh, "utf8").replace("body_name vacuum", "body_name fill"));
 const dielectricDirect = matrix("dielectric-direct", "direct", 2, dielectricAedt, true, ["--mesh", dielectricMesh]);
+const dielectricTfe = matrix("modal-dielectric", "direct", 2, dielectricAedt, true,
+  [...modalArgs, "--mesh", dielectricMesh]);
+const filled = run("modal-dielectric-paper", "mgawe",
+  [...modalArgs, "--mesh", dielectricMesh, "--sweep-points", "3", "--mgawe-model", "paper"], dielectricAedt);
+assert.equal(filled.status, 0, filled.log);
+const filledS = rows(path.join(filled.outputRoot, "result_MGAWE_MATRIX", "s_matrix.csv"),
+  "freq_Hz,receive_channel,incident_channel,S_real,S_imag");
+assert.equal(filledS.length, 12);
+for (const [i, row] of filledS.slice(4, 8).entries()) {
+  assert(Math.hypot(row[3] - dielectricTfe[i][3], row[4] - dielectricTfe[i][4]) < 1e-8);
+}
 const dielectricWcawe = matrix("dielectric-wcawe", "wcawe", 2, dielectricAedt, true, ["--mesh", dielectricMesh]);
 assert(dielectricWcawe.every((row, i) =>
   Math.hypot(row[3] - dielectricDirect[i][3], row[4] - dielectricDirect[i][4]) < 1e-8));

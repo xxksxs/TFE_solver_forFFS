@@ -123,6 +123,10 @@ message(STATUS "BP-FEM backends: ${_solver_backends}")
 add_executable(bp_fem_solver src/main.cpp)
 target_link_libraries(bp_fem_solver PRIVATE bp_fem_core)
 
+# Offline ablation, explicitly built only for the two archived section 4.6 bands.
+add_executable(exp46_spot_check EXCLUDE_FROM_ALL tests/exp46_spot_check.cpp)
+target_link_libraries(exp46_spot_check PRIVATE bp_fem_core)
+
 enable_testing()
 add_executable(application_tests tests/application_tests.cpp)
 target_link_libraries(application_tests PRIVATE bp_fem_core)
@@ -133,6 +137,9 @@ add_executable(fastsweep_tests
     tests/fastsweep/SolverLifecycle.cpp
     tests/fastsweep/MomentsAndPade.cpp
     tests/fastsweep/Lanczos.cpp
+    tests/fastsweep/MgawePaper.cpp
+    tests/fastsweep/TfeEquivalence.cpp
+    tests/fastsweep/ModalDirect.cpp
     tests/fastsweep/WcaweRecurrence.cpp
     tests/fastsweep/GalerkinProjection.cpp
     tests/fastsweep/WavePorts.cpp
@@ -162,11 +169,14 @@ target_link_libraries(s_matrix_calibration_tests PRIVATE bp_fem_core)
 add_test(NAME s_matrix_calibration_tests COMMAND s_matrix_calibration_tests)
 add_executable(sparse_solver_tests tests/sparse_solver_tests.cpp)
 find_package(Threads REQUIRED)
+target_link_libraries(bpfem_fem PRIVATE Threads::Threads)
+target_link_libraries(bp_fem_core PUBLIC Threads::Threads)
 target_link_libraries(sparse_solver_tests PRIVATE bp_fem_core Threads::Threads)
 add_test(NAME sparse_solver_tests COMMAND sparse_solver_tests)
 
 set(_bpfem_executables
     bp_fem_solver
+    exp46_spot_check
     application_tests
     fastsweep_tests
     vector_fitting_tests

@@ -20,6 +20,8 @@
 
 ## 外部依赖
 
+C++17 单元积分使用 `Threads::Threads`，由 `bpfem_fem` 和 `bp_fem_core` 声明。FEM 不要求额外的 OpenMP 运行库。求解器自身的线程依赖按各自构建配置提供。[线程预算与验证](../optimization/parallelism-and-performance.md)记录单元数、环境值和实际并行范围。
+
 oneMKL 可以由已初始化的 oneAPI 环境、`-MklDir` 或传给 `-DependencyCache` 的本机 CMake 初始缓存定位。MUMPS 使用预先编译好的顺序版复数双精度 `ZMUMPS`。例如，本机初始缓存可以按以下形式编写，路径和库名以实际安装为准。
 
 ```cmake

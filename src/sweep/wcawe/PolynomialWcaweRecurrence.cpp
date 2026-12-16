@@ -259,7 +259,9 @@ WcaweBuildResult PolynomialWcaweRecurrence::buildWithProduct(
             break;
         }
         const auto orthogonalizationStarted = std::chrono::steady_clock::now();
-        const WcaweAppendResult append = builder.appendCandidate(candidate);
+        // Equation (7) has consumed this RHS. Reuse it for the independent
+        // equation (8) check without modifying the original candidate.
+        const WcaweAppendResult append = builder.appendWithWorkspace(candidate, rhs);
         result.orthogonalizationSec += std::chrono::duration<double>(
             std::chrono::steady_clock::now() - orthogonalizationStarted).count();
         if (!append.accepted) {

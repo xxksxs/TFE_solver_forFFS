@@ -14,7 +14,7 @@
 - 压缩后导出 0-based CSR：`rowOffsets`、`columnIndices` 和 `values`。
 - 支持 `add`、`multiply`、单个 `imposeDirichlet` 和批量零约束 `imposeZeroDirichlet`。
 
-该格式只存储非零元，并利用对称性减少存储量。`multiply` 会从上三角 CSR 恢复完整矩阵乘法；MKL PARDISO 路径直接读取 0-based CSR 和复对称矩阵类型。
+[固定图](../../src/linalg/SparseMatrix.cpp)按行排序去重，保留显式零。`SparsePattern::slot(row,col)` 折叠到上三角后在行内二分查找，`addAt(slot,value)` 只适用于同一固定图的零基槽。`multiply(x,out)` 允许原地运算，使用复对称上三角恢复下三角，无共轭。原 `multiply(x)` 继续可用。MKL PARDISO 使用零基 CSR 和复对称矩阵类型。
 
 `FEMAssembler` 会缓存固定稀疏图。只要约束 DOF 集合不变，扫频时每个频点复用同一套 `rowOffsets` 和
 `columnIndices`，只重新填充 `values`。
@@ -29,15 +29,15 @@ RHS 是与矩阵同尺寸的复数向量。
 - 非零 Dirichlet 约束对 RHS 的修正。
 - PEC 零 Dirichlet 约束会通过 mask 跳过装配并把受约束 RHS 项保持为 0。
 
-RHS 的长度必须等于 `EdgeTopology::edgeCount()`。这里的 `edgeCount()` 表示全局 H(curl) 自由度数量；启用一阶层次棱元后，它会大于几何边数量。
+普通全空间 RHS 长度等于 `EdgeTopology::edgeCount()`，即全局 H(curl) 自由度数。显式模态路径的 RHS 长度为内部自由度数加保留模态总数，详见 [TFE 专题](../optimization/transfinite-element/README.md)。
 
 ## SolveResult
 
 所有求解器都应返回同一个结构：
 
-- **field**：求解得到的复数边自由度。
+- **field** 与求解系统同坐标的复系数。显式 TFE 需先 `lift` 才能用于原场输出。
 - **iterations**：迭代次数或直接求解器的等效标记。
-- **residual**：相对残差。
+- **residual**、**absoluteResidual**、**status** 分别记录相对残差、绝对残差和求解状态。
 
 下游模块不应依赖具体求解器类型。
 

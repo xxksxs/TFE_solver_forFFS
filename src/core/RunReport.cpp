@@ -1,13 +1,13 @@
 #include "bpfem/core/RunReport.hpp"
 #include "ReportFormatting.hpp"
 
+#include "bpfem/core/EnvironmentValue.hpp"
 #include "bpfem/core/SimulationConfig.hpp"
 #include "bpfem/core/RunEnvironment.hpp"
 #include "bpfem/core/Utilities.hpp"
 
 #include <array>
 #include <cmath>
-#include <cstdlib>
 #include <fstream>
 #include <ios>
 #include <iomanip>
@@ -101,7 +101,7 @@ void captureRunInputs(RunReport& report, const Options& options, const char* exe
     report.mklMaxThreads = mkl_get_max_threads();
     report.mklPardisoMaxThreads = mkl_domain_get_max_threads(MKL_DOMAIN_PARDISO);
 #endif
-    if (const char* value = std::getenv("OMP_NUM_THREADS")) report.ompNumThreads = value;
+    report.ompNumThreads = detail::environmentValue("OMP_NUM_THREADS");
 }
 
 void verifyRunInputs(const RunReport& report, const Options& options) {
@@ -256,6 +256,8 @@ void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, con
         add("sweepStrategy", s);
     }
     add("alpsOrder", std::to_string(options.alpsOrder));
+    add("alpsModel", options.alpsModel);
+    add("alpsAdaptive", options.alpsAdaptive ? "true" : "false");
     add("alpsExpansionFrequencyHz", report::precise(options.alpsExpansionFrequencyHz));
     add("aweOrder", std::to_string(options.aweOrder));
     add("aweExpansionFrequencyHz", report::precise(options.aweExpansionFrequencyHz));
@@ -264,6 +266,11 @@ void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, con
     add("gaweDropTolerance", report::precise(options.gaweDropTolerance));
     add("mgawePointCount", std::to_string(options.mgawePointCount));
     add("mgaweOrder", std::to_string(options.mgaweOrder));
+    add("mgaweModel", options.mgaweModel);
+    if (options.mgaweModel != "taylor") {
+        add("mgaweMatrixDegree", std::to_string(options.mgaweMatrixDegree));
+        add("mgaweRhsDegree", std::to_string(options.mgaweRhsDegree));
+    }
     add("mgaweDropTolerance", report::precise(options.mgaweDropTolerance));
     add("wcaweOrder", std::to_string(options.wcaweOrder));
     add("wcaweExpansionFrequencyHz", report::precise(options.ignoredWcaweExpansionFrequencyHz));
@@ -307,6 +314,9 @@ void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, con
       : options.portMethod == PortMethod::Transfinite ? "tfe"
                                                        : "numerical");
     add("tfeModesPerPort", std::to_string(options.tfeModesPerPort));
+    if (options.portMethod == PortMethod::Transfinite) {
+        add("tfeFormulation", options.modalTfe ? "modal" : "legacy");
+    }
     add("wavePortExtraModes", std::to_string(options.wavePortExtraModes));
     {
         std::string ls = "auto";

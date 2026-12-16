@@ -1,6 +1,9 @@
 #pragma once
 
 namespace fastsweep_tests {
+void testMgawePaper();
+void testTfeEquivalence();
+void testModalDirect();
 
 // SolverLifecycle
 void testCheckedMatrixProduct();

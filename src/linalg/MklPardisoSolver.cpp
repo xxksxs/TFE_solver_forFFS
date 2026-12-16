@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -165,11 +166,13 @@ void MklPardisoSolver::factorize(const SparseMatrix& matrix) {
         release();
     }
 
-    factorValues_.clear();
-    factorValues_.reserve(csrValues.size());
-    for (const auto& value : csrValues) {
-        factorValues_.push_back(MKL_Complex16{value.real(), value.imag()});
-    }
+    factorValues_.resize(csrValues.size());
+    const auto loadValues = [&] {
+        for (std::size_t i = 0; i < csrValues.size(); ++i) {
+            factorValues_[i] = MKL_Complex16{csrValues[i].real(), csrValues[i].imag()};
+        }
+    };
+    loadValues();
 
     if (!samePattern) {
         analyzePattern(n, rowOffsets, columnIndices, factorValues_);
@@ -201,9 +204,7 @@ void MklPardisoSolver::factorize(const SparseMatrix& matrix) {
             "MKL PARDISO factorization failed with error " + std::to_string(error));
     }
     // phase=33 的迭代改进需要原始矩阵数值；phase=22 后重新装载输入值。
-    for (std::size_t i = 0; i < csrValues.size(); ++i) {
-        factorValues_[i] = MKL_Complex16{csrValues[i].real(), csrValues[i].imag()};
-    }
+    loadValues();
     factorized_ = true;
     ++statistics_.numericFactorizationCount;
 #endif
@@ -212,15 +213,25 @@ void MklPardisoSolver::factorize(const SparseMatrix& matrix) {
 // 使用当前数值因子执行单 RHS phase=33；实现统一委托给批量入口。
 SolveResult MklPardisoSolver::solveFactorized(
     const std::vector<std::complex<double>>& rhs) {
-    auto results = solveFactorizedBatch({rhs});
-    return std::move(results.front());
+    SolveResult result;
+    solveColumns(&rhs, 1, &result);
+    return result;
 }
 
 // 用一次 phase=33 回代多个列主序 RHS，减少 PARDISO 调用和线程调度开销。
 std::vector<SolveResult> MklPardisoSolver::solveFactorizedBatch(
     const std::vector<std::vector<std::complex<double>>>& rhsList) {
+    std::vector<SolveResult> results(rhsList.size());
+    solveColumns(rhsList.data(), rhsList.size(), results.data());
+    return results;
+}
+
+void MklPardisoSolver::solveColumns(const std::vector<std::complex<double>>* rhsList,
+                                    std::size_t count, SolveResult* results) {
 #ifndef BPFEM_USE_MKL
     (void)rhsList;
+    (void)count;
+    (void)results;
     throw std::runtime_error(
         "MKL PARDISO batch solve was requested, but this binary was built without BPFEM_USE_MKL.");
 #else
@@ -228,27 +239,28 @@ std::vector<SolveResult> MklPardisoSolver::solveFactorizedBatch(
         throw std::runtime_error(
             "MKL PARDISO solveFactorizedBatch called before a successful factorize");
     }
-    if (rhsList.empty()) {
-        return {};
+    if (count == 0) return;
+    const auto n = static_cast<std::size_t>(n_);
+    if (n == 0 || count > static_cast<std::size_t>(std::numeric_limits<MKL_INT>::max())
+        || count > rhsValues_.max_size() / n) {
+        throw std::overflow_error("MKL PARDISO RHS batch is too large");
     }
-    for (const auto& rhs : rhsList) {
-        if (rhs.size() != static_cast<std::size_t>(n_)) {
+    for (std::size_t column = 0; column < count; ++column) {
+        if (rhsList[column].size() != n) {
             throw std::runtime_error(
                 "MKL PARDISO batch RHS size does not match the factorized matrix");
         }
     }
 
-    const MKL_INT nrhs = static_cast<MKL_INT>(rhsList.size());
-    const std::size_t valueCount = static_cast<std::size_t>(n_) * rhsList.size();
-    rhsValues_.resize(valueCount);
-    solutionValues_.resize(valueCount);
+    const std::size_t valueCount = n * count;
+    if (rhsValues_.size() < valueCount) rhsValues_.resize(valueCount);
+    if (solutionValues_.size() < valueCount) solutionValues_.resize(valueCount);
     auto& b = rhsValues_;
     auto& x = solutionValues_;
-    for (std::size_t column = 0; column < rhsList.size(); ++column) {
-        for (std::size_t row = 0; row < static_cast<std::size_t>(n_); ++row) {
-            const auto value = rhsList[column][row];
-            b[column * static_cast<std::size_t>(n_) + row] =
-                MKL_Complex16{value.real(), value.imag()};
+    for (std::size_t column = 0; column < count; ++column) {
+        for (std::size_t row = 0; row < n; ++row) {
+            const auto& value = rhsList[column][row];
+            b[column * n + row] = MKL_Complex16{value.real(), value.imag()};
         }
     }
 
@@ -259,9 +271,9 @@ std::vector<SolveResult> MklPardisoSolver::solveFactorizedBatch(
     MKL_INT msglvl = 0;
     MKL_INT error = 0;
     MKL_INT idum = 0;
-    MKL_INT mutableNrhs = nrhs;
+    MKL_INT mutableNrhs = static_cast<MKL_INT>(count);
     const MKL_INT savedRefinementSteps = iparm_[7];
-    if (rhsList.size() > 1) {
+    if (count > 1) {
         iparm_[7] = 0;
     }
     const auto started = std::chrono::steady_clock::now();
@@ -276,22 +288,20 @@ std::vector<SolveResult> MklPardisoSolver::solveFactorizedBatch(
         throw std::runtime_error(
             "MKL PARDISO batch solve failed with error " + std::to_string(error));
     }
-    statistics_.factorizedRhsSolveCount += rhsList.size();
+    statistics_.factorizedRhsSolveCount += count;
     ++statistics_.factorizedSolveCallCount;
     statistics_.batchRhsMax = std::max<std::uint64_t>(
-        statistics_.batchRhsMax, static_cast<std::uint64_t>(rhsList.size()));
+        statistics_.batchRhsMax, static_cast<std::uint64_t>(count));
 
-    std::vector<SolveResult> results(rhsList.size());
-    for (std::size_t column = 0; column < rhsList.size(); ++column) {
+    for (std::size_t column = 0; column < count; ++column) {
         auto& field = results[column].field;
-        field.resize(static_cast<std::size_t>(n_));
+        field.resize(n);
         results[column].iterations = 1;
         for (std::size_t row = 0; row < field.size(); ++row) {
-            const auto value = x[column * static_cast<std::size_t>(n_) + row];
+            const auto value = x[column * n + row];
             field[row] = std::complex<double>(value.real, value.imag);
         }
     }
-    return results;
 #endif
 }
 

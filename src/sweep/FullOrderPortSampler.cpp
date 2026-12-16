@@ -1,4 +1,5 @@
 #include "bpfem/sweep/FullOrderPortSampler.hpp"
+#include "direct/PortBatch.hpp"
 
 #include "bpfem/bc/WavePortBC.hpp"
 #include "bpfem/core/Constants.hpp"
@@ -89,10 +90,12 @@ bool fullOrderMatrixDerivativeEligible(const SweepContext& ctx, double frequency
     return eligible;
 }
 
-FullOrderMatrixSample solveFullOrderMatrixSample(
+namespace {
+
+FullOrderMatrixSample sampleMatrix(
     const SweepContext& ctx, double frequencyHz,
     const std::function<void(std::size_t, const SolveResult&)>& onColumn, bool requestDerivative,
-    const std::function<bool(const SParameterMatrixPoint&)>& selectDerivative) {
+    const std::function<bool(const SParameterMatrixPoint&)>& selectDerivative, bool direct) {
     const auto derivativeCheckStart = Clock::now();
     const bool derivativeEligible = requestDerivative && fullOrderMatrixDerivativeEligible(ctx, frequencyHz);
     const auto started = Clock::now();
@@ -117,10 +120,11 @@ FullOrderMatrixSample solveFullOrderMatrixSample(
     config.tolerance = ctx.linearTolerance;
     linalg::FactorizedSolveSession session(ctx.solver, matrix, config);
     Clock::duration callbackTime{};
-    for (std::size_t incident = 0; incident < ports; ++incident) {
-        const auto rhs = incident == 0 ? std::move(firstRhs)
-                                       : ctx.assembler.buildUnitPortRhs(frequencyHz, incident);
-        auto solve = session.solve(rhs);
+    auto build = [&](std::size_t incident) {
+        return incident == 0 ? std::move(firstRhs)
+                             : ctx.assembler.buildUnitPortRhs(frequencyHz, incident);
+    };
+    auto consume = [&](std::size_t incident, SolveResult& solve) {
         const auto label = std::string(ctx.solver.name()) + " incident port AEDT ID "
             + std::to_string(ctx.project.ports[incident].id) + " at " + std::to_string(frequencyHz) + " Hz";
         linalg::requireConverged(solve, label.c_str());
@@ -135,7 +139,8 @@ FullOrderMatrixSample solveFullOrderMatrixSample(
             callbackTime += Clock::now() - beforeCallback;
         }
         if (derivativeEligible) fields.push_back(std::move(solve.field));
-    }
+    };
+    detail::solvePortColumns(session, matrix.size(), ports, direct, build, consume);
     sample.assembleSec = std::chrono::duration<double>(assembled - started).count();
     sample.solveSec = std::chrono::duration<double>(Clock::now() - assembled - callbackTime).count();
     if (derivativeEligible && (!selectDerivative || selectDerivative(sample.point))) {
@@ -146,6 +151,21 @@ FullOrderMatrixSample solveFullOrderMatrixSample(
         sample.derivativeStatus = "not_selected";
     }
     return sample;
+}
+
+}  // namespace
+
+FullOrderMatrixSample solveDirectMatrixSample(
+    const SweepContext& ctx, double frequencyHz,
+    const std::function<void(std::size_t, const SolveResult&)>& onColumn) {
+    return sampleMatrix(ctx, frequencyHz, onColumn, false, {}, true);
+}
+
+FullOrderMatrixSample solveFullOrderMatrixSample(
+    const SweepContext& ctx, double frequencyHz,
+    const std::function<void(std::size_t, const SolveResult&)>& onColumn, bool requestDerivative,
+    const std::function<bool(const SParameterMatrixPoint&)>& selectDerivative) {
+    return sampleMatrix(ctx, frequencyHz, onColumn, requestDerivative, selectDerivative, false);
 }
 
 }  // namespace fem::sweep

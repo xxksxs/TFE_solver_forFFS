@@ -80,6 +80,8 @@ bp_fem_solver.exe `
 | `--sweep-points` | 在所选频段均匀取指定点数。设为 1 时取频段算术中点 |
 | `--max-sweep-points` | 兼容旧工作流，限制所选 Setup 和 Sweep 的点数。希望明确指定输出点数时使用 `--sweep-points` |
 | `--port-method` | 数值端口、解析 TE10 或多模 TFE |
+| `--tfe-formulation` | 仅适用于 `--port-method tfe`。默认 `legacy` 保留全部端口迹，`modal` 显式替换，支持 Direct 和固定 MGAWE paper |
+| `--tfe-modes-per-port` | 每端口保留的 TE 模态总数，默认 1。显式替换时额外模式须全带倏逝 |
 | `--wave-port-extra-modes N` | 数值 Direct 或 VF 每个波端口附加的无激励 TE 端接数。默认 0 |
 | `--linear-solver` | 自动路由、PARDISO 直接法或迭代法 |
 | `--precon` | `none`、`jacobi`、`ilu0` 或 `schwarz`，只对迭代法生效 |
@@ -91,7 +93,7 @@ bp_fem_solver.exe `
 | `--field-incident` | 矩阵模式的入射场列，从 1 开始编号。请求写场时默认列 1 |
 | `--out` | 统一结果根目录，通常为 `result` |
 
-参数解析见 [CommandLine.cpp](../src/app/CommandLine.cpp)，默认值见 [SimulationConfig.hpp](../include/bpfem/core/SimulationConfig.hpp)，端口与输入相关的运行条件见 [ModelBuilder.cpp](../src/app/ModelBuilder.cpp)。新增参数时必须同步 CLI 帮助、README/本文和 smoke test。
+参数解析见 [CommandLine.cpp](../src/app/CommandLine.cpp)，扫频参数、组合校验和帮助见[模块布局](architecture/module-layout.md)，默认值见 [SimulationConfig.hpp](../include/bpfem/core/SimulationConfig.hpp)，端口与输入相关的运行条件见 [ModelBuilder.cpp](../src/app/ModelBuilder.cpp)。新增参数时必须同步 CLI 帮助、README/本文和 smoke test。
 
 整数和实数参数要求提供完整的数值。部分解析的输入（例如 `2junk`、用于整数参数的 `0.5` 或带单位后缀的 `1e-10Hz`）以参数错误退出。
 
@@ -186,7 +188,7 @@ VF 要求 oneMKL 构建、无损体材料、真空数值单模波端口和覆盖
 
 ### ALPS
 
-当前 `AlpsSweep` 通过增广线性化和双边 Lanczos–Padé 计算首端口入射的 S11、S21。其他端口仍可参与装配。该路径不生成多端口完整矩阵。
+`AlpsSweep` 默认使用 `--alps-model pade`，通过增广线性化和双边 Lanczos–Padé 计算首端口入射的 S11、S21。`projected`、`block` 和 `ritz` 在不同空间内投影完整频变方程，其中后两种需要 oneMKL，`ritz` 限诊断。各模式的阶数、停止条件与范围见 [ALPS 专题](optimization/alps-sweep/README.md)。这些模式均不生成完整多端口矩阵。
 
 ```powershell
 .\build_pardiso\Release\bp_fem_solver.exe `
@@ -194,13 +196,13 @@ VF 要求 oneMKL 构建、无损体材料、真空数值单模波端口和覆盖
   --sweep alps --alps-order 6 --out result
 ```
 
-`--alps-order` 表示每个标量 Padé 模型的阶数，不是端口色散矩阵的阶数。旧参数 `--alps-krylov-order` 仅作为弃用别名保留。
+默认 `pade` 路径的 `--alps-order` 表示每个标量 Padé 模型的阶数。`block` 和 `ritz` 使用块步数。旧参数 `--alps-krylov-order` 仅作为弃用别名保留。
 
 ## 端口方法
 
 - `numerical`：在端口表面三角网格上求解二维 H(curl) 广义本征问题，适用于任意可解析截面，是默认和工程校验路径。
 - `analytic`：矩形波导 TE10 闭式模式，只适用于可可靠识别为矩形的端口。
-- `tfe` 调用 `PortModeSolver::computeMultiMode` 生成数值端口本征模，由 `WavePortBC` 组装边界项。`--tfe-modes-per-port` 控制每个物理端口保留的模式数。
+- `tfe` 调用 `PortModeSolver::computeMultiMode` 生成数值端口本征模。默认由 `WavePortBC` 装配外积。显式选择 `--tfe-formulation modal` 后由 `ModalSystem` 装配内部场和总模态系数。每个物理端口保留一个传播信号模，其他保留模仅参与场计算。运行记录和两种比较脚本按 `tfeFormulation` 区分方程，缺少该字段的旧记录按 `legacy` 处理。详见 [TFE 专题](optimization/transfinite-element/README.md)。
 
 Direct 和 VF 的数值单模波端口可通过 `--wave-port-extra-modes N` 在矩阵中加载按截止频率排序的后续 TE 模。附加模只提供端接，外部激励、功率归一化和输出 S 矩阵仍以每个物理端口的主模为准。附加模在截止以下按倏逝场端接，截止点处系数为零，截止以上按向外传播端接。截止以上的附加模可以带走功率，输出仍是主模间的散射矩阵。`run.json` 记录数量，运行日志列出实际加载的截止频率。若某个波端口的离散截面无法提供请求的模态数，运行会给出错误。
 
@@ -239,6 +241,8 @@ Direct、WCAWE 和 MGAWE 在受支持的单模频带默认发布完整矩阵。�
 矩阵求解诊断 `max_passivity_error` 记录所计算原生列的最大正功率超量 `max(0, sum_i |Sij|² − 1)`，未评估时为 `null`。该值为零仍需检查组合激励。完整矩阵可用 `scripts/compare_s_matrix.py` 复核最大奇异值，幅度超量 σmax − 1 和功率超量 σmax² − 1 不能混用。逐列统计与参考面变换后的矩阵须按各自口径解释。
 
 WCAWE、MGAWE 矩阵模式的在线计时包括为请求的场所做的重构，排除场写出回调及只用于报告的残差计算。自适应选点依赖的残差计算属于建模成本。总耗时覆盖整个运行，正交化耗时包含在建模成本中，不能再加到总耗时上。
+
+成功运行的总时间从参数解析前开始，到 [RunPublisher::writeResults](../src/app/RunPublisher.cpp) 写完结果并输出日志摘要后采集，同时读取进程峰值工作集。关闭日志、写最终 `timing.json`、`run.json` 和发布目录发生在该采样之后。`total_assemble_s`、`total_solve_s` 汇总逐频上报值，未逐频上报的降阶路径按 `offline_build_s` 和 `online_sweep_s` 解读。
 
 完整矩阵的展开点、阶数与残差按入射列保存在 `incident_<编号>/diagnostics.json`，WCAWE 每列另有 `basis_condition.csv`。根目录的 `diagnostics.json` 保存聚合诊断。矩阵模式默认发布网络参数。显式请求场文件时，同一运行写出选定入射列的场并保留完整矩阵，场文件与入射列写入 `run.json`。
 
@@ -307,7 +311,7 @@ include/bpfem/ + src/
   factory/     求解器和扫频策略运行时路由
   post/        S 参数、CSV 和 VTU 输出
   apm/         解析端口模
-  tfe/         数值多模端口构造
+  tfe/         数值多模端口、显式模态替换与紧凑频变系统
 ```
 
 [模块布局](architecture/module-layout.md)列出六个对象目标与静态库 `bp_fem_core` 的关系。旧 ALPS 类型入口见[项目树说明](project-tree.md)。
@@ -315,6 +319,8 @@ include/bpfem/ + src/
 公共数据结构优先放在 `include/bpfem/core/Types.hpp`。新后端应实现既有接口并通过 factory 注册，不要在 `Application.cpp` 或 sweep 中硬编码具体求解器。
 
 ## 测试与提交前检查
+
+先运行[模块依赖检查及正反例](architecture/dependency-direction.md#依赖检查)。对照性能时固定 [FEM 线程预算](optimization/parallelism-and-performance.md)和求解器设置，分开统计[数值分解、回代列数与调用次数](architecture/solver-selection.md#direct-的多右端项)。
 
 ```powershell
 cmake --build build --config Debug

@@ -32,6 +32,13 @@ struct MgaweOptions {
 
     // Modified Gram-Schmidt deflation threshold for the unified basis.
     double dropTolerance = 1.0e-10;
+
+    // Fixed-point, full-band Chebyshev route (v11, §3.2 and §7.3.1).
+    int matrixDegree = 8;
+    int rhsDegree = 8;
+    bool chebyshev = false;
+    bool residualMoments = false;
+    bool hermitianProjection = false;
 };
 
 class MgaweSweep : public ISweepStrategy {
@@ -69,8 +76,7 @@ private:
     SweepResult runMatrix(const std::vector<double>& frequencies,
                           const std::vector<double>& initialExpansions,
                           const SweepContext& ctx);
-    bool appendIfIndependent(std::vector<Complex>&& w);
-    void projectReducedModel(const std::vector<std::vector<Complex>>& portVectors);
+    void resetModel();
     int build(std::vector<double>& expansionFrequencies,
               const std::vector<double>& sweepFrequencies,
               linalg::ISparseSolver& solver, const linalg::SolverConfig& solverConfig);
@@ -92,7 +98,6 @@ private:
     double romProjectionSec_ = 0.0;
 
     FEMAssembler::AffineSystem affine_;
-    std::vector<std::vector<Complex>> basis_;
     fastsweep::GalerkinReducedModel model_;
     std::vector<PortTaylorSeries> polynomials_;
     std::vector<int> localOrders_;

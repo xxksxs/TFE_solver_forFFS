@@ -54,6 +54,83 @@ void require(bool condition, const char* message) {
     }
 }
 
+template<class Exception, class Operation>
+void requireRejected(Operation operation, const char* message) {
+    try {
+        operation();
+    } catch (const Exception&) {
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+void checkFixedPattern() {
+    const auto pattern = SparseMatrix::createPattern(4, {{2, 0, 2}, {1, 1}, {}, {3}});
+    SparseMatrix matrix(pattern), next(pattern);
+    require(matrix.rowOffsets() == std::vector<int>{0, 2, 3, 3, 4} &&
+            matrix.columnIndices() == std::vector<int>{0, 2, 1, 3},
+            "Fixed CSR must sort and coalesce entries, retaining empty rows");
+    matrix.add(2, 0, {3., 2.});
+    matrix.add(0, 2, {1., -1.});
+    matrix.add(1, 1, {2., 3.});
+    Vector rhs(4, 2.);
+    matrix.imposeZeroDirichlet({1}, rhs);
+    require(rhs == Vector{2., 0., 2., 2.} &&
+            matrix.multiply({1., 3., 2., 4.}) == Vector{{8., 2.}, 3., {4., 1.}, 0.},
+            "Fixed CSR lost complex symmetry or the constrained diagonal");
+    require(&matrix.columnIndices() == &next.columnIndices() && next.values() == Vector(4),
+            "Fixed matrices must share indices and own independent values");
+    requireRejected<std::runtime_error>([&] { matrix.add(0, 1, 1.); }, "Missing fixed entry accepted");
+    requireRejected<std::runtime_error>([&] { matrix.add(2, 2, 1.); }, "Empty row accepted an entry");
+    requireRejected<std::runtime_error>([&] { matrix.imposeZeroDirichlet({2}, rhs); },
+                                        "Missing fixed diagonal accepted");
+    requireRejected<std::out_of_range>([&] { matrix.add(-1, 1, 1.); }, "Negative index accepted");
+    requireRejected<std::runtime_error>([] { SparseMatrix::createPattern(2, {{0}, {0}}); },
+                                        "Lower triangle accepted in fixed pattern");
+}
+
+void checkFixedSlots() {
+    const auto pattern = SparseMatrix::createPattern(3, {{0, 2}, {1}, {2}});
+    SparseMatrix matrix(pattern);
+    require(pattern->slot(2, 0) == 1 && pattern->slot(2, 2) == 3,
+            "Fixed CSR lookup did not use the canonical upper triangle");
+    matrix.addAt(pattern->slot(2, 0), {2., 3.});
+    matrix.addAt(1, {1., -1.});
+    matrix.addAt(3, {7., 0.});
+    require(matrix.multiply({1., 2., 3.}) == Vector{{9., 6.}, 0., {24., 2.}},
+            "Fixed CSR slot failed to accumulate the complex upper triangle");
+    requireRejected<std::out_of_range>([&] { matrix.addAt(4, 1.); }, "Out-of-range CSR slot accepted");
+    SparseMatrix dynamic(1);
+    dynamic.add(0, 0, 1.);
+    dynamic.compress();
+    requireRejected<std::logic_error>([&] { dynamic.addAt(0, 1.); }, "Unstable dynamic slot accepted");
+}
+
+void checkReusableProduct(const SparseMatrix& matrix) {
+    Vector x{1., {0., 1.}, 2.};
+    Vector out(8, -1.);
+    const auto* storage = out.data();
+    const Vector expectedProduct{{4., 1.}, {3., 6.}, {6., 0.}};
+    matrix.multiply(x, out);
+    require(out.data() == storage && out == expectedProduct, "SpMV discarded reusable storage or computed wrong values");
+    matrix.multiply(Vector(3), out);
+    require(out == Vector(3), "Repeated SpMV retained an earlier product");
+    matrix.multiply(x, x);
+    require(x == expectedProduct, "In-place SpMV corrupted the input");
+    requireRejected<std::runtime_error>([&] { matrix.multiply(Vector(2), out); }, "Short SpMV input accepted");
+}
+
+void checkProducts() {
+    SparseMatrix fixed(SparseMatrix::createPattern(3, {{0, 1}, {1}, {2}})), dynamic(3);
+    for (auto* matrix : {&fixed, &dynamic}) {
+        matrix->add(0, 0, 6.);
+        matrix->add(1, 0, {1., 2.});
+        matrix->add(1, 1, {4., -2.});
+        matrix->add(2, 2, 3.);
+        checkReusableProduct(*matrix);
+    }
+}
+
 SparseMatrix testMatrix() {
     SparseMatrix matrix(4);
     matrix.add(0, 0, {5.0, 1.0});
@@ -96,6 +173,39 @@ void checkSessionIsolation(ISparseSolver& solver, const SparseMatrix& matrix) {
     }
     FactorizedSolveSession second(solver, next, strict);
     check(second.solve(next.multiply(expected)), expected);
+}
+
+template<class Backend>
+void checkPreparedBatch(Backend& solver, const SparseMatrix& matrix, bool equivalent) {
+    using SizeError = std::conditional_t<std::is_same_v<Backend, MumpsBackend>, std::invalid_argument, std::runtime_error>;
+    using StateError = std::conditional_t<std::is_same_v<Backend, MumpsBackend>, std::logic_error, std::runtime_error>;
+    const auto before = solver.factorizationStatistics();
+    const auto first = matrix.multiply(expected);
+    const auto second = matrix.multiply(otherExpected);
+    {
+        FactorizedSolveSession session(solver, matrix, strict);
+        require(session.supportsEquivalentBatch() == equivalent, "Unexpected direct batch refinement policy");
+        require(session.solveBatch({}).empty(), "Empty batch produced output");
+        check(session.solve(first), expected);
+        const auto columns = session.solveBatch({second, first, Vector(matrix.size())});
+        check(columns.at(0), otherExpected);
+        check(columns.at(1), expected);
+        check(columns.at(2), Vector(matrix.size()));
+        requireRejected<SizeError>([&] { session.solveBatch({second, Vector(1)}); },
+                                   "Malformed batch was accepted");
+        check(session.solve(second), otherExpected);
+        check(session.solveBatch({first}).at(0), expected);
+        check(columns.at(0), otherExpected);
+    }
+    const auto after = solver.factorizationStatistics();
+    require(after.numericFactorizationCount == before.numericFactorizationCount + 1 &&
+            after.factorizedRhsSolveCount == before.factorizedRhsSolveCount + 6 &&
+            after.factorizedSolveCallCount == before.factorizedSolveCallCount + 4 &&
+            after.batchRhsMax == 3, "Mixed single/batch counters include rejected RHS or extra calls");
+    solver.clearFactorization();
+    require(!solver.supportsEquivalentBatch(), "Unprepared solver advertises a usable batch");
+    requireRejected<StateError>([&] { solver.solveFactorized(first); },
+                                "Cleared factorization reused a stale solution");
 }
 
 void checkConcurrentSessionIsolation(ISparseSolver& solver, const SparseMatrix& matrix) {
@@ -262,6 +372,9 @@ void testIteration(const SparseMatrix& matrix) {
 
 int main() {
     try {
+        checkFixedPattern();
+        checkFixedSlots();
+        checkProducts();
         const auto matrix = testMatrix();
         checkIlu0Dimensions();
         testIteration<GmresBackend>(matrix);
@@ -272,6 +385,7 @@ int main() {
         checkFactoryPreconditionerIsolation(LinearSolverKind::BiCGStab);
 #ifdef BPFEM_USE_MKL
         PardisoBackend pardiso;
+        checkPreparedBatch(pardiso, matrix, false);
         checkSessionIsolation(pardiso, matrix);
         checkConcurrentSessionIsolation(pardiso, matrix);
         const IterativeOperator sparseBlas(matrix, true);
@@ -289,6 +403,7 @@ int main() {
 #ifdef BPFEM_USE_MUMPS
         for (const auto mode : {MumpsMode::InCore, MumpsMode::BlockLowRank, MumpsMode::OutOfCore}) {
             MumpsBackend mumps(mode, 1e-12);
+            checkPreparedBatch(mumps, matrix, true);
             checkSessionIsolation(mumps, matrix);
             const auto factorizationsBefore = mumps.factorizationStatistics().numericFactorizationCount;
             FactorizedSolveSession session(mumps, matrix, strict);

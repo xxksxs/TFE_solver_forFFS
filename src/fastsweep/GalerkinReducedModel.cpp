@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 
 namespace fem::fastsweep {
 
@@ -186,6 +188,27 @@ void GalerkinReducedModel::build(
     std::vector<std::vector<Complex>> basis,
     const std::vector<std::vector<Complex>>& portVectors,
     Projection projection, std::optional<std::size_t> incidentPort) {
+    buildWithPorts(project, affine, portModeSolver, std::move(basis), portVectors, projection, incidentPort);
+}
+
+void GalerkinReducedModel::buildSparse(
+    const ProjectDefinition& project,
+    const FEMAssembler::AffineSystem& affine,
+    const PortModeSolver& portModeSolver,
+    std::vector<std::vector<Complex>> basis,
+    const SparsePortVectors& portVectors,
+    Projection projection, std::optional<std::size_t> incidentPort) {
+    buildWithPorts(project, affine, portModeSolver, std::move(basis), portVectors, projection, incidentPort);
+}
+
+template<class Ports>
+void GalerkinReducedModel::buildWithPorts(
+    const ProjectDefinition& project,
+    const FEMAssembler::AffineSystem& affine,
+    const PortModeSolver& portModeSolver,
+    std::vector<std::vector<Complex>> basis,
+    const Ports& portVectors,
+    Projection projection, std::optional<std::size_t> incidentPort) {
     if (basis.empty()) {
         throw std::runtime_error("GalerkinReducedModel: basis is empty");
     }
@@ -211,22 +234,23 @@ void GalerkinReducedModel::build(
     Mtilde_.assign(static_cast<std::size_t>(romDim_) * static_cast<std::size_t>(romDim_),
                    Complex(0.0, 0.0));
 
-    for (int j = 0; j < romDim_; ++j) {
-        const auto& column = basis_[static_cast<std::size_t>(j)];
-        auto Kvj = affine.K.multiply(column);
-        for (int dof : affine.constrainedDofs) {
-            const auto index = static_cast<std::size_t>(dof);
-            Kvj[index] = column[index];
+    // Project one matrix at a time. Only one full-size image survives
+    // between columns, irrespective of dimension or port count.
+    std::vector<Complex> image;
+    auto projectColumn = [&](const SparseMatrix& matrix, std::vector<Complex>& reduced, int j,
+                             bool imposeConstraints) {
+        const auto& column = basis_[j];
+        matrix.multiply(column, image);
+        if (imposeConstraints) {
+            for (int dof : affine.constrainedDofs) image[dof] = column[dof];
         }
-        const auto Mvj = affine.M.multiply(column);
         for (int i = 0; i < romDim_; ++i) {
-            Ktilde_[static_cast<std::size_t>(i) * static_cast<std::size_t>(romDim_)
-                    + static_cast<std::size_t>(j)] =
-                testProduct(basis_[static_cast<std::size_t>(i)], Kvj);
-            Mtilde_[static_cast<std::size_t>(i) * static_cast<std::size_t>(romDim_)
-                    + static_cast<std::size_t>(j)] =
-                testProduct(basis_[static_cast<std::size_t>(i)], Mvj);
+            reduced[static_cast<std::size_t>(i) * romDim_ + j] = testProduct(basis_[i], image);
         }
+    };
+    for (int j = 0; j < romDim_; ++j) {
+        projectColumn(affine.K, Ktilde_, j, true);
+        projectColumn(affine.M, Mtilde_, j, false);
     }
 
     portModeReduced_.assign(static_cast<std::size_t>(numVirtualPorts_), {});
@@ -234,9 +258,11 @@ void GalerkinReducedModel::build(
         portModeReduced_[static_cast<std::size_t>(v)].assign(static_cast<std::size_t>(romDim_),
                                                               Complex(0.0, 0.0));
         for (int i = 0; i < romDim_; ++i) {
-            portModeReduced_[static_cast<std::size_t>(v)][static_cast<std::size_t>(i)] =
-                bilinear(basis_[static_cast<std::size_t>(i)],
-                         portVectors[static_cast<std::size_t>(v)]);
+            if constexpr (std::is_same_v<Ports, SparsePortVectors>) {
+                portModeReduced_[v][i] = portVectors.project(v, basis_[i]);
+            } else {
+                portModeReduced_[v][i] = bilinear(basis_[i], portVectors[v]);
+            }
         }
     }
 

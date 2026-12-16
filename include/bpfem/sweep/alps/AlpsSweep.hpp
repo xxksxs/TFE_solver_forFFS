@@ -2,22 +2,31 @@
 
 #include "bpfem/core/Types.hpp"
 #include "bpfem/sweep/alps/LanczosPadeModel.hpp"
+#include "bpfem/fastsweep/GalerkinReducedModel.hpp"
+#include "bpfem/sweep/alps/BlockLanczos.hpp"
 #include "bpfem/fem/FEMAssembler.hpp"
 #include "bpfem/fem/PortModeSolver.hpp"
 #include "bpfem/linalg/ISparseSolver.hpp"
 #include "bpfem/sweep/ISweepStrategy.hpp"
 
 #include <complex>
+#include <optional>
 #include <vector>
 
 namespace fem::sweep {
 
-// ALPS 使用端口一阶线性化和双边 Lanczos 隐式构造 Padé 传递函数。
+// Default: bilateral P1 Pade. Opt-in shared physical projection uses its
+// right basis, the symmetric block Krylov span, or selected Ritz directions.
 struct AlpsOptions {
-    int order = 12;                   // 每个标量 [q-1/q] Padé 模型的直接阶数
+    int order = 12;                   // Scalar Padé order or block step limit
     int maxRestarts = 1;             // 1 为稳定单点模式；3 预留给残差驱动多点模式
     double dropTolerance = 1.0e-12;  // Lanczos 击穿判据
     double expansionFrequencyHz = 0.0;  // 0 表示使用频带中心
+    bool fullProjection = false;
+    bool adaptiveEigen = false;
+    bool projectedPade = false;
+    std::optional<double> reportedTrueResidualTolerance;
+    bool selectedRitz = false;
 };
 
 class AlpsSweep : public ISweepStrategy {
@@ -42,13 +51,13 @@ public:
                      linalg::ISparseSolver& solver,
                      const linalg::SolverConfig& solverConfig);
 
-    // 由最近的局部 Padé 模型计算一个频点的 S11/S21。
+    // 指定频率的 S11/S21。
     SParameterPoint evaluate(double frequencyHz) const;
 
     // 由最近的局部输入模型恢复完整棱自由度场。
     std::vector<Complex> reconstructField(double frequencyHz) const;
 
-    // 返回所有局部输入 Padé 模型的维度总和。
+    // 局部输入 Padé 维数或共享投影空间的维数。
     int dimension() const { return romDim_; }
 
     // 返回单点模式的展开频率；自动模式返回频带中心。
@@ -72,14 +81,23 @@ private:
         fastsweep::LanczosPadeModel output;
     };
 
+    void resetModel();
     // 装配频率无关系统并解析主导输入、输出虚拟端口。
     void prepareAffineModel();
+    void buildPrepared(double lower, double upper, linalg::ISparseSolver& solver,
+                       const linalg::SolverConfig& config, Logger* log);
+    void writeDiagnostics(const std::vector<double>& frequencies, const SweepResult& result,
+                          const SweepContext& ctx) const;
+    void buildProjection(double lower, double upper, linalg::ISparseSolver& solver,
+                         const linalg::SolverConfig& config, Logger* log = nullptr);
+    bool projected() const { return options_.fullProjection || options_.projectedPade; }
 
     // 在一个展开点构造 P1 增广系统和两个标量 Padé 模型。
     LocalPadeModel buildLocalModel(double expansionFrequencyHz,
                                    int localOrder,
                                    linalg::ISparseSolver& solver,
-                                   const linalg::SolverConfig& solverConfig);
+                                   const linalg::SolverConfig& solverConfig,
+                                   Logger* log = nullptr);
 
     // 返回唯一局部模型；保留多模型选择逻辑供后续残差驱动扩展使用。
     const LocalPadeModel& nearestModel(double frequencyHz) const;
@@ -108,6 +126,8 @@ private:
     FEMAssembler::AffineSystem affine_;
     std::vector<std::vector<Complex>> portVectors_;
     std::vector<LocalPadeModel> localModels_;
+    fastsweep::GalerkinReducedModel projection_;
+    fastsweep::BlockLanczosResult pencil_;
 };
 
 }  // namespace fem::sweep

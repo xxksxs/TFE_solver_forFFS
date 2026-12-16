@@ -1,47 +1,17 @@
 #include "bpfem/sweep/alps/AlpsSweep.hpp"
 
+#include "AlpsSupport.hpp"
 #include "bpfem/core/Constants.hpp"
-#include "bpfem/fastsweep/FastSweepDiagnostics.hpp"
-#include "bpfem/post/ResultExtractor.hpp"
-#include "bpfem/post/SweepOutput.hpp"
-#include "bpfem/fastsweep/LinearAlgebra.hpp"
 #include "bpfem/fastsweep/PolynomialPortMomentBuilder.hpp"
 #include "bpfem/fastsweep/PortModeUtilities.hpp"
-#include "bpfem/linalg/FactorizedSolveSession.hpp"
+#include "bpfem/post/ResultExtractor.hpp"
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
-#include <complex>
-#include <cstddef>
-#include <limits>
 #include <stdexcept>
-#include <string>
 #include <utility>
-#include <vector>
 
 namespace fem::sweep {
-namespace {
-
-using Complex = std::complex<double>;
-using Vector = std::vector<Complex>;
-
-// 从增广状态中取出完整场分量。
-Vector fieldPart(const Vector& state, std::size_t fullDimension) {
-    if (state.size() != fullDimension + 1) {
-        throw std::runtime_error("AlpsSweep: invalid augmented state dimension");
-    }
-    return Vector(state.begin(), state.begin() + static_cast<std::ptrdiff_t>(fullDimension));
-}
-
-// 把完整场向量扩充一个标量状态，用于表示 b(t)=b0+t*b1。
-Vector augmentedField(const Vector& field, Complex scalar) {
-    Vector state = field;
-    state.push_back(scalar);
-    return state;
-}
-
-}  // namespace
 
 // 保存依赖引用；大规模矩阵直到 run/buildOffline 时才装配。
 AlpsSweep::AlpsSweep(const ProjectDefinition& project,
@@ -50,50 +20,43 @@ AlpsSweep::AlpsSweep(const ProjectDefinition& project,
                      AlpsOptions options)
     : project_(project), assembler_(assembler), portModeSolver_(portModeSolver), options_(options) {}
 
-// 构造文档约定的初始展开点集合，并用最近局部 Padé 模型完成扫频。
+// Build either the frequency-dependent projection or the bilateral P1 model.
 SweepResult AlpsSweep::run(const std::vector<double>& frequencies, const SweepContext& ctx) {
     const auto offlineStarted = std::chrono::steady_clock::now();
+    resetModel();
+    if (projected() && (ctx.fullSMatrix || frequencies.empty())) {
+        throw std::invalid_argument("ALPS projection requires a nonempty legacy two-port sweep");
+    }
     prepareAffineModel();
-    std::vector<double> expansionFrequencies = {
-        options_.expansionFrequencyHz > 0.0
-            ? options_.expansionFrequencyHz
-            : (frequencies.empty()
-                ? 0.5 * (project_.sweep.startHz + project_.sweep.endHz)
-                : 0.5 * (frequencies.front() + frequencies.back()))
-    };
-    expansionFrequencyHz_ = expansionFrequencies.front();
+    expansionFrequencyHz_ = options_.expansionFrequencyHz > 0.0
+        ? options_.expansionFrequencyHz
+        : (frequencies.empty() ? 0.5 * (project_.sweep.startHz + project_.sweep.endHz)
+                               : 0.5 * (frequencies.front() + frequencies.back()));
     const int localOrder = std::max(1, options_.order);
-    ctx.log.info("ALPS model: standard single-point two-sided Lanczos-Pade with P1 port linearization");
-    ctx.log.info("ALPS scalar Padé order: " + std::to_string(localOrder));
+    ctx.log.info(options_.selectedRitz ? "ALPS model: in-band converged Ritz vectors with full-frequency projection"
+        : options_.fullProjection ? "ALPS model: symmetric block Lanczos with full-frequency projection"
+        : options_.projectedPade ? "ALPS model: input Pade right basis with full-frequency projection"
+        : "ALPS model: standard single-point two-sided Lanczos-Pade with P1 port linearization");
+    ctx.log.info((options_.fullProjection ? "ALPS block step limit: " : "ALPS scalar Padé order: ")
+                 + std::to_string(localOrder));
     ctx.log.info("ALPS expansion frequency: "
                  + std::to_string(expansionFrequencyHz_ / 1.0e9) + " GHz");
 
     linalg::SolverConfig solverCfg;
     solverCfg.maxIterations = ctx.linearMaxIterations;
     solverCfg.tolerance = ctx.linearTolerance;
-    localModels_.clear();
-    localModels_.reserve(expansionFrequencies.size());
-    retainedColumns_ = 0;
-    deflatedColumns_ = 0;
-    romDim_ = 0;
-    portLinearizationSec_ = 0.0;
-    lanczosOperatorSec_ = 0.0;
-    orthogonalizationSec_ = 0.0;
-    poleDecompositionSec_ = 0.0;
-    romProjectionSec_ = 0.0;
-    for (double expansionHz : expansionFrequencies) {
-        LocalPadeModel local = buildLocalModel(
-            expansionHz, localOrder, ctx.solver, solverCfg);
-        retainedColumns_ += local.input.dimension() + local.output.dimension();
-        deflatedColumns_ += 2 * localOrder
-            - local.input.dimension() - local.output.dimension();
-        romDim_ += local.input.dimension();
-        localModels_.push_back(std::move(local));
+    if (projected()) {
+        const auto ends = std::minmax_element(frequencies.begin(), frequencies.end());
+        buildPrepared(*ends.first, *ends.second, ctx.solver, solverCfg, &ctx.log);
+        ctx.log.info("ALPS termination: " + pencil_.reason + ", converged Ritz values: "
+                     + std::to_string(pencil_.converged));
+    } else {
+        buildPrepared(expansionFrequencyHz_, expansionFrequencyHz_, ctx.solver, solverCfg, &ctx.log);
     }
-    ready_ = !localModels_.empty();
     const double offlineBuildSec = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - offlineStarted).count();
-    ctx.log.info("ALPS total input Padé dimension: " + std::to_string(romDim_));
+    ctx.log.info((projected() ? "ALPS shared projected dimension: " : "ALPS total input Padé dimension: ")
+                 + std::to_string(romDim_));
     ctx.log.info("ALPS retained Lanczos columns: " + std::to_string(retainedColumns_));
     ctx.log.info("ALPS deflated Lanczos columns: " + std::to_string(deflatedColumns_));
 
@@ -121,85 +84,34 @@ SweepResult AlpsSweep::run(const std::vector<double>& frequencies, const SweepCo
     if (!frequencies.empty()) {
         out.lastEdgeDofs = reconstructField(frequencies.back());
     }
-
-    if (!ctx.outputDirectory.empty()) {
-        fastsweep::FastSweepDiagnostics diag;
-        diag.algorithm = name();
-        diag.expansionFrequenciesHz = expansionFrequencies;
-        diag.requestedOrder = options_.order;
-        diag.romDimension = romDim_;
-        diag.retainedColumns = retainedColumns_;
-        diag.deflatedColumns = deflatedColumns_;
-        if (numProjectPorts_ == 2) diag.maxPassivityError = fastsweep::maxPassivityError(out.points);
-        diag.portLinearizationSec = portLinearizationSec_;
-        diag.lanczosOperatorSec = lanczosOperatorSec_;
-        diag.orthogonalizationSec = orthogonalizationSec_;
-        diag.poleDecompositionSec = poleDecompositionSec_;
-        if (auto* factorized = dynamic_cast<linalg::IFactorizedSparseSolver*>(&ctx.solver)) {
-            const auto stats = factorized->factorizationStatistics();
-            diag.factorizedRhsSolveCount = stats.factorizedRhsSolveCount;
-            diag.factorizedSolveCallCount = stats.factorizedSolveCallCount;
-            diag.batchRhsMax = stats.batchRhsMax;
-        }
-        for (const auto& local : localModels_) {
-            diag.reducedSolveSucceeded = diag.reducedSolveSucceeded
-                && local.input.lastSolveSucceeded() && local.output.lastSolveSucceeded();
-            diag.lanczosBiorthogonalityError = std::max(
-                diag.lanczosBiorthogonalityError,
-                std::max(local.input.biorthogonalityError(),
-                         local.output.biorthogonalityError()));
-            diag.lanczosTridiagonalLeakage = std::max(
-                diag.lanczosTridiagonalLeakage,
-                std::max(local.input.tridiagonalLeakage(),
-                         local.output.tridiagonalLeakage()));
-            const double coupling = std::min(
-                local.input.finalCouplingMagnitude(), local.output.finalCouplingMagnitude());
-            if (diag.lanczosFinalCoupling == 0.0 || coupling < diag.lanczosFinalCoupling) {
-                diag.lanczosFinalCoupling = coupling;
-            }
-            diag.lanczosBreakdownDetected = diag.lanczosBreakdownDetected
-                || local.input.breakdownDetected() || local.output.breakdownDetected();
-            diag.momentMatchingError = std::max(
-                diag.momentMatchingError,
-                std::max(local.input.momentMatchingError(),
-                         local.output.momentMatchingError()));
-            diag.lanczosRecurrenceResidual = std::max(
-                diag.lanczosRecurrenceResidual,
-                std::max(local.input.recurrenceResidual(),
-                         local.output.recurrenceResidual()));
-            diag.lookAheadCount += local.input.lookAheadCount()
-                + local.output.lookAheadCount();
-            diag.selectiveReorthogonalizationCount +=
-                local.input.selectiveReorthogonalizationCount()
-                + local.output.selectiveReorthogonalizationCount();
-            diag.poleResidueReconstructionError = std::max(
-                diag.poleResidueReconstructionError,
-                std::max(local.input.poleResidueReconstructionError(),
-                         local.output.poleResidueReconstructionError()));
-            if (!frequencies.empty()) {
-                const auto parameterAt = [&](double frequencyHz) {
-                    const double k0 = 2.0 * pi * frequencyHz / c0;
-                    return (k0 * k0 - local.lambda0) / local.lambdaScale;
-                };
-                const double firstParameter = parameterAt(frequencies.front());
-                const double lastParameter = parameterAt(frequencies.back());
-                const double parameterMin = std::min(firstParameter, lastParameter);
-                const double parameterMax = std::max(firstParameter, lastParameter);
-                diag.spuriousPoleCount += local.input.countSuspectedSpuriousPoles(
-                    parameterMin, parameterMax);
-                diag.spuriousPoleCount += local.output.countSuspectedSpuriousPoles(
-                    parameterMin, parameterMax);
-            }
-        }
-        post::SweepOutput(ctx.outputDirectory).legacyDiagnostics(diag, ctx.log);
-    }
-    (void)ctx.onFieldSolved;
+    if (ctx.hasOutput()) writeDiagnostics(frequencies, out, ctx);
     return out;
+}
+
+void AlpsSweep::resetModel() {
+    ready_ = false;
+    projection_ = {};
+    pencil_ = {};
+    localModels_.clear();
+    portVectors_.clear();
+    affine_ = FEMAssembler::AffineSystem();
+    expansionFrequencyHz_ = 0.0;
+    retainedColumns_ = 0;
+    deflatedColumns_ = 0;
+    romDim_ = 0;
+    portLinearizationSec_ = 0.0;
+    lanczosOperatorSec_ = 0.0;
+    orthogonalizationSec_ = 0.0;
+    poleDecompositionSec_ = 0.0;
+    romProjectionSec_ = 0.0;
 }
 
 // 装配公共仿射数据，并找出用于 S11/S21 的主导虚拟端口。
 void AlpsSweep::prepareAffineModel() {
-    ready_ = false;
+    if ((options_.fullProjection && options_.projectedPade)
+        || ((options_.adaptiveEigen || options_.selectedRitz) && !options_.fullProjection)) {
+        throw std::invalid_argument("ALPS incompatible projection and adaptive options");
+    }
     numProjectPorts_ = static_cast<int>(project_.ports.size());
     if (numProjectPorts_ < 2) {
         throw std::runtime_error("AlpsSweep: at least two ports are required for S11/S21");
@@ -223,157 +135,40 @@ void AlpsSweep::prepareAffineModel() {
     if (inputVirtualPort_ < 0 || outputVirtualPort_ < 0) {
         throw std::runtime_error("AlpsSweep: failed to resolve dominant input/output modes");
     }
+    if (projected() && (numProjectPorts_ != 2 || numVirtualPorts_ != 2 ||
+        !project_.ports[0].excited || project_.ports[0].magnitudeW <= 0. ||
+        project_.ports[1].excited || project_.ports[0].parameters.lumpedResistanceOhm ||
+        project_.ports[1].parameters.lumpedResistanceOhm)) {
+        throw std::invalid_argument("ALPS projection requires two single-mode wave ports, port 1 excited only");
+    }
 }
 
-// 在一个展开点构造增广 P1 算子和 S11/S21 两个双边 Lanczos 模型。
-AlpsSweep::LocalPadeModel AlpsSweep::buildLocalModel(
-    double expansionFrequencyHz,
-    int localOrder,
-    linalg::ISparseSolver& solver,
-    const linalg::SolverConfig& solverConfig) {
-    const auto linearizationStarted = std::chrono::steady_clock::now();
-    auto linearization = fastsweep::PolynomialPortMomentBuilder::buildLosslessLinearization(
-        project_, assembler_, portModeSolver_, affine_, expansionFrequencyHz, portVectors_);
-    portLinearizationSec_ += std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - linearizationStarted).count();
-
-    linalg::FactorizedSolveSession solveSession(
-        solver, linearization.matrixAtExpansion, solverConfig);
-    const auto expansionSolve = solveSession.solve(linearization.rhs0);
-    linalg::requireConverged(expansionSolve, solver.name());
-    if (expansionSolve.field.size() != static_cast<std::size_t>(fullDim_)) {
-        throw std::runtime_error("AlpsSweep: expansion solve returned the wrong field size");
+// Both run() and buildOffline() use the same projection or paired P1 reduction.
+void AlpsSweep::buildPrepared(double lower, double upper, linalg::ISparseSolver& solver,
+                              const linalg::SolverConfig& config, Logger* log) {
+    if (projected()) {
+        buildProjection(lower, upper, solver, config, log);
+        ready_ = projection_.ready();
+        return;
     }
-    const Vector rightStart = augmentedField(expansionSolve.field, Complex(1.0, 0.0));
-
-    // 右移动 G=-L0^-1*L1；最后一个 Lanczos 步只需要该算子。
-    auto applyRight = [&](const Vector& state) {
-        const auto started = std::chrono::steady_clock::now();
-        const Vector field = fieldPart(state, static_cast<std::size_t>(fullDim_));
-        Vector rhs = fastsweep::PolynomialPortMomentBuilder::applyLosslessFirstOrderMatrix(
-            affine_, linearization, portVectors_, field);
-        for (std::size_t i = 0; i < rhs.size(); ++i) {
-            rhs[i] = -rhs[i] + linearization.rhs1[i] * state.back();
-        }
-        const auto solved = solveSession.solve(rhs);
-        linalg::requireConverged(solved, solver.name());
-        auto result = augmentedField(solved.field, Complex(0.0, 0.0));
-        lanczosOperatorSec_ += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - started).count();
-        return result;
-    };
-
-    // 同时计算 G*v 与 G^T*w；PARDISO 后端把两个 RHS 合并为一次 phase=33。
-    auto applyPair = [&](const Vector& rightState, const Vector& leftState) {
-        const auto started = std::chrono::steady_clock::now();
-        const Vector rightField = fieldPart(
-            rightState, static_cast<std::size_t>(fullDim_));
-        Vector rightRhs = fastsweep::PolynomialPortMomentBuilder::applyLosslessFirstOrderMatrix(
-            affine_, linearization, portVectors_, rightField);
-        for (std::size_t i = 0; i < rightRhs.size(); ++i) {
-            rightRhs[i] = -rightRhs[i] + linearization.rhs1[i] * rightState.back();
-        }
-        Vector leftRhs = fieldPart(leftState, static_cast<std::size_t>(fullDim_));
-        std::vector<Vector> rhsBatch;
-        rhsBatch.reserve(2);
-        rhsBatch.push_back(std::move(rightRhs));
-        rhsBatch.push_back(std::move(leftRhs));
-        auto solved = solveSession.solveBatch(rhsBatch);
-        for (const auto& solution : solved) {
-            linalg::requireConverged(solution, solver.name());
-        }
-        Vector leftImage = fastsweep::PolynomialPortMomentBuilder::applyLosslessFirstOrderMatrix(
-            affine_, linearization, portVectors_, solved[1].field);
-        for (auto& value : leftImage) {
-            value = -value;
-        }
-        auto result = std::make_pair(
-            augmentedField(solved[0].field, Complex(0.0, 0.0)),
-            augmentedField(leftImage,
-                           fastsweep::bilinear(linearization.rhs1, solved[1].field)));
-        lanczosOperatorSec_ += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - started).count();
-        return result;
-    };
-
-    const Vector inputOutput = augmentedField(
-        portVectors_[static_cast<std::size_t>(inputVirtualPort_)], Complex(0.0, 0.0));
-    const Vector transmissionOutput = augmentedField(
-        portVectors_[static_cast<std::size_t>(outputVirtualPort_)], Complex(0.0, 0.0));
-    LocalPadeModel local;
-    local.expansionFrequencyHz = expansionFrequencyHz;
-    local.lambda0 = linearization.lambda0;
-    local.lambdaScale = linearization.lambdaScale;
-
-    const double operatorBefore = lanczosOperatorSec_;
-    const auto lanczosStarted = std::chrono::steady_clock::now();
-    local.input.buildPaired(rightStart, inputOutput, applyRight, applyPair,
-                            localOrder, options_.dropTolerance, true);
-    local.output.buildPaired(rightStart, transmissionOutput, applyRight, applyPair,
-                             localOrder, options_.dropTolerance, false);
-    const double totalLanczosSec = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - lanczosStarted).count();
-    const double poleSec = local.input.poleDecompositionSec()
-        + local.output.poleDecompositionSec();
-    poleDecompositionSec_ += poleSec;
-    romProjectionSec_ += poleSec;
-    orthogonalizationSec_ += std::max(
-        0.0, totalLanczosSec - (lanczosOperatorSec_ - operatorBefore) - poleSec);
-    return local;
+    const int localOrder = std::max(1, options_.order);
+    auto local = buildLocalModel(expansionFrequencyHz_, localOrder, solver, config, log);
+    retainedColumns_ = local.input.dimension() + local.output.dimension();
+    deflatedColumns_ = 2 * localOrder - retainedColumns_;
+    romDim_ = local.input.dimension();
+    localModels_.push_back(std::move(local));
+    ready_ = true;
 }
 
 // 构造一个显式单展开点模型，保持测试和离线调用接口稳定。
 int AlpsSweep::buildOffline(double expansionFrequencyHz,
                             linalg::ISparseSolver& solver,
                             const linalg::SolverConfig& solverConfig) {
+    resetModel();
     prepareAffineModel();
     expansionFrequencyHz_ = expansionFrequencyHz;
-    const int localOrder = std::max(1, options_.order);
-    retainedColumns_ = 0;
-    deflatedColumns_ = 0;
-    romDim_ = 0;
-    portLinearizationSec_ = 0.0;
-    lanczosOperatorSec_ = 0.0;
-    orthogonalizationSec_ = 0.0;
-    poleDecompositionSec_ = 0.0;
-    romProjectionSec_ = 0.0;
-    localModels_.clear();
-    LocalPadeModel local = buildLocalModel(
-        expansionFrequencyHz, localOrder, solver, solverConfig);
-    retainedColumns_ = local.input.dimension() + local.output.dimension();
-    deflatedColumns_ = 2 * localOrder - retainedColumns_;
-    romDim_ = local.input.dimension();
-    localModels_.push_back(std::move(local));
-    ready_ = true;
+    buildPrepared(project_.sweep.startHz, project_.sweep.endHz, solver, solverConfig, nullptr);
     return romDim_;
-}
-
-// 用 q 与 q-2 阶 Padé 序列差异选择误差最小的局部模型。
-const AlpsSweep::LocalPadeModel& AlpsSweep::nearestModel(double frequencyHz) const {
-    if (!ready_ || localModels_.empty()) {
-        throw std::runtime_error("AlpsSweep: no local Padé model is ready");
-    }
-    if (localModels_.size() == 1) {
-        return localModels_.front();
-    }
-    const double k0 = 2.0 * pi * frequencyHz / c0;
-    const double lambda = k0 * k0;
-    const LocalPadeModel* best = &localModels_.front();
-    double bestScore = std::numeric_limits<double>::infinity();
-    double bestDistance = std::numeric_limits<double>::infinity();
-    for (const auto& local : localModels_) {
-        const Complex parameter((lambda - local.lambda0) / local.lambdaScale, 0.0);
-        const double score = std::max(
-            local.input.relativeTruncationError(parameter),
-            local.output.relativeTruncationError(parameter));
-        const double distance = std::abs(local.expansionFrequencyHz - frequencyHz);
-        if (score < bestScore || (score == bestScore && distance < bestDistance)) {
-            best = &local;
-            bestScore = score;
-            bestDistance = distance;
-        }
-    }
-    return *best;
 }
 
 // 评估最近局部 Padé 场投影，并按端口功率归一化定义提取 S11/S21。
@@ -383,6 +178,7 @@ SParameterPoint AlpsSweep::evaluate(double frequencyHz) const {
     if (!ready_) {
         return point;
     }
+    if (projected()) return projection_.evaluate(frequencyHz);
     const auto& local = nearestModel(frequencyHz);
     const double k0 = 2.0 * pi * frequencyHz / c0;
     const double lambda = k0 * k0;
@@ -406,11 +202,12 @@ SParameterPoint AlpsSweep::evaluate(double frequencyHz) const {
 
 // 重构最近输入模型的完整场；增广状态最后一个标量不写入 VTU。
 std::vector<AlpsSweep::Complex> AlpsSweep::reconstructField(double frequencyHz) const {
+    if (projected()) return projection_.reconstructField(frequencyHz);
     const auto& local = nearestModel(frequencyHz);
     const double k0 = 2.0 * pi * frequencyHz / c0;
     const double lambda = k0 * k0;
     const Complex parameter((lambda - local.lambda0) / local.lambdaScale, 0.0);
-    return fieldPart(local.input.reconstruct(parameter), static_cast<std::size_t>(fullDim_));
+    return alps::fieldPart(local.input.reconstruct(parameter), static_cast<std::size_t>(fullDim_));
 }
 
 }  // namespace fem::sweep

@@ -45,6 +45,7 @@ void FastSweepDiagnostics::mergeColumn(const FastSweepDiagnostics& column) {
     basisOrthogonalityError = std::max(basisOrthogonalityError, column.basisOrthogonalityError);
     reducedSolveSucceeded = reducedSolveSucceeded && column.reducedSolveSucceeded;
     maxPassivityError = std::max(maxPassivityError, column.maxPassivityError);
+    maxPowerDeviation = std::max(maxPowerDeviation, column.maxPowerDeviation);
     maximumRelativeResidual = std::max(maximumRelativeResidual, column.maximumRelativeResidual);
 }
 
@@ -56,6 +57,16 @@ void FastSweepDiagnostics::observeColumnPower(const std::vector<std::complex<dou
     double power = 0.0;
     for (std::size_t i = 0; i < channels; ++i) power += std::norm(values[incident * channels + i]);
     maxPassivityError = std::max(maxPassivityError.value_or(0.0), power - 1.0);
+    maxPowerDeviation = std::max(maxPowerDeviation.value_or(0.0), std::abs(power - 1.0));
+}
+
+void FastSweepDiagnostics::observeTwoPortPower(const std::vector<SParameterPoint>& points) {
+    for (const auto& point : points) {
+        const double power = std::norm(point.s11) + std::norm(point.s21);
+        if (!std::isfinite(power)) throw std::runtime_error("Non-finite two-port power");
+        maxPassivityError = std::max(maxPassivityError.value_or(0.0), power - 1.0);
+        maxPowerDeviation = std::max(maxPowerDeviation.value_or(0.0), std::abs(power - 1.0));
+    }
 }
 
 // Report only positive excess in the two observed responses.

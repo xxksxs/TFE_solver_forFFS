@@ -1,17 +1,39 @@
-#include "bpfem/fem/FEMAssembler.hpp"
+#include "bpfem/fem/ElementData.hpp"
 
-#include "ElementIndex.hpp"
+#include "bpfem/core/EnvironmentValue.hpp"
 #include "bpfem/core/Math.hpp"
 #include "bpfem/core/MeshValidation.hpp"
 #include "bpfem/fem/MaterialAssignment.hpp"
 
+#include <algorithm>
 #include <array>
-#include <utility>
+#include <charconv>
+#include <future>
+#include <thread>
+#include <stdexcept>
 #include <vector>
 
 namespace fem {
 
 namespace {
+
+// Use only an explicitly set scalar budget. No OpenMP runtime is needed,
+// and all workers finish before CSR scatter or a threaded solver starts.
+std::size_t integrationWorkers(std::size_t count) {
+    constexpr std::size_t minCells = 2048;
+    if (count < 2 * minCells) return 1;
+    const auto text = detail::environmentValue("OMP_NUM_THREADS");
+#ifdef _MSC_VER
+    // Keep the previous worker budget for input beyond the old 32-byte buffer.
+    if (text.size() >= 32) return 1;
+#endif
+    const auto* end = text.data() + text.size();
+    std::size_t requested = 0;
+    const auto parsed = std::from_chars(text.data(), end, requested);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || requested < 2) return 1;
+    const auto hardware = std::max(1u, std::thread::hardware_concurrency());
+    return std::min<std::size_t>({requested, hardware, 4, count / minCells});
+}
 
 struct BasisValue {
     Vec3 value;
@@ -85,56 +107,76 @@ BasisValue evaluateBasis(const LocalDofRef& ref, const std::array<double, 4>& la
 
 }  // namespace
 
-void FEMAssembler::ensureElementCache() const {
-    if (elementCacheBuilt_) {
-        return;
+ElementData::ElementData(const Mesh& mesh, const ProjectDefinition& project, const EdgeTopology& topology)
+    : dof_(static_cast<int>(topology.localDofCount())),
+      stride_(topology.localDofCount() * (topology.localDofCount() + 1) / 2) {
+    const auto& elementDofs = topology.elementDofs();
+    const auto count = mesh.tetrahedra.size();
+    if (elementDofs.size() != count || count > curlCurlGeo_.max_size() / stride_) {
+        throw std::invalid_argument("Invalid element cache dimensions");
     }
-    const auto& elementDofs = topology_.elementDofs();
+    materials_.resize(count);
+    curlCurlGeo_.resize(count * stride_);
+    massGeo_.resize(count * stride_);
     const auto quadraturePoints = tetraQuadraturePoints();
-    std::vector<BasisValue> basis(topology_.localDofCount());
-    elementCache_.assign(mesh_.tetrahedra.size(), ElementMatrices{});
+    auto integrate = [&](std::size_t begin, std::size_t end) {
+        bool lossless = true;
+        std::vector<BasisValue> basis(topology.localDofCount());
 
-    for (std::size_t elementIndex = 0; elementIndex < mesh_.tetrahedra.size(); ++elementIndex) {
-        const auto& tet = mesh_.tetrahedra[elementIndex];
-        const auto [p, volume] = checkedTetrahedron(mesh_, tet);
+        for (std::size_t elementIndex = begin; elementIndex < end; ++elementIndex) {
+            const auto& tet = mesh.tetrahedra[elementIndex];
+            const auto [p, volume] = checkedTetrahedron(mesh, tet);
 
-        const auto grad = tetraGradients(p);
-        const auto& refs = elementDofs[elementIndex];
-        const int dof = static_cast<int>(refs.size());
-        const std::size_t packedSize = static_cast<std::size_t>(dof) * static_cast<std::size_t>(dof + 1) / 2u;
-        ElementMatrices entry;
-        entry.valid = true;
-        entry.dof = dof;
-        entry.curlCurlGeo.assign(packedSize, 0.0);
-        entry.massGeo.assign(packedSize, 0.0);
-        const Material material = resolveBodyMaterial(mesh_, project_, tet.bodyId);
-        entry.invMu = 1.0 / complexRelativePermeability(material);
-        entry.epsR = {material.relativePermittivity, -material.relativePermittivity * material.dielectricLossTangent};
-        entry.conductivity = material.conductivity;
-        entry.hasMaterialLoss = material.conductivity != 0.0 || material.dielectricLossTangent != 0.0
-            || material.magneticLossTangent != 0.0;
+            const auto grad = tetraGradients(p);
+            const auto& refs = elementDofs[elementIndex];
+            const int dof = static_cast<int>(refs.size());
+            if (dof != dof_) throw std::invalid_argument("Inconsistent element DOF count");
+            auto& entry = materials_[elementIndex];
+            auto* curlCurlGeo = curlCurlGeo_.data() + elementIndex * stride_;
+            auto* massGeo = massGeo_.data() + elementIndex * stride_;
+            const Material material = resolveBodyMaterial(mesh, project, tet.bodyId);
+            entry.invMu = 1.0 / complexRelativePermeability(material);
+            entry.epsR = {material.relativePermittivity, -material.relativePermittivity * material.dielectricLossTangent};
+            entry.conductivity = material.conductivity;
+            const bool hasMaterialLoss = material.conductivity != 0.0 || material.dielectricLossTangent != 0.0
+                || material.magneticLossTangent != 0.0;
 
-        // Reuse traces and curls within one quadrature point. Each matrix
-        // entry still receives its contributions in the same quadrature order.
-        for (const auto& qp : quadraturePoints) {
-            for (std::size_t a = 0; a < refs.size(); ++a) {
-                basis[a] = evaluateBasis(refs[a], qp.lambda, grad);
-            }
-            const double weight = qp.weight * volume;
-            for (int a = 0; a < dof; ++a) {
-                const auto& row = basis[static_cast<std::size_t>(a)];
-                for (int b = a; b < dof; ++b) {
-                    const auto& col = basis[static_cast<std::size_t>(b)];
-                    const std::size_t idx = detail::upperTriIndex(a, b, dof);
-                    entry.curlCurlGeo[idx] += weight * dot(row.curl, col.curl);
-                    entry.massGeo[idx] += weight * dot(row.value, col.value);
+            // Reuse traces and curls within one quadrature point. Each matrix
+            // entry still receives its contributions in the same quadrature order.
+            for (const auto& qp : quadraturePoints) {
+                for (std::size_t a = 0; a < refs.size(); ++a) {
+                    basis[a] = evaluateBasis(refs[a], qp.lambda, grad);
+                }
+                const double weight = qp.weight * volume;
+                for (int a = 0; a < dof; ++a) {
+                    const auto& row = basis[static_cast<std::size_t>(a)];
+                    for (int b = a; b < dof; ++b) {
+                        const auto& col = basis[static_cast<std::size_t>(b)];
+                        const std::size_t idx = detail::upperTriIndex(a, b, dof);
+                        curlCurlGeo[idx] += weight * dot(row.curl, col.curl);
+                        massGeo[idx] += weight * dot(row.value, col.value);
+                    }
                 }
             }
+            lossless = lossless && !hasMaterialLoss;
         }
-        elementCacheLossless_ = elementCacheLossless_ && !entry.hasMaterialLoss;
-        elementCache_[elementIndex] = std::move(entry);
+        return lossless;
+    };
+
+    // Each block owns disjoint array slices and one scratch basis. Visit
+    // futures in mesh order so the first invalid cell is still reported.
+    const auto workers = integrationWorkers(count);
+    std::vector<std::future<bool>> blocks;
+    blocks.reserve(workers - 1);
+    for (std::size_t i = 1; i < workers; ++i) {
+        blocks.push_back(std::async(std::launch::async, integrate,
+                                    count * i / workers, count * (i + 1) / workers));
     }
-    elementCacheBuilt_ = true;
+    lossless_ = integrate(0, count / workers);
+    for (auto& block : blocks) {
+        const auto lossless = block.get();
+        lossless_ = lossless_ && lossless;
+    }
 }
 
 }  // namespace fem

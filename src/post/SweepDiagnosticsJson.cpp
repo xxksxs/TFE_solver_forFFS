@@ -35,7 +35,7 @@ void writeFrequencyArray(std::ostream& out, const std::vector<double>& frequenci
     out << '[';
     for (std::size_t i = 0; i < frequencies.size(); ++i) {
         if (i != 0) out << ", ";
-        out << frequencies[i];
+        writeOptionalNumber(out, frequencies[i]);
     }
     out << ']';
 }
@@ -258,6 +258,15 @@ bool writeDiagnosticsJson(const std::filesystem::path& path,
     writePadeDiagnostics(output, d);
     writeWcaweDiagnostics(output, d);
     writeLanczosDiagnostics(output, d);
+    if (d.lanczosBlockSteps > 0) {
+        output << "  \"lanczos_block_steps\": " << d.lanczosBlockSteps << ",\n";
+        output << "  \"converged_ritz_count\": " << d.convergedRitzCount << ",\n";
+        output << "  \"ritz_frequencies_hz\": ";
+        writeFrequencyArray(output, d.ritzFrequenciesHz);
+        output << ",\n  \"ritz_residuals\": ";
+        writeFrequencyArray(output, d.ritzResiduals);
+        output << ",\n";
+    }
     output << "  \"factorized_rhs_solve_count\": "
            << d.factorizedRhsSolveCount << ",\n";
     output << "  \"factorized_solve_call_count\": "
@@ -276,6 +285,9 @@ bool writeDiagnosticsJson(const std::filesystem::path& path,
     output << "  \"reduced_solve_succeeded\": "
            << (d.reducedSolveSucceeded ? "true" : "false") << ",\n";
     if (d.vectorFit) writeVectorFitDiagnostics(output, *d.vectorFit);
+    output << "  \"max_power_deviation\": ";
+    writeOptionalNumber(output, d.maxPowerDeviation);
+    output << ",\n";
     output << "  \"max_passivity_error\": ";
     writeOptionalNumber(output, d.maxPassivityError);
     output << '\n';

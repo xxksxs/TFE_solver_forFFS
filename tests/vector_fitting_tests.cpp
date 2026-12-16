@@ -1,4 +1,5 @@
 #include "bpfem/fastsweep/VectorFitting.hpp"
+#include "bpfem/sweep/vf/VfValidation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -231,6 +232,33 @@ void testInputValidation() {
                  "Too few");
 }
 
+void testHeldOutMatrixShape() {
+    const auto model = fitVector({{1., {0.25}}, {2., {0.25}}, {3., {0.25}}}, {1, 8});
+    fem::fastsweep::VectorFitDiagnostics fit;
+    fit.absoluteTolerance = 1.e-6;
+    fit.relativeTolerance = 0.;
+    for (const auto& row : std::vector<std::vector<Complex>>{{0.25, 4.}, {}}) {
+        fem::sweep::vf::checkAccuracy(model, {{1.5, {0.25}}}, fit);
+        require(fit.accuracy == "met", "VF rejected a matching held-out response");
+        requireError([&] { fem::sweep::vf::checkAccuracy(model, {{1.5, {0.25}}, {1.8, row}}, fit); },
+                     "channel count");
+        require(fit.accuracy == "not_evaluated" && !fit.maximumAbsoluteError && !fit.relativeFrobenius,
+                "VF exposed a partial or stale accuracy assessment");
+    }
+    fem::sweep::vf::checkAccuracy(model, {{1.5, {Complex(0.25, 0.125)}}}, fit);
+    require(fit.accuracy == "unmet" && fit.maximumAbsoluteError == 0.125,
+            "VF validation dropped the imaginary part of a held-out response");
+    fem::sweep::vf::checkAccuracy(model, {{1.5, {0.25}}}, fit);
+    fem::sweep::vf::checkAccuracy(model, {}, fit);
+    require(fit.accuracy == "not_evaluated" && !fit.maximumAbsoluteError && !fit.relativeFrobenius,
+            "VF reported a stale assessment for an empty validation set");
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    requireError([&] { fem::sweep::vf::checkAccuracy(model, {{1.5, {Complex(0.25, nan)}}}, fit); },
+                 "not finite");
+    require(fit.accuracy == "not_evaluated" && !fit.maximumAbsoluteError && !fit.relativeFrobenius,
+            "VF reported a partial assessment after nonfinite data");
+}
+
 #endif
 
 }  // namespace
@@ -247,6 +275,7 @@ int main() {
         testRealConstantMatrix();
         testRealPole();
         testInputValidation();
+        testHeldOutMatrixShape();
         testCorrelatedChannelsAtSampleFloor();
         testFixedDenominatorRank();
 #else

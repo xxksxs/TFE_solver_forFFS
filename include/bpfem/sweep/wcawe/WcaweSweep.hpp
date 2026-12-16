@@ -78,9 +78,10 @@ private:
 
     SweepResult runMatrix(const std::vector<double>& frequencies, const SweepContext& ctx,
                           double expansionHz, const linalg::SolverConfig& solverConfig);
+    void resetModel();
     FEMAssembler::AffineSystem buildLosslessAffineSystem() const;
     int buildColumn(const FEMAssembler::AffineSystem& affine,
-                    const std::vector<std::vector<Complex>>& portVectors,
+                    const fastsweep::SparsePortVectors& portVectors,
                     const PortTaylorSeries& series, const SparseMatrix& matrixAtExpansion,
                     const std::vector<Complex>& rhsAtExpansion,
                     linalg::FactorizedSolveSession& solveSession, const char* solverName,

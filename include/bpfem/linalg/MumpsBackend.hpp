@@ -24,11 +24,14 @@ public:
     std::vector<SolveResult> solveFactorizedBatch(
         const std::vector<std::vector<std::complex<double>>>& rhsList,
         const SolverConfig& config = {}) override;
+    bool supportsEquivalentBatch() const override;
     void clearFactorization() override;
     FactorizationStatistics factorizationStatistics() const override { return statistics_; }
     const char* name() const override { return "MUMPS"; }
 
 private:
+    void solveColumns(const std::vector<std::complex<double>>* rhs, std::size_t count,
+                      SolveResult* results);
     struct State;
     MumpsMode mode_;
     double blrTolerance_;

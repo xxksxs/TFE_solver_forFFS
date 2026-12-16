@@ -18,4 +18,6 @@ target_sources(bpfem_fem PRIVATE
     src/io/NGMeshParser.cpp
     src/io/PortFaceResolver.cpp
     src/tfe/TransfiniteElementBuilder.cpp
+    src/tfe/ModalElementAssembly.cpp
+    src/tfe/ModalSystem.cpp
 )

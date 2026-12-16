@@ -1,7 +1,5 @@
 #include "bpfem/fem/FEMAssembler.hpp"
 
-#include "ElementIndex.hpp"
-
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
@@ -10,17 +8,16 @@ namespace fem {
 
 void FEMAssembler::applyLosslessVolumeMass(const std::vector<std::complex<double>>& field,
                                            std::vector<std::complex<double>>& result) const {
-    ensureElementCache();
-    if (!elementCacheLossless_ || field.size() != topology_.edgeCount() || &field == &result) {
+    const auto elements = elementData();
+    if (!elements->lossless() || field.size() != topology_.edgeCount() || &field == &result) {
         throw std::invalid_argument("Lossless mass action requires a full field and a distinct output buffer");
     }
     result.assign(field.size(), {});
     const auto& constrained = cachedConstrainedDofs();
     const auto& elementDofs = topology_.elementDofs();
     std::vector<int> active;
-    for (std::size_t e = 0; e < elementCache_.size(); ++e) {
-        const auto& entry = elementCache_[e];
-        if (!entry.valid) continue;
+    for (std::size_t e = 0; e < elements->size(); ++e) {
+        const auto entry = (*elements)[e];
         active.clear();
         for (const auto& ref : elementDofs[e]) {
             active.push_back(ref.globalIndex >= 0 && constrained.count(ref.globalIndex) == 0
@@ -29,11 +26,11 @@ void FEMAssembler::applyLosslessVolumeMass(const std::vector<std::complex<double
         for (int a = 0; a < entry.dof; ++a) {
             if (active[a] < 0) continue;
             const auto row = static_cast<std::size_t>(active[a]);
-            result[row] += entry.epsR.real() * entry.massGeo[detail::upperTriIndex(a, a, entry.dof)] * field[row];
+            result[row] += entry.material.epsR.real() * entry.massGeo[detail::upperTriIndex(a, a, entry.dof)] * field[row];
             for (int b = a + 1; b < entry.dof; ++b) {
                 if (active[b] < 0) continue;
                 const auto col = static_cast<std::size_t>(active[b]);
-                const double weight = entry.epsR.real() * entry.massGeo[detail::upperTriIndex(a, b, entry.dof)];
+                const double weight = entry.material.epsR.real() * entry.massGeo[detail::upperTriIndex(a, b, entry.dof)];
                 result[row] += weight * field[col];
                 result[col] += weight * field[row];
             }
@@ -42,21 +39,15 @@ void FEMAssembler::applyLosslessVolumeMass(const std::vector<std::complex<double
 }
 
 FEMAssembler::AffineSystem FEMAssembler::buildAffineSystem() const {
-    ensureElementCache();
+    const auto elements = elementData();
     AffineSystem out;
     out.constrainedDofs = cachedConstrainedDofs();
     const auto pattern = volumePatternFor(out.constrainedDofs);
-    out.K = assembleVolumePiece(pattern, out.constrainedDofs, true);
-    out.M = assembleVolumePiece(pattern, out.constrainedDofs, false);
+    out.K = assembleVolumePiece(*elements, pattern, out.constrainedDofs, true);
+    out.M = assembleVolumePiece(*elements, pattern, out.constrainedDofs, false);
 
     // Loss tangents or conductivity put the model outside the lossless affine path.
-    out.lossless = true;
-    for (const auto& entry : elementCache_) {
-        if (entry.valid && entry.hasMaterialLoss) {
-            out.lossless = false;
-            break;
-        }
-    }
+    out.lossless = elements->lossless();
 
     // Port coupling vectors and cutoff k_{c,p}^2 are now gathered through
     // the registered IBoundaryCondition instances. Each BC may emit zero or
@@ -131,7 +122,8 @@ std::shared_ptr<const SparsePattern> FEMAssembler::volumePatternFor(const std::u
     return SparseMatrix::createPattern(n, columnsByRow);
 }
 
-SparseMatrix FEMAssembler::assembleVolumePiece(const std::shared_ptr<const SparsePattern>& pattern,
+SparseMatrix FEMAssembler::assembleVolumePiece(const ElementData& elements,
+                                               const std::shared_ptr<const SparsePattern>& pattern,
                                                const std::unordered_set<int>& constrainedDofs,
                                                bool useCurlCurl) const {
     SparseMatrix matrix(pattern);
@@ -140,12 +132,9 @@ SparseMatrix FEMAssembler::assembleVolumePiece(const std::shared_ptr<const Spars
         return constrainedDofs.count(dof) != 0;
     };
     for (std::size_t elementIndex = 0; elementIndex < mesh_.tetrahedra.size(); ++elementIndex) {
-        const auto& entry = elementCache_[elementIndex];
-        if (!entry.valid) {
-            continue;
-        }
-        const double scale = useCurlCurl ? entry.invMu.real() : entry.epsR.real();
-        const auto& src = useCurlCurl ? entry.curlCurlGeo : entry.massGeo;
+        const auto entry = elements[elementIndex];
+        const double scale = useCurlCurl ? entry.material.invMu.real() : entry.material.epsR.real();
+        const auto* src = useCurlCurl ? entry.curlCurlGeo : entry.massGeo;
         const auto& refs = elementDofs[elementIndex];
         const int dof = entry.dof;
         for (int a = 0; a < dof; ++a) {

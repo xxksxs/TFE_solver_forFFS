@@ -4,6 +4,23 @@
 
 ## 当前实现
 
+2026-12-16 增加双端口无损模型的三条显式对照路径。原模型仍为默认，见[第 4.6 节代码、验证条件和局限](../../changes/2026-12-16-sweep46.md)。
+
+[AlpsSweep](../../../src/sweep/alps/AlpsSweep.cpp) 负责重置、调度与在线求值。离线重建先使旧模型失效。默认模型的双边递推适配见 [AlpsPade](../../../src/sweep/alps/AlpsPade.cpp)，共用投影见 [AlpsProjection](../../../src/sweep/alps/AlpsProjection.cpp)，分块选基见 [BlockLanczos](../../../src/sweep/alps/BlockLanczos.cpp)，记录见 [AlpsDiagnostics](../../../src/sweep/alps/AlpsDiagnostics.cpp)。
+
+| 参数 | 离线空间 | 在线方程 |
+|---|---|---|
+| `--alps-model pade` | 每个通道单独的 P1 双边 Lanczos | 线性化传递函数 |
+| `--alps-model projected` | 去掉输入端 Padé 右基的增广标量并正交化 | 两通道共用原频变方程的投影 |
+| `--alps-model block` | 端口耦合的全部有效分块 Krylov 方向 | 两通道共用原频变方程的投影 |
+| `--alps-model ritz` | 只保留收敛且映射到带内的 Ritz 方向，限诊断 | 同上，空间可能不完整 |
+
+分块实现使用展开点的真实矩阵作为 A₀，以 A₁=2k₀²M 形成近似广义特征问题，冻结端口导纳只用于构基。每次分块前进一组右端向量，在复对称双线性型下做三项递推和全前缀再正交。求解低阶特征问题并回到原稀疏矩阵检验残差。复特征频率取正平方根分支的实部用于频带定位。共用投影恢复各频率下的准确导纳和激励，使用 Qᵀ 检验。
+
+`block` 和 `ritz` 依赖 oneMKL。`--alps-order` 在这两种模式中是块步数，双端口每步最多增加两列。`--alps-adaptive` 将其视为上限。特征残差 ‖A₁u−λA₀u‖/(‖A₁u‖+|λ|‖A₀u‖) 不超过 10⁻⁸ 的映射频率分别位于频带两边，且带内没有未收敛值时，可提前停止。该条件只判定当前 Ritz 集，不保证不遗漏极点。达到上限时 `block` 输出结果和停止原因，`ritz` 在缺少覆盖或带内方向时拒绝生成筛选模型。不得用 `ritz` 的特征收敛替代真实方程残差验收。
+
+### 默认单点路径
+
 `--sweep alps` 使用中心单展开点的标准非对称双边 Lanczos-Padé：
 
 - `PolynomialPortMomentBuilder` 构造 P1 系统 `A(t)=A0+t*A1`、`b(t)=b0+t*b1`。

@@ -34,7 +34,7 @@ void ResultExtractor::validatePortExcitation(const ProjectDefinition& project) {
     }
 }
 
-void ResultExtractor::validateMatrixPorts(const std::vector<double>& frequencies) const {
+void ResultExtractor::validateMatrixPorts(const std::vector<double>& frequencies, bool allowEvanescentTfe) const {
     if (project_.ports.empty() || frequencies.empty()) {
         throw std::runtime_error("S matrix requires wave ports and at least one frequency");
     }
@@ -49,8 +49,21 @@ void ResultExtractor::validateMatrixPorts(const std::vector<double>& frequencies
             throw std::runtime_error(label + " has an invalid or duplicate mesh face");
         }
         const auto* multi = portModeSolver_.multiMode(port.faceId);
-        if (port.modes != 1 || (multi && multi->modes.size() != 1)) {
-            throw std::runtime_error(label + " requires exactly one retained mode");
+        if (port.modes != 1 || (multi && (multi->modes.empty() ||
+            (multi->modes.size() != 1 && !allowEvanescentTfe)))) {
+            throw std::runtime_error(label + (allowEvanescentTfe
+                ? " requires exactly one signal mode" : " requires exactly one retained mode"));
+        }
+        if (multi && allowEvanescentTfe) {
+            if (multi->excitationModeIndex != 0) throw std::runtime_error(label + " requires the dominant signal mode");
+            for (std::size_t k = 1; k < multi->modes.size(); ++k) {
+                const auto cutoff = multi->modes[k].cutoffFrequencyHz();
+                for (double f : frequencies) {
+                    if (!(f < cutoff)) {
+                        throw std::runtime_error(label + " requires every additional TFE mode to remain below cutoff");
+                    }
+                }
+            }
         }
         const auto& mode = portModeSolver_.solve(port.faceId);
         if (mode.couplingWeights.empty()) {

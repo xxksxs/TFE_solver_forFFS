@@ -52,6 +52,10 @@ public:
     int stride() const { return requestedOrder_; }
 
 private:
+    friend class PolynomialWcaweRecurrence;
+    WcaweAppendResult appendWithWorkspace(const std::vector<Complex>& candidate,
+                                          std::vector<Complex>& reconstructed);
+
     int requestedOrder_ = 0;
     int reorthogonalizationPasses_ = 2;
     double breakdownTolerance_ = 1.0e-12;

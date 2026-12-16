@@ -88,6 +88,7 @@ void runSimulation(Options& options, RunPublisher& publisher, int argc, char** a
     sweepCtx.linearMaxIterations = options.maxIterations;
     sweepCtx.linearTolerance = options.tolerance;
     sweepCtx.fullSMatrix = options.fullSMatrix;
+    sweepCtx.modalTfe = options.modalTfe;
     if (options.fullSMatrix && options.matrixFieldsRequested) {
         const int channel = options.fieldIncidentChannel.value_or(1);
         const auto fieldDirectory = std::filesystem::path("fields") / ("incident_" + std::to_string(channel));

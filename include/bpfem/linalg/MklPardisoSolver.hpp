@@ -32,6 +32,8 @@ public:
     linalg::FactorizationStatistics factorizationStatistics() const { return statistics_; }
 
 private:
+    void solveColumns(const std::vector<std::complex<double>>* rhs, std::size_t count,
+                      SolveResult* results);
     bool outOfCore_;
 #ifdef BPFEM_USE_MKL
     void initializeParameters();

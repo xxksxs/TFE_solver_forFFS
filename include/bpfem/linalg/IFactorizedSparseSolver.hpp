@@ -37,6 +37,10 @@ public:
         const std::vector<std::complex<double>>& rhs,
         const SolverConfig& config = {}) = 0;
 
+    // Opt in only if a multi-RHS solve preserves the single-RHS refinement
+    // policy. Explicit batch callers retain their existing contract.
+    virtual bool supportsEquivalentBatch() const { return false; }
+
     // 批量求解共享同一数值因子的 RHS。默认实现保证旧后端仍可工作，
     // PARDISO 后端会覆盖该函数并用一次 phase=33 完成整批回代。
     virtual std::vector<SolveResult> solveFactorizedBatch(

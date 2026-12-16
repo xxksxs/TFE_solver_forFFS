@@ -97,15 +97,15 @@ H(curl) 元最常见的实现错误就是把两个 face bubble 写成代数上�
 
 `FEMAssembler` 的体装配把每个四面体的局部矩阵分解为：
 
-- 几何项 `K_e[a,b] = ∫_T (∇×N_a)·(∇×N_b) dV`、`M_e[a,b] = ∫_T N_a·N_b dV`，**只在第一次 `assemble()` 时按 11 点 Keast 求积一次**。
-- 频率/材料因子 `invMu_e`、`εc_e(ω) = ε_r,e − jσ_e/(ωε_0)`，每频点重新计算。
+- 几何项 `K_e[a,b] = ∫_T (∇×N_a)·(∇×N_b) dV`、`M_e[a,b] = ∫_T N_a·N_b dV`，每一代 `ElementData` 按 11 点 Keast 求积一次。
+- 材料因子 `invMu_e`、含损耗角的复介电常数与电导率一同缓存，`εc_e(ω)` 中的电导项按频率重算。
 
 这条不变量的含义：
 
 - 任何修改 `evaluateBasis` 的 PR 必须假定 `K_e, M_e` 会被缓存——即基函数行为在第一次装配后不能再变。
-- 若基函数依赖材料（如各向异性张量、Debye/Drude 多极），单一标量 `invMu / εc` 不足以表达 `A_local`，必须扩展 `ElementMatrices` 为多分量缓存（每个张量分量 / 极各一份），或暂时关闭缓存走原路径。
-- `EdgeTopology` 改变（自适应 h-refine / 升 p）必须使 `elementCacheBuilt_ = false`，否则缓存与新拓扑不匹配。
-- PEC 约束 dof 集合（`cachedConstrainedDofs_`）也按 lazy 缓存；端口集合或表面三角形改变时同样要 invalidate。
+- 若基函数依赖材料（如各向异性张量、Debye/Drude 多极），单一标量 `invMu / εc` 不足以表达 `A_local`，必须扩展 `ElementData` 为多分量缓存（每个张量分量 / 极各一份），或暂时关闭缓存走原路径。
+- 更换网格、拓扑、基阶或材料时，重建模型，避免旧 `ElementData` 与新自由度不匹配。
+- `cachedConstrainedDofs()` 按需建立 PEC 集合。改变端口或表面三角形时同样要重建模型。
 
 ## 求解器输出语义必须一致
 
@@ -116,6 +116,7 @@ MKL PARDISO 和 BiCGSTAB fallback 都必须返回同一语义的 `SolveResult`�
 - `field`
 - `iterations`
 - `residual`
+- `absoluteResidual` 和 `status`
 
 不能依赖求解器内部数据结构。
 

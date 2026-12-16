@@ -31,7 +31,7 @@ enum class PortMethod {
     Analytic,
     // Multi-mode transfinite element (bpfem::tfe). Same 2D eigensolve as
     // Numerical, but keeps the `tfeModesPerPort` lowest physical modes,
-    // each contributing a rank-1 port operator.
+    // as either rank-one loads (legacy) or explicit trace coordinates (modalTfe).
     Transfinite
 };
 
@@ -69,6 +69,7 @@ struct InputSettings {
     // TE10 closed-form reference is needed on a known rectangular port.
     PortMethod portMethod = PortMethod::Numerical;
     int tfeModesPerPort = 1;
+    bool modalTfe = false; // Explicit trace restriction, Zhu & Cangellaris (6.139).
     int wavePortExtraModes = 0;
 };
 
@@ -90,6 +91,8 @@ struct SweepSettings {
     std::optional<int> sweepPoints;
     SweepStrategy sweepStrategy = SweepStrategy::Direct;
     int alpsOrder = 12;                     // scalar [q-1/q] Lanczos-Padé order
+    std::string alpsModel = "pade";
+    bool alpsAdaptive = false;
     double alpsExpansionFrequencyHz = 0.0;  // 0 means "use band center"
     bool aweFieldPade = false;
     int aweOrder = 8;                       // q for [q-1/q] Padé
@@ -102,6 +105,9 @@ struct SweepSettings {
     double mgaweTrueResidualTolerance = 1.0e-3;
     bool mgaweTrueResidualToleranceSpecified = false;
     bool mgawe2001 = false;
+    std::string mgaweModel = "taylor";
+    int mgaweMatrixDegree = 8;
+    int mgaweRhsDegree = 8;
     std::vector<std::pair<double, int>> mgaweExpansions;
     int mgawePointCount = 3;                // number of expansion points
     int mgaweOrder = 12;                    // local moment count per expansion point

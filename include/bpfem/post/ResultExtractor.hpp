@@ -14,7 +14,7 @@ public:
 
     // Single-column S11/S21 output requires one incident source on the first port.
     static void validatePortExcitation(const ProjectDefinition& project);
-    void validateMatrixPorts(const std::vector<double>& frequencies) const;
+    void validateMatrixPorts(const std::vector<double>& frequencies, bool allowEvanescentTfe = false) const;
 
     std::vector<std::complex<double>> extractMatrixColumn(
         double frequencyHz, std::size_t incidentPort,

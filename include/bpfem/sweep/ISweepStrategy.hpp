@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bpfem/core/Logger.hpp"
+#include "bpfem/core/SweepOutputSink.hpp"
 #include "bpfem/core/Types.hpp"
 #include "bpfem/fem/FEMAssembler.hpp"
 #include "bpfem/fem/PortModeSolver.hpp"
@@ -60,6 +61,15 @@ struct SweepContext : SweepModel {
     // Matrix fields are selected by zero-based incident channel and frequency in Hz.
     std::function<void(std::size_t, double, const std::vector<std::complex<double>>&)> onMatrixFieldSolved;
     std::function<bool(std::size_t, double)> wantsMatrixField;
+    bool modalTfe = false;
+
+    // An injected sink supersedes outputDirectory. Fields still stream separately
+    // through the per-frequency callbacks above, never through a retained queue.
+    std::shared_ptr<const SweepOutputSink> outputSink;
+    bool hasOutput() const { return outputSink || !outputDirectory.empty(); }
+    std::shared_ptr<const SweepOutputSink> output() const {
+        return outputSink ? outputSink : directoryOutput(outputDirectory);
+    }
 };
 
 // Output of a sweep run.

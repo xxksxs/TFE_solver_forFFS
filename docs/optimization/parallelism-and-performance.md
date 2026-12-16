@@ -4,12 +4,15 @@
 
 ## 1. 现状
 
-- **装配**：`FEMAssembler::assemble` 单线程逐四面体串行；端口装配同样串行。每个体单元的 `(K_e, M_e)` 几何项 + 材料 (`invMu`, `epsR`, `σ`) 在第一次 `assemble()` 时按 11 点 Keast 求积一次性预计算成 upper-triangle packed 缓存（见 `FEMAssembler::ensureElementCache`），扫频时只做 `invMu·K_e[a,b] + (-k0² · εc(f))·M_e[a,b]` 的标量组合，每点装配从 ~12 s 降至 ~1.5 s（一阶 hierarchical / 48k tet）。PEC 约束 dof 集合 (`cachedConstrainedDofs`) 与稀疏图 (`sparsityPattern_`) 也按 lazy 模式跨频点复用。
+- **单元积分**由 [ElementData](../../src/fem/ElementIntegration.cpp) 完成。默认一个执行线程。仅在 `OMP_NUM_THREADS` 是可解析的单个无符号十进制数且至少为 2 时，线程预算取该值、硬件并发数、4 和 `floor(四面体数 / 2048)` 中的最小值，下限 1。未设置、零值、非法值或嵌套列表按单线程处理。该设置只说明 FEM 的预算，求解器线程还要核对 `MKL_NUM_THREADS`、运行库和 `run.json`。
+- **装配**按连续单元区间分配积分工作，各区间独占临时基与目标切片。主线程处理首段并按区间顺序收取其余结果，保留求积顺序和首个错误位置。所有任务在全局散射和求解前结束。CSR 散射及端口装配仍串行，避免同槽并发累加。早期记录的一阶 48k 四面体约 12 s 降至 1.5 s 来自几何缓存，不用于评价新增并行代码。
 - **求解**：`MklPardisoSolver` 内部 OpenMP 并行（取决于 oneAPI 配置）；`BiCGStabSolver` 全单线程。
 - **I/O**：`OutputWriter::writeVTU` 单线程写 ASCII，扫频时大模型 VTU 输出耗时占比可观。
-- **内存**：`SparsePattern::entryIndexByRow` 用 `std::unordered_map<int, std::size_t>`，装配阶段哈希查找有不可忽视的开销，但 symbolic 复用后只在第一次频点付出。元素缓存按 `dof*(dof+1)/2` 上三角 packed 存放，每元 0 阶 ~336 B / 1 阶 ~3.4 KB；48k 单元一阶模型约 160 MB。
+- **内存**按每元两个实对称上三角数组计算，零阶 336 字节，一阶 3360 字节，另计材料、拓扑、约束与全局矩阵。固定图使用[有序 CSR](../primitives/linear-algebra.md)，局部 K/M 共享一次查槽。积分复测与整机结果分列于[架构调整记录](../changes/2026-12-16-architecture.md)。
 
-## 2. 节点内并行（Phase 2 优先）
+## 2. 节点内并行（早期方案）
+
+以下各节为早期路线和备选方案。当前实现没有 `--threads` 求解器选项，也没有对 CSR 槽使用原子累加。下文的 `entryIndexByRow` 指已替换的历史固定图结构。
 
 ### 2.1 OpenMP 装配
 

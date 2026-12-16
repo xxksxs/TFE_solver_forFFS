@@ -1,6 +1,5 @@
 #include "bpfem/fem/FEMAssembler.hpp"
 
-#include "ElementIndex.hpp"
 #include "bpfem/bc/WavePortBC.hpp"
 #include "bpfem/core/Constants.hpp"
 
@@ -12,6 +11,14 @@ namespace fem {
 
 FEMAssembler::FEMAssembler(const Mesh& mesh, const ProjectDefinition& project, const EdgeTopology& topology, const PortModeSolver& portModeSolver)
     : mesh_(mesh), project_(project), topology_(topology), portModeSolver_(portModeSolver) {}
+
+std::shared_ptr<const ElementData> FEMAssembler::elementData() const {
+    auto current = std::atomic_load(&elementCache_);
+    if (current) return current;
+    auto built = std::make_shared<const ElementData>(mesh_, project_, topology_);
+    if (std::atomic_compare_exchange_strong(&elementCache_, &current, built)) return built;
+    return current;
+}
 
 void FEMAssembler::setBoundaryConditions(std::vector<std::shared_ptr<bc::IBoundaryCondition>> bcs) {
     bcs_ = std::move(bcs);
@@ -25,7 +32,7 @@ SparseMatrix FEMAssembler::assemble(double frequencyHz, std::vector<std::complex
     if (incidentPort && *incidentPort >= project_.ports.size()) {
         throw std::out_of_range("Incident port index is outside the project port list");
     }
-    ensureElementCache();
+    const auto elements = elementData();
     const auto& constrainedDofs = cachedConstrainedDofs();
     SparseMatrix matrix(sparsityPattern(constrainedDofs));
     rhs.assign(topology_.edgeCount(), 0.0);
@@ -38,14 +45,11 @@ SparseMatrix FEMAssembler::assemble(double frequencyHz, std::vector<std::complex
     };
 
     for (std::size_t elementIndex = 0; elementIndex < mesh_.tetrahedra.size(); ++elementIndex) {
-        const auto& entry = elementCache_[elementIndex];
-        if (!entry.valid) {
-            continue;
-        }
+        const auto entry = (*elements)[elementIndex];
         // Frequency-dependent material scalars; geometry-only K_e and M_e were
-        // built once in ensureElementCache().
-        const auto epsC = entry.epsR - std::complex<double>(0.0, entry.conductivity / std::max(omegaEps0, 1.0e-300));
-        const auto curlScale = entry.invMu;
+        // integrated once in ElementData.
+        const auto epsC = entry.material.epsR - std::complex<double>(0.0, entry.material.conductivity / std::max(omegaEps0, 1.0e-300));
+        const auto curlScale = entry.material.invMu;
         const std::complex<double> massScale = -k0Sq * epsC;
         const auto& refs = elementDofs[elementIndex];
         const int dof = entry.dof;
@@ -86,10 +90,41 @@ std::vector<std::complex<double>> FEMAssembler::buildUnitPortRhs(
     return rhs;
 }
 
-void FEMAssembler::validateWavePortFrequencyDerivative() const {
-    ensureElementCache();
+void FEMAssembler::validateModalTfe() const {
+    (void)validatedModalElements();
+}
+
+ElementAssemblyView FEMAssembler::takeModalElements() const {
+    auto elements = validatedModalElements();
+    const auto& constrained = cachedConstrainedDofs();
+    // Detach only this generation. Concurrent readers own their snapshots,
+    // and a later ordinary assembly may have already populated a new cache.
+    auto expected = elements;
+    std::atomic_compare_exchange_strong(&elementCache_, &expected, std::shared_ptr<const ElementData>{});
+    return {topology_, constrained, std::move(elements)};
+}
+
+std::shared_ptr<const ElementData> FEMAssembler::validatedModalElements() const {
+    // Never silently discard other registered BCs or additional termination modes.
     const auto* wave = bcs_.size() == 1 ? dynamic_cast<const bc::WavePortBC*>(bcs_.front().get()) : nullptr;
-    if (!elementCacheLossless_ || !wave || wave->hasTerminationModes()) {
+    if (!wave || wave->hasTerminationModes()) {
+        throw std::invalid_argument("Modal TFE requires only signal wave ports and PEC boundaries");
+    }
+    for (const auto& port : project_.ports) {
+        if (port.parameters.lumpedResistanceOhm || port.parameters.targetReferenceOhm ||
+            port.parameters.deembedDistanceMeters != 0.) {
+            throw std::invalid_argument("Modal TFE requires native modal wave ports");
+        }
+    }
+    auto elements = elementData();
+    if (!elements->lossless()) throw std::invalid_argument("Modal TFE requires lossless materials");
+    return elements;
+}
+
+void FEMAssembler::validateWavePortFrequencyDerivative() const {
+    const auto elements = elementData();
+    const auto* wave = bcs_.size() == 1 ? dynamic_cast<const bc::WavePortBC*>(bcs_.front().get()) : nullptr;
+    if (!elements->lossless() || !wave || wave->hasTerminationModes()) {
         throw std::invalid_argument("S-matrix frequency derivatives require lossless volume and only signal wave-port operators");
     }
 }

@@ -2,6 +2,7 @@
 
 #include "bpfem/core/Logger.hpp"
 #include "bpfem/post/FastSweepDiagnostics.hpp"
+#include "bpfem/post/VfOutput.hpp"
 #include "bpfem/core/WcaweBuildResult.hpp"
 
 #include <fstream>
@@ -9,7 +10,43 @@
 #include <stdexcept>
 #include <string>
 
+namespace fem::sweep {
+
+std::shared_ptr<const SweepOutputSink> directoryOutput(const std::filesystem::path& directory) {
+    if (directory.empty()) {
+        static const auto disabled = std::make_shared<const post::SweepOutput>(std::filesystem::path{});
+        return disabled;
+    }
+    return std::make_shared<const post::SweepOutput>(directory);
+}
+
+bool exportBasisConditionCsv(const std::filesystem::path& path, const fastsweep::WcaweBuildResult& build) {
+    return post::SweepOutput::writeBasisConditionCsv(path, build);
+}
+
+}  // namespace fem::sweep
+
 namespace fem::post {
+
+void SweepOutput::samples(sweep::VfSamples kind, const std::vector<SParameterMatrixPoint>& data,
+                          std::size_t ports) const {
+    VfOutput::writeSamples(directory_, kind, data, ports);
+}
+
+void SweepOutput::fullOrder(const std::map<double, sweep::FullOrderMatrixSample>& samples,
+                            const std::vector<double>& frequencies, const std::array<double, 3>& steps,
+                            std::size_t ports, bool derivatives) const {
+    VfOutput::writeFullOrder(directory_, samples, frequencies, steps, ports, derivatives);
+}
+
+void SweepOutput::slopeObservations(const std::map<double, sweep::SlopeObservation>& observations,
+                                    std::size_t ports) const {
+    VfOutput::writeSlopeObservations(directory_, observations, ports);
+}
+
+void SweepOutput::frozenModel(const fastsweep::VectorFitModel& model, const ProjectDefinition& project) const {
+    VfOutput::writeFrozenModel(directory_, model, project);
+}
 
 std::filesystem::path SweepOutput::destination(std::optional<std::size_t> incident) const {
     if (!incident) return directory_;

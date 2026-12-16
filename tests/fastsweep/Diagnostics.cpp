@@ -52,6 +52,31 @@ struct DiagnosticDirectory {
     }
 };
 
+struct InMemoryOutput final : fem::sweep::SweepOutputSink {
+    mutable std::vector<std::pair<std::string, std::optional<std::size_t>>> reports;
+    mutable std::vector<std::size_t> basisColumns;
+    mutable std::size_t derivativeSamples = 0;
+    bool reject = false;
+
+    void diagnostics(const fem::fastsweep::FastSweepDiagnostics& data,
+                     std::optional<std::size_t> incident, fem::Logger*) const override {
+        if (reject) throw std::runtime_error("diagnostic rejected");
+        reports.emplace_back(data.algorithm, incident);
+    }
+    void basis(const fem::fastsweep::WcaweBuildResult& build,
+               std::optional<std::size_t> incident, fem::Logger*) const override {
+        require(!build.basis.empty() && !build.steps.empty(), "WCAWE basis released before delivery");
+        basisColumns.push_back(incident.value());
+    }
+    void fullOrder(const std::map<double, fem::sweep::FullOrderMatrixSample>& samples,
+                   const std::vector<double>& requested, const std::array<double, 3>&,
+                   std::size_t ports, bool derivatives) const override {
+        require(derivatives && requested == std::vector<double>{1.0e9} && ports == 2 &&
+                samples.at(1.0e9).dSdfPerHz.size() == 4, "VF lost derivative or channel data");
+        derivativeSamples = samples.size();
+    }
+};
+
 void testSweepOutputIsolation() {
     DiagnosticDirectory scratch;
     struct RestoreWorkingDirectory {
@@ -88,6 +113,21 @@ void testSweepOutputIsolation() {
         require(std::filesystem::is_empty(scratch.path), "VF diagnostics wrote to cwd with no output directory");
     }
     context.outputDirectory = scratch.path;
+    const auto memory = std::make_shared<InMemoryOutput>();
+    context.outputSink = memory;
+    fem::sweep::VfSweep(options).run({1.0e9}, context);
+    require(memory->derivativeSamples == 7 && memory->reports == decltype(memory->reports){{"vf", {}}}
+            && std::filesystem::is_empty(scratch.path), "Injected VF sink must replace directory output");
+    memory->reports.clear();
+    context.outputDirectory.clear();
+    fem::sweep::WcaweOptions wc;
+    wc.order = 2;
+    fem::sweep::WcaweSweep(project, assembler, modes, wc).run({1.0e9}, context);
+    require(memory->basisColumns == std::vector<std::size_t>{0, 1} &&
+            memory->reports == decltype(memory->reports){{"wcawe", 0}, {"wcawe", 1}, {"wcawe", {}}},
+            "WCAWE lost zero-based columns or root report in memory");
+    context.outputSink.reset();
+    context.outputDirectory = scratch.path;
     std::filesystem::create_directory(scratch.path / "vf_full_order_samples.csv");
     bool rejected = false;
     try {
@@ -104,6 +144,16 @@ void testSweepOutputIsolation() {
     context.outputDirectory.clear();
     require(fem::sweep::DirectSweep{}.run({1.0e9}, context).points.size() == 1,
             "Legacy sweep needs to support an in-memory result");
+    context.outputSink = memory;
+    memory->reject = true;
+    rejected = false;
+    try {
+        fem::sweep::DirectSweep{}.run({1.0e9}, context);
+    } catch (const std::runtime_error& error) {
+        rejected = std::string(error.what()) == "diagnostic rejected";
+    }
+    require(rejected, "Legacy Direct did not propagate the synchronous output failure");
+    context.outputSink.reset();
     context.outputDirectory = scratch.path;
     std::filesystem::create_directory(scratch.path / "diagnostics.json");
     rejected = false;
@@ -125,6 +175,11 @@ void testDiagnosticStatesAndColumnSummary() {
     require(output.value("true_residual_acceptance") == "\"not_evaluated\"",
             "Unassessed residual reported as an acceptance decision");
     require(output.value("maximum_relative_residual") == "null", "Missing residual must remain null");
+    require(output.value("max_power_deviation") == "null", "Missing power must remain null");
+    FastSweepDiagnostics loss;
+    loss.observeColumnPower({0.0, 0.5}, 2);
+    require(writeDiagnosticsJson(path, loss) && output.value("max_power_deviation") == "0.75"
+            && loss.maxPassivityError == 0.0, "Power deficit missed or counted as gain");
     FastSweepDiagnostics first;
     first.romDimension = 3;
     first.retainedColumns = 3;

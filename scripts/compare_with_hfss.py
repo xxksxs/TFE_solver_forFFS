@@ -36,12 +36,9 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import matplotlib
 
 from run_output_identity import verify_s_parameters
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 
 
 def _load_solver(contents: bytes) -> pd.DataFrame:
@@ -84,6 +81,10 @@ def _load_run(path, allow_legacy):
     port = options["portMethod"]
     physical = {"basis_order": int(options["basisOrder"]), "port_method": port,
                 "tfe_modes_per_port": int(options["tfeModesPerPort"]) if port == "tfe" else None}
+    if port == "tfe":
+        physical["tfe_formulation"] = options.get("tfeFormulation", "legacy")
+        if physical["tfe_formulation"] not in ("legacy", "modal"):
+            raise ValueError(f"{path}: unknown TFE formulation")
     verification.update(physical=physical, paths={
         key: str(Path(report["cwd"]) / options[key]) for key in ("aedt", "mesh")
     })
@@ -156,6 +157,10 @@ def _stats(name: str, diff: np.ndarray, unit: str) -> str:
 
 
 def main(argv: list[str]) -> int:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("hfss_csv", type=Path, help="HFSS reference CSV")
     parser.add_argument("out_dir", type=Path, help="Output directory")

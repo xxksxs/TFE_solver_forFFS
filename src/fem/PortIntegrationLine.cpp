@@ -124,9 +124,11 @@ double PortModeSolver::modeVoltage(int faceId, const std::vector<std::pair<int, 
     return voltage;
 }
 
-void PortModeSolver::orientSingleMode(int faceId, const std::vector<std::pair<int, double>>& weights) const {
+void PortModeSolver::orientSingleMode(int faceId, const std::vector<std::pair<int, double>>& weights,
+                                      bool allowEvanescentTfe) const {
     const auto multi = multiCache_.find(faceId);
-    if (multi != multiCache_.end() && multi->second.modes.size() != 1) {
+    if (multi != multiCache_.end() && multi->second.modes.size() != 1 &&
+        (!allowEvanescentTfe || multi->second.excitationModeIndex != 0)) {
         throw std::runtime_error("An integration line can only orient a single retained wave mode");
     }
     if (modeVoltage(faceId, weights) > 0.0) return;

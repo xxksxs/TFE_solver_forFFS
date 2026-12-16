@@ -41,6 +41,14 @@ public:
                Projection projection = Projection::Transpose,
                std::optional<std::size_t> incidentPort = std::nullopt);
 
+    void buildSparse(const ProjectDefinition& project,
+                     const FEMAssembler::AffineSystem& affine,
+                     const PortModeSolver& portModeSolver,
+                     std::vector<std::vector<Complex>> basis,
+                     const SparsePortVectors& portVectors,
+                     Projection projection = Projection::Transpose,
+                     std::optional<std::size_t> incidentPort = std::nullopt);
+
     // 在指定频率评估 S 参数。
     SParameterPoint evaluate(double frequencyHz, const PortTaylorSeries* series = nullptr) const;
     // Optionally lift this column's coordinates. A non-null timer accumulates only that lift.
@@ -75,6 +83,15 @@ public:
     bool lastSolveSucceeded() const { return lastSolveSucceeded_; }
 
 private:
+    template<class Ports>
+    void buildWithPorts(const ProjectDefinition& project,
+                        const FEMAssembler::AffineSystem& affine,
+                        const PortModeSolver& portModeSolver,
+                        std::vector<std::vector<Complex>> basis,
+                        const Ports& portVectors,
+                        Projection projection,
+                        std::optional<std::size_t> incidentPort);
+
     std::vector<Complex> liftField(const std::vector<Complex>& coordinates) const;
 
     const ProjectDefinition* project_ = nullptr;

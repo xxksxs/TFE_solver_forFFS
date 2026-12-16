@@ -39,6 +39,9 @@ struct MumpsBackend::State {
     std::vector<MUMPS_INT> rows;
     std::vector<MUMPS_INT> columns;
     std::vector<mumps_double_complex> values;
+    // MUMPS overwrites the input RHS. Keep one typed buffer per active
+    // factorization and expose it to the handle only during job 3.
+    std::vector<mumps_double_complex> rhsValues;
 
     void run(MUMPS_INT job) {
         handle.job = job;
@@ -65,6 +68,16 @@ MumpsBackend::MumpsBackend(MumpsMode mode, double blrTolerance, std::filesystem:
 }
 
 MumpsBackend::~MumpsBackend() = default;
+
+bool MumpsBackend::supportsEquivalentBatch() const {
+#ifdef BPFEM_USE_MUMPS
+    // A multi-RHS solve may suppress iterative refinement and error analysis.
+    // Check the initialized controls rather than assuming library defaults.
+    return state_ && state_->handle.icntl[9] == 0 && state_->handle.icntl[10] == 0;
+#else
+    return false;
+#endif
+}
 
 void MumpsBackend::clearFactorization() {
     state_.reset();
@@ -108,14 +121,17 @@ void MumpsBackend::factorize(const SparseMatrix& matrix, const SolverConfig&) {
     const auto& values = matrix.values();
     mumps.n = toMumpsInt(matrix.size());
     mumps.nnz = static_cast<MUMPS_INT8>(values.size());
-    state->rows.reserve(values.size());
-    state->columns.reserve(values.size());
-    state->values.reserve(values.size());
+    // Convert the 0-based upper CSR to 1-based lower COO once per factorization.
+    // This is a plain transpose, never a conjugate transpose.
+    state->rows.resize(values.size());
+    state->columns.resize(values.size());
+    state->values.resize(values.size());
     for (std::size_t row = 0; row < matrix.size(); ++row) {
+        const auto column = toMumpsInt(row + 1);
         for (int i = offsets[row]; i < offsets[row + 1]; ++i) {
-            state->rows.push_back(toMumpsInt(static_cast<std::size_t>(columns[i]) + 1));
-            state->columns.push_back(toMumpsInt(row + 1));
-            state->values.push_back({values[i].real(), values[i].imag()});
+            state->rows[i] = toMumpsInt(static_cast<std::size_t>(columns[i]) + 1);
+            state->columns[i] = column;
+            state->values[i] = {values[i].real(), values[i].imag()};
         }
     }
     mumps.irn = state->rows.data();
@@ -153,34 +169,43 @@ SolveResult MumpsBackend::solve(
 }
 
 SolveResult MumpsBackend::solveFactorized(
-    const std::vector<std::complex<double>>& rhs, const SolverConfig& config) {
-    auto results = solveFactorizedBatch({rhs}, config);
-    return std::move(results.front());
+    const std::vector<std::complex<double>>& rhs, const SolverConfig&) {
+    SolveResult result;
+    solveColumns(&rhs, 1, &result);
+    return result;
 }
 
 std::vector<SolveResult> MumpsBackend::solveFactorizedBatch(
     const std::vector<std::vector<std::complex<double>>>& rhsList, const SolverConfig&) {
+    std::vector<SolveResult> results(rhsList.size());
+    solveColumns(rhsList.data(), rhsList.size(), results.data());
+    return results;
+}
+
+void MumpsBackend::solveColumns(const std::vector<std::complex<double>>* rhsList,
+                                std::size_t count, SolveResult* results) {
 #ifdef BPFEM_USE_MUMPS
     if (!state_) {
         throw std::logic_error("MUMPS solve requires a successful factorization");
     }
-    if (rhsList.empty()) {
-        return {};
-    }
+    if (count == 0) return;
     auto& mumps = state_->handle;
     const auto n = static_cast<std::size_t>(mumps.n);
-    const auto nrhs = toMumpsInt(rhsList.size());
-    std::vector<mumps_double_complex> values;
-    if (rhsList.size() > values.max_size() / n) {
+    const auto nrhs = toMumpsInt(count);
+    auto& values = state_->rhsValues;
+    if (count > values.max_size() / n) {
         throw std::overflow_error("MUMPS RHS batch is too large");
     }
-    values.reserve(n * rhsList.size());
-    for (const auto& rhs : rhsList) {
-        if (rhs.size() != n) {
+    for (std::size_t k = 0; k < count; ++k) {
+        if (rhsList[k].size() != n) {
             throw std::invalid_argument("MUMPS RHS size does not match the matrix");
         }
-        for (const auto& value : rhs) {
-            values.push_back({value.real(), value.imag()});
+    }
+    if (values.size() < n * count) values.resize(n * count);
+    for (std::size_t k = 0; k < count; ++k) {
+        for (std::size_t row = 0; row < n; ++row) {
+            const auto& value = rhsList[k][row];
+            values[k * n + row] = {value.real(), value.imag()};
         }
     }
     mumps.nrhs = nrhs;
@@ -197,10 +222,9 @@ std::vector<SolveResult> MumpsBackend::solveFactorizedBatch(
     mumps.rhs = nullptr;
     statistics_.factorizedRhsSolveSec += elapsedSince(started);
     ++statistics_.factorizedSolveCallCount;
-    statistics_.factorizedRhsSolveCount += rhsList.size();
-    statistics_.batchRhsMax = std::max<std::uint64_t>(statistics_.batchRhsMax, rhsList.size());
-    std::vector<SolveResult> results(rhsList.size());
-    for (std::size_t k = 0; k < results.size(); ++k) {
+    statistics_.factorizedRhsSolveCount += count;
+    statistics_.batchRhsMax = std::max<std::uint64_t>(statistics_.batchRhsMax, count);
+    for (std::size_t k = 0; k < count; ++k) {
         auto& result = results[k];
         result.iterations = 1;
         result.field.reserve(n);
@@ -209,9 +233,10 @@ std::vector<SolveResult> MumpsBackend::solveFactorizedBatch(
             result.field.emplace_back(value.r, value.i);
         }
     }
-    return results;
 #else
     (void)rhsList;
+    (void)count;
+    (void)results;
     throw std::logic_error("MUMPS support unavailable");
 #endif
 }

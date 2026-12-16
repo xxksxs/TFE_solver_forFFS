@@ -75,8 +75,9 @@ double modifiedGramSchmidt(std::vector<Complex>& w,
 // 计算基向量集合相对单位正交关系的最大偏差。
 double orthogonalityError(const std::vector<std::vector<Complex>>& basis) {
     double err = 0.0;
+    // The conjugate off-diagonal pair has identical magnitude.
     for (std::size_t i = 0; i < basis.size(); ++i) {
-        for (std::size_t j = 0; j < basis.size(); ++j) {
+        for (std::size_t j = i; j < basis.size(); ++j) {
             const Complex expected = (i == j) ? Complex(1.0, 0.0) : Complex(0.0, 0.0);
             err = std::max(err, std::abs(hdot(basis[i], basis[j]) - expected));
         }

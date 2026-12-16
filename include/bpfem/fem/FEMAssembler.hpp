@@ -3,6 +3,7 @@
 #include "bpfem/bc/IBoundaryCondition.hpp"
 #include "bpfem/core/Types.hpp"
 #include "bpfem/fem/EdgeTopology.hpp"
+#include "bpfem/fem/ElementData.hpp"
 #include "bpfem/fem/PortModeSolver.hpp"
 #include "bpfem/linalg/SparseMatrix.hpp"
 
@@ -34,6 +35,12 @@ public:
     std::vector<std::complex<double>> buildUnitPortRhs(double frequencyHz,
                                                        std::size_t incidentPort) const;
     void validateWavePortFrequencyDerivative() const;
+    void validateModalTfe() const;
+    // Keep this snapshot for repeated volume assembly. A one-shot modal
+    // transform instead detaches the cache; existing readers keep their data.
+    // As before, serialize model setup, BC changes and lazy PEC/pattern setup.
+    std::shared_ptr<const ElementData> elementData() const;
+    ElementAssemblyView takeModalElements() const;
     void applyLosslessVolumeMass(const std::vector<std::complex<double>>& field,
                                  std::vector<std::complex<double>>& result) const;
 
@@ -58,29 +65,6 @@ public:
     AffineSystem buildAffineSystem() const;
 
 private:
-    // Per-element frequency-independent reference matrices. The volume integrand
-    //     curlCurl(a,b) = (1/mu_r) * (curl N_a) . (curl N_b)
-    //     mass    (a,b) =                   N_a   .       N_b
-    // factors as
-    //     K_e[a,b] = integral_T (curl N_a) . (curl N_b) dV       (geometry + basis only)
-    //     M_e[a,b] = integral_T       N_a  .       N_b  dV       (geometry + basis only)
-    // The frequency loop then assembles
-    //     A_local(a,b)(omega) = invMu * K_e[a,b] - k0^2 * epsC(omega) * M_e[a,b]
-    // which is O(localDof^2) instead of O(localDof^2 * Nq). Cached lazily on the
-    // first assemble() call; sized once for the lifetime of the assembler since
-    // mesh/topology are fixed.
-    struct ElementMatrices {
-        bool valid = false;     // set after validating the tetrahedron
-        int dof = 0;            // localDof, mirrored from EdgeTopology
-        std::complex<double> invMu = 1.0;  // inverse passive relative permeability
-        std::complex<double> epsR = 1.0;   // relative permittivity including dielectric loss tangent
-        double conductivity = 0.0;  // S/m, multiplied by -j/(omega eps0) at solve time
-        bool hasMaterialLoss = false;
-        // Upper-triangle packed (size dof*(dof+1)/2) using upperTriIndex(a,b,dof).
-        std::vector<double> curlCurlGeo;
-        std::vector<double> massGeo;
-    };
-
     const Mesh& mesh_;
     const ProjectDefinition& project_;
     const EdgeTopology& topology_;
@@ -92,19 +76,18 @@ private:
                                  std::optional<std::size_t> incidentPort) const;
     std::unordered_set<int> collectPecConstrainedDofs() const;
     std::shared_ptr<const SparsePattern> sparsityPattern(const std::unordered_set<int>& constrainedDofs) const;
-    void ensureElementCache() const;
+    std::shared_ptr<const ElementData> validatedModalElements() const;
     const std::unordered_set<int>& cachedConstrainedDofs() const;
 
-    SparseMatrix assembleVolumePiece(const std::shared_ptr<const SparsePattern>& pattern,
+    SparseMatrix assembleVolumePiece(const ElementData& elements,
+                                     const std::shared_ptr<const SparsePattern>& pattern,
                                      const std::unordered_set<int>& constrainedDofs,
                                      bool useCurlCurl) const;
     std::shared_ptr<const SparsePattern> volumePatternFor(const std::unordered_set<int>& constrainedDofs) const;
 
     mutable std::shared_ptr<const SparsePattern> sparsityPattern_;
     mutable std::unordered_set<int> sparsityPatternConstrainedDofs_;
-    mutable std::vector<ElementMatrices> elementCache_;
-    mutable bool elementCacheBuilt_ = false;
-    mutable bool elementCacheLossless_ = true;
+    mutable std::shared_ptr<const ElementData> elementCache_;
     mutable std::unordered_set<int> constrainedDofsCache_;
     mutable bool constrainedDofsCached_ = false;
 };

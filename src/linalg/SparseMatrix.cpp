@@ -1,6 +1,7 @@
 #include "bpfem/linalg/SparseMatrix.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -20,27 +21,38 @@ std::shared_ptr<const SparsePattern> SparseMatrix::createPattern(std::size_t n, 
     if (columnsByRow.size() != n) {
         throw std::runtime_error("SparseMatrix::createPattern row count mismatch");
     }
+    constexpr auto maxIndex = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (n > maxIndex) {
+        throw std::overflow_error("SparseMatrix::createPattern dimension exceeds CSR index range");
+    }
     auto pattern = std::make_shared<SparsePattern>();
     pattern->n = n;
     pattern->rowOffsets.assign(n + 1, 0);
-    pattern->entryIndexByRow.resize(n);
-    for (std::size_t r = 0; r < n; ++r) {
-        pattern->rowOffsets[r] = static_cast<int>(pattern->columnIndices.size());
-        int previous = -1;
-        for (int col : columnsByRow[r]) {
-            if (col < static_cast<int>(r) || static_cast<std::size_t>(col) >= n) {
-                throw std::runtime_error("SparseMatrix::createPattern column out of upper-triangular range");
-            }
-            if (col == previous) {
-                continue;
-            }
-            const std::size_t index = pattern->columnIndices.size();
-            pattern->columnIndices.push_back(col);
-            pattern->entryIndexByRow[r][col] = index;
-            previous = col;
+    std::size_t capacity = 0;
+    for (const auto& row : columnsByRow) {
+        if (row.size() > maxIndex - capacity) {
+            capacity = 0;  // Duplicates may still compress to a valid pattern.
+            break;
         }
+        capacity += row.size();
     }
-    pattern->rowOffsets[n] = static_cast<int>(pattern->columnIndices.size());
+    auto& columns = pattern->columnIndices;
+    columns.reserve(capacity);
+    for (std::size_t r = 0; r < n; ++r) {
+        const auto& row = columnsByRow[r];
+        const auto begin = columns.insert(columns.end(), row.begin(), row.end());
+        if (!std::is_sorted(begin, columns.end())) {
+            std::sort(begin, columns.end());
+        }
+        if (!row.empty() && (*begin < static_cast<int>(r) || static_cast<std::size_t>(columns.back()) >= n)) {
+            throw std::runtime_error("SparseMatrix::createPattern column out of upper-triangular range");
+        }
+        columns.erase(std::unique(begin, columns.end()), columns.end());
+        if (columns.size() > maxIndex) {
+            throw std::overflow_error("SparseMatrix::createPattern nonzero count exceeds CSR index range");
+        }
+        pattern->rowOffsets[r + 1] = static_cast<int>(columns.size());
+    }
     return pattern;
 }
 
@@ -48,24 +60,40 @@ std::size_t SparseMatrix::size() const {
     return n_;
 }
 
+std::size_t SparsePattern::slot(int row, int col) const {
+    if (row < 0 || col < 0 || static_cast<std::size_t>(row) >= n || static_cast<std::size_t>(col) >= n) {
+        throw std::out_of_range("SparseMatrix::add index out of range");
+    }
+    if (col < row) std::swap(row, col);
+    const auto begin = columnIndices.begin() + rowOffsets[row];
+    const auto end = columnIndices.begin() + rowOffsets[row + 1];
+    const auto it = std::lower_bound(begin, end, col);
+    if (it == end || *it != col) {
+        throw std::runtime_error("SparseMatrix::add entry is outside the prebuilt sparsity pattern");
+    }
+    return static_cast<std::size_t>(it - columnIndices.begin());
+}
+
 void SparseMatrix::add(int r, int c, const std::complex<double>& v) {
+    if (pattern_) {
+        values_[pattern_->slot(r, c)] += v;
+        return;
+    }
     if (r < 0 || c < 0 || static_cast<std::size_t>(r) >= n_ || static_cast<std::size_t>(c) >= n_) {
         throw std::out_of_range("SparseMatrix::add index out of range");
     }
     if (c < r) {
         std::swap(r, c);
     }
-    if (pattern_) {
-        const auto& rowIndex = pattern_->entryIndexByRow[static_cast<std::size_t>(r)];
-        const auto it = rowIndex.find(c);
-        if (it == rowIndex.end()) {
-            throw std::runtime_error("SparseMatrix::add entry is outside the prebuilt sparsity pattern");
-        }
-        values_[it->second] += v;
-        return;
-    }
     assemblyRows_[static_cast<std::size_t>(r)][c] += v;
     compressed_ = false;
+}
+
+void SparseMatrix::addAt(std::size_t slot, const std::complex<double>& value) {
+    if (!pattern_) {
+        throw std::logic_error("SparseMatrix::addAt requires a fixed sparsity pattern");
+    }
+    values_.at(slot) += value;
 }
 
 void SparseMatrix::imposeDirichlet(int row, const std::complex<double>& value, std::vector<std::complex<double>>& rhs) {
@@ -115,14 +143,12 @@ void SparseMatrix::imposeZeroDirichlet(const std::unordered_set<int>& rows, std:
             const auto rowIndex = static_cast<std::size_t>(row);
             const int begin = pattern_->rowOffsets[rowIndex];
             const int end = pattern_->rowOffsets[rowIndex + 1];
-            for (int k = begin; k < end; ++k) {
-                values_[static_cast<std::size_t>(k)] = 0.0;
-            }
-            const auto it = pattern_->entryIndexByRow[rowIndex].find(row);
-            if (it == pattern_->entryIndexByRow[rowIndex].end()) {
+            // Fixed FEM assembly already skips constrained columns in earlier rows.
+            if (begin == end || pattern_->columnIndices[begin] != row) {
                 throw std::runtime_error("SparseMatrix::imposeZeroDirichlet missing diagonal in fixed pattern");
             }
-            values_[it->second] = 1.0;
+            values_[begin] = 1.0;
+            std::fill(values_.begin() + begin + 1, values_.begin() + end, 0.0);
             rhs[rowIndex] = 0.0;
         }
         return;
@@ -149,13 +175,23 @@ void SparseMatrix::imposeZeroDirichlet(const std::unordered_set<int>& rows, std:
 }
 
 std::vector<std::complex<double>> SparseMatrix::multiply(const std::vector<std::complex<double>>& x) const {
+    std::vector<std::complex<double>> y;
+    multiply(x, y);
+    return y;
+}
+
+void SparseMatrix::multiply(const std::vector<std::complex<double>>& x, std::vector<std::complex<double>>& y) const {
     if (x.size() != n_) {
         throw std::runtime_error("SparseMatrix::multiply vector size mismatch");
+    }
+    if (&x == &y) {
+        y = multiply(x);
+        return;
     }
     compress();
     const auto& offsets = rowOffsets();
     const auto& columns = columnIndices();
-    std::vector<std::complex<double>> y(n_, 0.0);
+    y.assign(n_, 0.0);
     for (std::size_t r = 0; r < n_; ++r) {
         const int begin = offsets[r];
         const int end = offsets[r + 1];
@@ -168,7 +204,6 @@ std::vector<std::complex<double>> SparseMatrix::multiply(const std::vector<std::
             }
         }
     }
-    return y;
 }
 
 void SparseMatrix::compress() const {

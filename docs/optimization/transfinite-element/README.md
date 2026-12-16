@@ -1,6 +1,32 @@
 # 超限元（Transfinite Element, TFE）专题
 
-本目录包含 TFE 理论、历史实现方案和工程入口。现行 CLI `--port-method tfe` 使用端口网格的数值 H(curl) 本征模，并把多个模式的波端口项加到全局系统。完整模态自由度替换与 Schur 推导见理论稿。
+两条路径使用相同的数值截面本征模。仅指定 `--port-method tfe` 会继续使用旧的秩一外积加载。增加 `--tfe-formulation modal` 启用显式模态自由度替换。两者在截断模态后一般不等价，详见[核验与反例](../tfe-modal-equivalence-46.md)。
+
+## 显式替换
+
+在原有输入、网格、配对与输出目录参数之外，按需求选用下列一组参数。
+
+```text
+--port-method tfe --tfe-formulation modal --sweep direct --s-output matrix
+--port-method tfe --tfe-formulation modal --sweep mgawe --mgawe-model paper --mgawe-points 3 --mgawe-order 12 --s-output matrix
+```
+
+适用范围为无损、均匀填充的波端口，PEC 壁、原模态阻抗与参考面。支持零阶和一阶棱元。每个 AEDT 端口声明一个主模。主模须全带传播。`--tfe-modes-per-port N` 保留前 N 个数值 TE 模（默认 1），额外 N−1 个须全带倏逝。程序检查保留模的截止条件，未保留的模式仍需使用者核实。模态不足、保留模在带内跨截止、集总端口、有损材料或参考面变换均拒绝。MGAWE 需要非零频宽。默认输出每个端口分别单位入射的完整复数 S 矩阵。双端口可用 `--s-output legacy` 取第一列，激励取自工程。输出选项和方程选项独立。
+
+依据 Zhu 与 Cangellaris (2006) 第 6.3.2 节式 (6.111)、(6.120)–(6.121)、(6.129)、(6.132)–(6.139)。施加 PEC 后，假设尚有 $n$ 个自由度，其中 $n_P$ 个端口迹，保留 $m$ 个模式。系统维数为 $n-n_P+m$。截面模态 $U$ 满足 $U^T M_\Gamma U=I$，包含所有端口迹编号，即使某系数为零也从内部空间排除。用 $T_0=\operatorname{diag}(I,U)$ 在[单元层](../../../src/tfe/ModalElementAssembly.cpp)构造 $K_c=T_0^T K T_0$、$M_c=T_0^T M T_0$。[参考路径](../../../src/tfe/ModalSystem.cpp)在全空间矩阵上作相同的合同变换。两条路径均不重复加载原端口外积。
+
+对传播模，令 $s_i=N_i/\sqrt2$，$N_i$ 为代码的 1 W 峰值场系数。取 $D=\operatorname{diag}(I,s_1,\ldots,s_m)$。以 $E$、$F$ 分别表示传播、倏逝坐标的选择矩阵（列为单位向量），显式系统写成
+
+$$
+\left[D^T(K_c-k_0^2 M_c)D+j\omega\mu_0 EE^T+\omega\mu_0 FF^T\right]y
+=2j\omega\mu_0 Ea.
+$$
+
+倏逝模项是对式 (6.139) 的实坐标扩展。在 $\exp(+j\omega t)$ 约定下，外向衰减 TE 的边界系数为正实 $|Y|=\sqrt{k_c^2-\epsilon_r\mu_r k_0^2}/\mu_r$。取 $s=\sqrt{\omega\mu_0/|Y|}$ 后得到上式最后一项。附加模既不接受激励，也不计入功率波通道。单位入射第 $k$ 列直接读 $E^T y-e_k$。峰值场重构为 $\sqrt2 T_0 D y$。
+
+[Direct](../../../src/sweep/direct/ModalDirect.cpp) 逐频分解并在后端支持时复用于全部激励。[MGAWE](../../../src/sweep/mgawe/ModalMgawe.cpp) 在公共 Chebyshev–Lobatto 网格上插值全部频变端口矩阵元，内部二次项、辐射和激励的一次项精确表示。局部残差矩逐阶回代，各列独立构基，同一展开点共享分解。按 $V^H A V$ 投影。线性相关方向会被剔除，保留维数可小于请求阶数之和。指定 `--report-true-residual 1e-3` 时逐频重构并计算原紧凑方程的无穷范数相对残差，超标仍保留结果。残差的坐标和旧外积系统不同，不能跨方程直接比较其大小。
+
+[ModalSystem](../../../src/tfe/ModalSystem.cpp) 中 `matrix(f)` 与 `apply(f,x,out)` 共用上三角条目计算。前者交给求解器分解，后者在真实残差复算时直接作用于紧凑解。`rhs(f,incident,drive,out)` 每次清空旧激励，`lift` 仅在需要原场时使用。参见[矩阵作用与场提升的交叉检查](../../../tests/fastsweep/TfeEquivalence.cpp)。
 
 > 注：本目录早期版本（理论文档与 README）描述的实际是"解析端口模"（APM）。该内容已迁出到 `../analytic-port/` 子目录，并对应模块 `bpfem::apm`、CLI `--port-method analytic`。
 
@@ -10,7 +36,7 @@
 - **`tfe-plan.md`**：开发计划与落地记录。包含已合入改动、CLI、性能、不变量、待办、限制。
 - **`README.md`**：当前文件。
 
-## MVP 状态
+## 历史外积路径（legacy）
 
 第一迭代已合入主干。CLI 入口：
 
@@ -20,7 +46,7 @@
 
 每个端口面同时纳入 `--tfe-modes-per-port` 个数值本征模（按截止波数排序，最低保留模式 index 0），每个模贡献一个秩-1 端口算子并入全局 H(curl) 矩阵。激励仅施加在主模上；其它模式作为吸收。
 
-## 与 APM 的关系
+## 旧外积路径与 APM 的关系
 
 | 维度 | APM (`--port-method analytic`) | TFE (`--port-method tfe`) |
 |---|---|---|

@@ -1,0 +1,39 @@
+#pragma once
+
+#include <complex>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace fem::fastsweep {
+
+using AlpsVector = std::vector<std::complex<double>>;
+using AlpsBlock = std::vector<AlpsVector>;
+using AlpsMultiply = std::function<AlpsVector(const AlpsVector&)>;
+using AlpsSolve = std::function<AlpsBlock(const AlpsBlock&)>;
+
+struct BlockLanczosOptions {
+    double expansionHz, lowerHz, upperHz;
+    int maxSteps;
+    double dropTolerance;
+    bool adaptive;
+    bool selectedRitz = false;
+};
+
+struct BlockLanczosResult {
+    AlpsBlock basis;
+    std::vector<double> frequenciesHz, residuals;
+    int steps = 0;
+    int converged = 0;
+    int deflated = 0;
+    double eigenSeconds = 0.;
+    double orthogonalizationSeconds = 0.;
+    std::string reason;
+};
+
+// Complex symmetric pencil A1 u = lambda A0 u, starts span A0^{-1} ports.
+BlockLanczosResult buildBlockLanczos(const AlpsBlock& ports, const AlpsMultiply& A0,
+                                    const AlpsMultiply& A1, const AlpsSolve& solve,
+                                    const BlockLanczosOptions& options);
+
+}  // namespace fem::fastsweep

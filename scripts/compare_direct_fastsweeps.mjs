@@ -99,11 +99,11 @@ function readRun(directory, name, parseCsv, allowLegacy) {
 }
 
 export function modelSettings({ report }) {
-  const { aedt, mesh, basisOrder, portMethod, tfeModesPerPort } = report.options ?? {};
+  const { aedt, mesh, basisOrder, portMethod, tfeModesPerPort, tfeFormulation = "legacy" } = report.options ?? {};
   if (![aedt, mesh, report.cwd].every((value) => typeof value === "string" && value.length > 0)
       || basisOrder == null || basisOrder === "" || !Number.isInteger(Number(basisOrder))
       || !["numerical", "analytic", "tfe"].includes(portMethod)
-      || (portMethod === "tfe" && !(Number(tfeModesPerPort) > 0))) {
+      || (portMethod === "tfe" && (!(Number(tfeModesPerPort) > 0) || !["legacy", "modal"].includes(tfeFormulation)))) {
     throw new Error("Run report is missing the input paths or physical settings");
   }
   const paths = /^[A-Za-z]:[\\/]/.test(report.cwd) ? path.win32 : path;
@@ -112,14 +112,14 @@ export function modelSettings({ report }) {
     mesh: paths.resolve(report.cwd, mesh),
     basisOrder: String(basisOrder),
     portMethod,
-    ...(portMethod === "tfe" ? { tfeModesPerPort: String(tfeModesPerPort) } : {}),
+    ...(portMethod === "tfe" ? { tfeModesPerPort: String(tfeModesPerPort), tfeFormulation } : {}),
   };
 }
 
 export function compareModelSettings(reference, model) {
   const settings = modelSettings(reference);
   const candidate = modelSettings(model);
-  for (const key of ["basisOrder", "portMethod", "tfeModesPerPort"]) {
+  for (const key of ["basisOrder", "portMethod", "tfeModesPerPort", "tfeFormulation"]) {
     if (settings[key] !== candidate[key]) {
       throw new Error(`${model.name}: physical setting ${key} differs from ${reference.name}`);
     }

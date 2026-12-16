@@ -34,6 +34,8 @@ bp_filter/
 
 当前 ALPS 类型位于 [bpfem/sweep/alps/AlpsSweep.hpp](../include/bpfem/sweep/alps/AlpsSweep.hpp)。[原 sweep 路径](../include/bpfem/sweep/AlpsSweep.hpp)转发到该文件，[mor 旧接口](../include/bpfem/mor/AlpsSweep.hpp)保留带弃用标记的 `fem::mor` 类型别名。新增调用使用 `fem::sweep`。
 
+[SweepOutputSink](../include/bpfem/core/SweepOutputSink.hpp) 统一定义 `sweep::SlopeObservation` 和 `sweep::VfSamples`。[VfOutput](../include/bpfem/post/VfOutput.hpp) 保留 `post::SlopeObservation`、`post::VfOutput::Samples` 别名。[SweepOutput](../include/bpfem/post/SweepOutput.hpp) 实现目录写入并保留 `writeBasisConditionCsv`。`include/bpfem/fastsweep/` 下的 `FastSweepDiagnostics.hpp`、`MomentDiagnostics.hpp`、`VectorFitDiagnostics.hpp` 仍转发相应的诊断类型。
+
 ## 文档目录
 
 `docs/` 采用“兼容入口 + 专题目录”的组织方式。根级 Markdown 文件保留为稳定入口，详细内容拆入同名子目录。

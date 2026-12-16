@@ -55,6 +55,12 @@ void WellConditionedBasisBuilder::clear() {
 // 对论文递推候选做一至两遍 MGS，并保持 V_tilde=V*U 的当前列关系。
 WcaweAppendResult WellConditionedBasisBuilder::appendCandidate(
     const std::vector<Complex>& candidate) {
+    std::vector<Complex> reconstructed;
+    return appendWithWorkspace(candidate, reconstructed);
+}
+
+WcaweAppendResult WellConditionedBasisBuilder::appendWithWorkspace(
+    const std::vector<Complex>& candidate, std::vector<Complex>& reconstructed) {
     if (requestedOrder_ < 1
         || upperTriangularU_.size()
             != static_cast<std::size_t>(requestedOrder_)
@@ -119,7 +125,7 @@ WcaweAppendResult WellConditionedBasisBuilder::appendCandidate(
     upperTriangularU_[matrixIndex(oldDim, oldDim, requestedOrder_)] =
         Complex(diagonal, 0.0);
 
-    std::vector<Complex> reconstructed(candidate.size(), Complex(0.0, 0.0));
+    reconstructed.assign(candidate.size(), Complex{});
     for (int column = 0; column <= oldDim; ++column) {
         const Complex coefficient =
             upperTriangularU_[matrixIndex(column, oldDim, requestedOrder_)];

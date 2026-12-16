@@ -1,4 +1,5 @@
 #include "Checks.hpp"
+#include "../../src/sweep/direct/PortBatch.hpp"
 
 #include "bpfem/linalg/FactorizedSolveSession.hpp"
 #include "bpfem/linalg/IFactorizedSparseSolver.hpp"
@@ -70,7 +71,9 @@ public:
     }
 
     const char* name() const override { return "counting-factorized"; }
+    bool supportsEquivalentBatch() const override { return equivalentBatch; }
 
+    bool equivalentBatch = false;
     int factorizeCount = 0;
     int factorizedSolveCount = 0;
     int legacySolveCount = 0;
@@ -130,8 +133,33 @@ void testCheckedMatrixProduct() {
             "A backend scalar residual cannot serve as an A*x vector");
 }
 
+// Verify the delivered columns as well as the call budget. The one-entry
+// identity makes the existing counting backend an exact solver.
+void testDirectColumnBlocks() {
+    fem::SparseMatrix identity(1);
+    identity.add(0, 0, 1.);
+    for (bool equivalent : {false, true}) {
+        CountingFactorizedSolver solver;
+        solver.equivalentBatch = equivalent;
+        fem::linalg::FactorizedSolveSession session(solver, identity);
+        std::size_t columns = 0;
+        fem::sweep::detail::solvePortColumns(session, 1, 9, true,
+            [](std::size_t i) { return std::vector<Complex>{Complex(1. + i, -2.)}; },
+            [&](std::size_t i, const fem::SolveResult& result) {
+                require(i == columns++ && result.status == fem::SolveStatus::Converged &&
+                        result.field.at(0) == Complex(1. + i, -2.), "Missing or reordered Direct RHS");
+            });
+        require(columns == 9 && solver.factorizedSolveCount == 9 &&
+                solver.batchSolveCallCount == (equivalent ? 2 : 0) &&
+                solver.batchRhsMax == (equivalent ? 4 : 0), "Direct ignored batch capability or tail");
+    }
+    require(fem::sweep::detail::directBatchWidth(2000000) == 1,
+            "Direct requested several large fields despite the memory budget");
+}
+
 // 验证单点、多点和迭代回退路径的分解/回代次数。
 void testFactorizedSolveSessionCounts() {
+    testDirectColumnBlocks();
     fem::SparseMatrix matrix(1);
     matrix.add(0, 0, Complex(2.0, 0.0));
     const std::vector<Complex> rhs = {Complex(1.0, 0.0)};

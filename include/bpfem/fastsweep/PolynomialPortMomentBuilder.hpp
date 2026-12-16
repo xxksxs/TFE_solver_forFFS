@@ -8,9 +8,25 @@
 #include <complex>
 #include <functional>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace fem::fastsweep {
+
+// Compact equivalent of buildPortVectors for RHS and Galerkin products.
+// Matrix actions still traverse the original coupling list, including repeats.
+class SparsePortVectors {
+public:
+    using Complex = std::complex<double>;
+    SparsePortVectors(const FEMAssembler::AffineSystem& affine, std::size_t dimension);
+    std::size_t size() const { return ports_.size(); }
+    Complex project(std::size_t port, const std::vector<Complex>& field) const;
+
+private:
+    friend class PolynomialPortMomentBuilder;
+    std::size_t dimension_;
+    std::vector<std::vector<std::pair<int, double>>> ports_;
+};
 
 class PolynomialPortMomentBuilder {
 public:
@@ -49,6 +65,13 @@ public:
         const std::vector<std::vector<Complex>>& ports,
         std::size_t order,
         const std::vector<Complex>& x);
+
+    static std::vector<Complex> applyMatrixCoefficient(
+        const FEMAssembler::AffineSystem& affine, const PortTaylorSeries& series,
+        std::size_t order, const std::vector<Complex>& x);
+
+    static std::vector<Complex> rhsCoefficient(
+        const PortTaylorSeries& series, const SparsePortVectors& ports, std::size_t order);
 
     // Use the sparse port support only when the complete volume coefficient vanishes.
     static std::optional<std::vector<Complex>> applyPortCombination(

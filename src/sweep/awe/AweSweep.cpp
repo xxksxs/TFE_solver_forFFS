@@ -2,7 +2,6 @@
 
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/fastsweep/FastSweepDiagnostics.hpp"
-#include "bpfem/post/SweepOutput.hpp"
 #include "bpfem/fastsweep/PolynomialPortMomentBuilder.hpp"
 #include "bpfem/post/ResultExtractor.hpp"
 
@@ -95,7 +94,7 @@ SweepResult AweSweep::run(const std::vector<double>& frequencies, const SweepCon
     }
     out.onlineSweepSec = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - onlineStarted).count();
-    if (!ctx.outputDirectory.empty()) {
+    if (ctx.hasOutput()) {
         fastsweep::FastSweepDiagnostics diag;
         diag.algorithm = name();
         diag.model = options_.fieldPade ? "wavenumber_field_pade" : "wavenumber_port_pade";
@@ -113,7 +112,7 @@ SweepResult AweSweep::run(const std::vector<double>& frequencies, const SweepCon
                                                           outputProjectionPade_.coefficientMatchingError());
         }
         diag.maxPassivityError = fastsweep::maxPassivityError(out.points);
-        post::SweepOutput(ctx.outputDirectory).legacyDiagnostics(diag, ctx.log);
+        ctx.output()->legacyDiagnostics(diag, ctx.log);
     }
     if (options_.fieldPade && !frequencies.empty()) {
         const double t = frequencies.back() / expansionFrequencyHz_ - 1.0;

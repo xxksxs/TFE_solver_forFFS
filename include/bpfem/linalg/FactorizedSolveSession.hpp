@@ -104,6 +104,9 @@ public:
 
     // 指示当前会话是否使用一次分解、多次回代的能力接口。
     bool reusesFactorization() const { return factorized_ != nullptr; }
+    bool supportsEquivalentBatch() const {
+        return factorized_ && factorized_->supportsEquivalentBatch();
+    }
 
 private:
     // 由原始稀疏矩阵计算相对残差，避免依赖求解器内部工作数组。

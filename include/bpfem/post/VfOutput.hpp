@@ -1,7 +1,7 @@
 #pragma once
 
 #include "bpfem/core/VectorFitModel.hpp"
-#include "bpfem/core/FullOrderMatrixSample.hpp"
+#include "bpfem/core/SweepOutputSink.hpp"
 
 #include <array>
 #include <filesystem>
@@ -11,22 +11,11 @@
 
 namespace fem::post {
 
-struct SlopeObservation {
-    std::vector<std::complex<double>> values;
-    std::string status;
-    double seconds = 0.0;
-    std::string decision;
-    std::optional<double> nextValueHz;
-    double slopeCost = 0.0;
-    double newValueCost = 0.0;
-    double slopeScore = 0.0;
-    double newValueScore = 0.0;
-    double scoringSec = 0.0;
-};
+using SlopeObservation = sweep::SlopeObservation;
 
 class VfOutput {
 public:
-    enum class Samples { Training, Probe, Validation };
+    using Samples = sweep::VfSamples;
 
     static void writeSamples(const std::filesystem::path& directory, Samples kind,
                              const std::vector<SParameterMatrixPoint>& data, std::size_t ports);

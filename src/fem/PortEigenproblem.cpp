@@ -429,6 +429,9 @@ MultiPortMode PortModeSolver::computeMultiMode(int faceId, int count) const {
 
         PortMode pm;
         pm.faceId = faceId;
+        // The fallback eigenpair for the legacy single-mode path does not
+        // qualify for a propagating-TE modal substitution.
+        if (eigenvalues[selected] > threshold) pm.traceDofs = globalByPortIndex;
         pm.cutoffWavenumberSquared = std::max(0.0, eigenvalues[selected]);
         applyUniformMaterial(faceId, pm);
         for (std::size_t i = 0; i < dofs.size(); ++i) {

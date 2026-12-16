@@ -47,6 +47,42 @@ std::vector<double> powerSeries(double constant, double linear, double quadratic
 }
 }  // namespace
 
+SparsePortVectors::SparsePortVectors(const FEMAssembler::AffineSystem& affine, std::size_t dimension)
+    : dimension_(dimension), ports_(affine.portCoupling) {
+    for (auto& port : ports_) {
+        // Reproduce liftRealSparseVector: invalid indices are ignored, and
+        // the last occurrence wins. The former dense dot ran in DOF order.
+        std::stable_sort(port.begin(), port.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::size_t count = 0;
+        for (const auto& entry : port) {
+            if (entry.first < 0 || static_cast<std::size_t>(entry.first) >= dimension_) continue;
+            if (count && port[count-1].first == entry.first) --count;
+            port[count++] = entry;
+        }
+        port.resize(count);
+    }
+}
+
+SparsePortVectors::Complex SparsePortVectors::project(
+    std::size_t port, const std::vector<Complex>& field) const {
+    if (field.size() != dimension_) throw std::invalid_argument("Sparse port projection dimension mismatch");
+    Complex sum{};
+    for (const auto& [dof, weight] : ports_.at(port)) sum += field[dof] * Complex(weight, 0.);
+    return sum;
+}
+
+std::vector<PolynomialPortMomentBuilder::Complex> PolynomialPortMomentBuilder::rhsCoefficient(
+    const PortTaylorSeries& series, const SparsePortVectors& ports, std::size_t order) {
+    std::vector<Complex> rhs(ports.dimension_);
+    for (std::size_t v = 0; v < ports.size(); ++v) {
+        const auto coefficient = series.excitation.at(v).at(order);
+        if (coefficient == Complex{}) continue;
+        for (const auto& [dof, weight] : ports.ports_[v]) rhs[dof] += coefficient * Complex(weight, 0.);
+    }
+    return rhs;
+}
+
 // 将 AffineSystem 中的端口耦合稀疏向量统一提升为全阶复向量。
 std::vector<std::vector<PolynomialPortMomentBuilder::Complex>>
 PolynomialPortMomentBuilder::buildPortVectors(const FEMAssembler::AffineSystem& affine,
@@ -245,11 +281,10 @@ std::vector<PolynomialPortMomentBuilder::Complex> PolynomialPortMomentBuilder::b
     return rhs;
 }
 
-std::vector<PolynomialPortMomentBuilder::Complex>
-PolynomialPortMomentBuilder::applyMatrixCoefficient(
-    const FEMAssembler::AffineSystem& affine, const PortTaylorSeries& series,
-    const std::vector<std::vector<Complex>>& ports, std::size_t order,
-    const std::vector<Complex>& x) {
+namespace {
+std::vector<Complex> applyCoefficient(
+    const FEMAssembler::AffineSystem& affine, const PolynomialPortMomentBuilder::PortTaylorSeries& series,
+    std::size_t portCount, std::size_t order, const std::vector<Complex>& x) {
     const double mass = series.lambda.at(order);
     std::vector<Complex> out;
     if (mass != 0.0) {
@@ -263,8 +298,24 @@ PolynomialPortMomentBuilder::applyMatrixCoefficient(
         for (std::size_t i = 0; i < x.size(); ++i) out[i] += kx[i];
         for (int dof : affine.constrainedDofs) out[static_cast<std::size_t>(dof)] = x[static_cast<std::size_t>(dof)];
     }
-    addPortTerms(out, affine, series, ports.size(), order, [&](std::size_t dof) { return x[dof]; });
+    addPortTerms(out, affine, series, portCount, order, [&](std::size_t dof) { return x[dof]; });
     return out;
+}
+}  // namespace
+
+std::vector<PolynomialPortMomentBuilder::Complex>
+PolynomialPortMomentBuilder::applyMatrixCoefficient(
+    const FEMAssembler::AffineSystem& affine, const PortTaylorSeries& series,
+    const std::vector<std::vector<Complex>>& ports, std::size_t order,
+    const std::vector<Complex>& x) {
+    return applyCoefficient(affine, series, ports.size(), order, x);
+}
+
+std::vector<PolynomialPortMomentBuilder::Complex>
+PolynomialPortMomentBuilder::applyMatrixCoefficient(
+    const FEMAssembler::AffineSystem& affine, const PortTaylorSeries& series,
+    std::size_t order, const std::vector<Complex>& x) {
+    return applyCoefficient(affine, series, affine.portCoupling.size(), order, x);
 }
 
 std::optional<std::vector<PolynomialPortMomentBuilder::Complex>>

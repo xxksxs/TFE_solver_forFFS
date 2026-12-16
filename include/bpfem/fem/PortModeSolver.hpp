@@ -27,6 +27,9 @@ struct PortMode {
     double relativePermittivity = 1.0;
     double relativePermeability = 1.0;
     std::optional<double> lumpedResistanceOhm;
+    // All free trace unknowns of a numerical port, including zero modal
+    // coefficients. A modal restriction replaces this entire set.
+    std::vector<int> traceDofs;
 
     // Geometric k_c² is independent of a uniform transverse filling.
     double effectiveCutoffWavenumberSquared() const;
@@ -61,7 +64,8 @@ public:
     std::vector<std::pair<int, double>> integrationLineWeights(
         int faceId, const Vec3& start, const Vec3& end) const;
     double modeVoltage(int faceId, const std::vector<std::pair<int, double>>& weights) const;
-    void orientSingleMode(int faceId, const std::vector<std::pair<int, double>>& weights) const;
+    void orientSingleMode(int faceId, const std::vector<std::pair<int, double>>& weights,
+                          bool allowEvanescentTfe = false) const;
     void setLumpedPort(int faceId, const std::vector<std::pair<int, double>>& weights,
                        double resistanceOhm) const;
 

@@ -39,6 +39,11 @@ std::unique_ptr<sweep::ISweepStrategy> makeSweepStrategy(const Options& options)
         case SweepStrategy::Alps: {
             sweep::AlpsOptions alpsOpts;
             alpsOpts.order = options.alpsOrder;
+            alpsOpts.selectedRitz = options.alpsModel == "ritz";
+            alpsOpts.fullProjection = options.alpsModel == "block" || alpsOpts.selectedRitz;
+            alpsOpts.projectedPade = options.alpsModel == "projected";
+            alpsOpts.adaptiveEigen = options.alpsAdaptive;
+            alpsOpts.reportedTrueResidualTolerance = options.reportedTrueResidualTolerance;
             alpsOpts.expansionFrequencyHz = options.alpsExpansionFrequencyHz;
             return std::make_unique<PerModelSweep<sweep::AlpsSweep, sweep::AlpsOptions>>("alps", std::move(alpsOpts));
         }
@@ -65,6 +70,11 @@ std::unique_ptr<sweep::ISweepStrategy> makeSweepStrategy(const Options& options)
             mgaweOpts.trueResidualTolerance = options.mgaweTrueResidualTolerance;
             mgaweOpts.reportedTrueResidualTolerance = options.reportedTrueResidualTolerance;
             mgaweOpts.useLastPolynomial = options.mgawe2001;
+            mgaweOpts.chebyshev = options.mgaweModel != "taylor";
+            mgaweOpts.residualMoments = options.mgaweModel == "residual" || options.mgaweModel == "paper";
+            mgaweOpts.hermitianProjection = options.mgaweModel == "paper";
+            mgaweOpts.matrixDegree = options.mgaweMatrixDegree;
+            mgaweOpts.rhsDegree = options.mgaweRhsDegree;
             mgaweOpts.expansions = options.mgaweExpansions;
             mgaweOpts.polynomialProjection = true;
             mgaweOpts.dropTolerance = options.mgaweDropTolerance;
