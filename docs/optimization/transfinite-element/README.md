@@ -9,9 +9,10 @@
 ```text
 --port-method tfe --tfe-formulation modal --sweep direct --s-output matrix
 --port-method tfe --tfe-formulation modal --sweep mgawe --mgawe-model paper --mgawe-points 3 --mgawe-order 12 --s-output matrix
+--port-method tfe --tfe-formulation modal --sweep alps --alps-model block --alps-order 12 --s-output matrix
 ```
 
-适用范围为无损、均匀填充的波端口，PEC 壁、原模态阻抗与参考面。支持零阶和一阶棱元。每个 AEDT 端口声明一个主模。主模须全带传播。`--tfe-modes-per-port N` 保留前 N 个数值 TE 模（默认 1），额外 N−1 个须全带倏逝。程序检查保留模的截止条件，未保留的模式仍需使用者核实。模态不足、保留模在带内跨截止、集总端口、有损材料或参考面变换均拒绝。MGAWE 需要非零频宽。默认输出每个端口分别单位入射的完整复数 S 矩阵。双端口可用 `--s-output legacy` 取第一列，激励取自工程。输出选项和方程选项独立。
+适用范围为无损、均匀填充的波端口，PEC 壁、原模态阻抗与参考面。支持零阶和一阶棱元。每个 AEDT 端口声明一个主模。主模须全带传播。`--tfe-modes-per-port N` 保留前 N 个数值 TE 模（默认 1），额外 N−1 个须全带倏逝。程序检查保留模的截止条件，未保留的模式仍需使用者核实。模态不足、保留模在带内跨截止、集总端口、有损材料或参考面变换均拒绝。MGAWE 需要非零频宽。默认输出每个端口分别单位入射的完整复数 S 矩阵。Direct 和固定 MGAWE paper 在双端口时可用 `--s-output legacy` 取第一列，激励取自工程。显式 TFE 的 ALPS 仅支持固定块步和完整矩阵，依赖 oneMKL。
 
 依据 Zhu 与 Cangellaris (2006) 第 6.3.2 节式 (6.111)、(6.120)–(6.121)、(6.129)、(6.132)–(6.139)。施加 PEC 后，假设尚有 $n$ 个自由度，其中 $n_P$ 个端口迹，保留 $m$ 个模式。系统维数为 $n-n_P+m$。截面模态 $U$ 满足 $U^T M_\Gamma U=I$，包含所有端口迹编号，即使某系数为零也从内部空间排除。用 $T_0=\operatorname{diag}(I,U)$ 在[单元层](../../../src/tfe/ModalElementAssembly.cpp)构造 $K_c=T_0^T K T_0$、$M_c=T_0^T M T_0$。[参考路径](../../../src/tfe/ModalSystem.cpp)在全空间矩阵上作相同的合同变换。两条路径均不重复加载原端口外积。
 
@@ -25,6 +26,8 @@ $$
 倏逝模项是对式 (6.139) 的实坐标扩展。在 $\exp(+j\omega t)$ 约定下，外向衰减 TE 的边界系数为正实 $|Y|=\sqrt{k_c^2-\epsilon_r\mu_r k_0^2}/\mu_r$。取 $s=\sqrt{\omega\mu_0/|Y|}$ 后得到上式最后一项。附加模既不接受激励，也不计入功率波通道。单位入射第 $k$ 列直接读 $E^T y-e_k$。峰值场重构为 $\sqrt2 T_0 D y$。
 
 [Direct](../../../src/sweep/direct/ModalDirect.cpp) 逐频分解并在后端支持时复用于全部激励。[MGAWE](../../../src/sweep/mgawe/ModalMgawe.cpp) 在公共 Chebyshev–Lobatto 网格上插值全部频变端口矩阵元，内部二次项、辐射和激励的一次项精确表示。局部残差矩逐阶回代，各列独立构基，同一展开点共享分解。按 $V^H A V$ 投影。线性相关方向会被剔除，保留维数可小于请求阶数之和。指定 `--report-true-residual 1e-3` 时逐频重构并计算原紧凑方程的无穷范数相对残差，超标仍保留结果。残差的坐标和旧外积系统不同，不能跨方程直接比较其大小。
+
+[固定 Block ALPS](../alps-sweep/README.md#显式-tfe-的端口坐标) 在展开点 $f_*$ 用所有单位入射列建立共享基 $V$。本项目在上述显式系统上按 $W(f)=D(f)^{-1}D(f_*)V$ 投影，采用普通转置。内部自由度的基向量分量保持不变，所有保留端口模都按尺度比调整。第 $k$ 列的紧凑解 $y=W(f)z_k$ 用于读出总波、重构场及计算原方程残差。传播与倏逝端接仍取实际频率。
 
 [ModalSystem](../../../src/tfe/ModalSystem.cpp) 中 `matrix(f)` 与 `apply(f,x,out)` 共用上三角条目计算。前者交给求解器分解，后者在真实残差复算时直接作用于紧凑解。`rhs(f,incident,drive,out)` 每次清空旧激励，`lift` 仅在需要原场时使用。参见[矩阵作用与场提升的交叉检查](../../../tests/fastsweep/TfeEquivalence.cpp)。
 

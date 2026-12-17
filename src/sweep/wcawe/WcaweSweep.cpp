@@ -1,4 +1,5 @@
 #include "bpfem/sweep/wcawe/WcaweSweep.hpp"
+#include "bpfem/core/RunProfile.hpp"
 
 #include "WcaweExpansion.hpp"
 #include "bpfem/fastsweep/GalerkinReducedModel.hpp"
@@ -92,6 +93,9 @@ SweepResult WcaweSweep::run(const std::vector<double>& frequencies,
 
     if (ctx.hasOutput() || options_.reportedTrueResidualTolerance) {
         auto diagnostics = columnDiagnostics(expansionHz);
+        if (!wcaweBuild_.linearSolves.empty()) {
+            diagnostics.wcaweLinearSolves.push_back({1, wcaweBuild_.linearSolves});
+        }
         const auto statistics = wcawe::factorizationStatistics(ctx.solver);
         diagnostics.factorizedRhsSolveCount = statistics.factorizedRhsSolveCount;
         diagnostics.factorizedSolveCallCount = statistics.factorizedSolveCallCount;
@@ -101,8 +105,10 @@ SweepResult WcaweSweep::run(const std::vector<double>& frequencies,
         if (diagnosticAffine_ && diagnosticTaylor_) {
             diagnostics.residualSamples.reserve(frequencies.size());
             for (const double frequency : frequencies) {
+                const auto field = reconstructField(frequency);
+                const StageTimer timer(&RunProfile::wcaweSampleResidual);
                 diagnostics.residualSamples.push_back(fastsweep::losslessResiduals(project_, portModeSolver_,
-                    *diagnosticAffine_, frequency, reconstructField(frequency), &*diagnosticTaylor_));
+                    *diagnosticAffine_, frequency, field, &*diagnosticTaylor_));
             }
         }
         if (const auto tolerance = options_.reportedTrueResidualTolerance) {

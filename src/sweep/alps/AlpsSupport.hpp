@@ -21,11 +21,15 @@ inline void snapshot(Logger* log, const char* stage) {
               + " peak_bytes=" + (memory.peakBytes ? std::to_string(memory.peakBytes) : "unavailable"));
 }
 
-// 从增广状态中取出完整场分量。
-inline Vector fieldPart(const Vector& state, std::size_t fullDimension) {
+inline void requireAugmentedSize(const Vector& state, std::size_t fullDimension) {
     if (state.size() != fullDimension + 1) {
         throw std::runtime_error("AlpsSweep: invalid augmented state dimension");
     }
+}
+
+// 从增广状态中取出完整场分量。
+inline Vector fieldPart(const Vector& state, std::size_t fullDimension) {
+    requireAugmentedSize(state, fullDimension);
     return Vector(state.begin(), state.begin() + static_cast<std::ptrdiff_t>(fullDimension));
 }
 

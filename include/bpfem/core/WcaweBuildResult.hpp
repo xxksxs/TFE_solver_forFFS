@@ -28,6 +28,13 @@ struct WcaweStepDiagnostics {
     std::uint64_t triangularSolveCount = 0;
 };
 
+struct WcaweLinearSolve {
+    double initialResidual = 0.0;
+    double finalResidual = 0.0;
+    int refinementSteps = 0;
+    bool momentCheck = false;
+};
+
 struct WcaweBuildResult {
     std::vector<std::vector<std::complex<double>>> basis;
     std::vector<std::complex<double>> upperTriangularU;
@@ -37,6 +44,7 @@ struct WcaweBuildResult {
         WcaweTerminationReason::ReachedRequestedOrder;
     std::string terminationMessage;
     std::vector<WcaweStepDiagnostics> steps;
+    std::vector<WcaweLinearSolve> linearSolves;
     double maxRecurrenceResidual = 0.0;
     double maxBasisRelationResidual = 0.0;
     double maxOrthogonalityError = 0.0;

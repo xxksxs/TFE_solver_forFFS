@@ -35,4 +35,10 @@ bool denseSolve(std::vector<Complex>& a,
                 int n,
                 double* pivotRatio = nullptr);
 
+// One pivoted LU for all columns. a is row-major; rhs[column][row] becomes X.
+bool denseSolveBatch(std::vector<Complex>& a,
+                     std::vector<std::vector<Complex>>& rhs,
+                     int n,
+                     double* pivotRatio = nullptr);
+
 }  // namespace fem::fastsweep

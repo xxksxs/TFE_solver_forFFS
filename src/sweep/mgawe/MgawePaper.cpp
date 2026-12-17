@@ -3,6 +3,7 @@
 #include "bpfem/bc/WavePortBC.hpp"
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
+#include "bpfem/fastsweep/detail/VectorOps.hpp"
 #include "bpfem/fastsweep/PortModeUtilities.hpp"
 
 #include <algorithm>
@@ -167,7 +168,7 @@ struct ResidualProjection {
             matrix.multiply(x, image);
             reduced.emplace_back(j + 1);
             for (std::size_t i = 0; i <= j; ++i) {
-                const auto c = fastsweep::hdot(basis[i], image);
+                const auto c = fastsweep::vectors::hermitian(basis[i], image);
                 if (i < j) reduced[i].push_back(c);
                 reduced[j][i] = std::conj(c);
             }
@@ -216,7 +217,7 @@ struct ResidualProjection {
 void lift(const Basis& basis, const Vector& coefficients, Vector& x) {
     x.assign(basis.front().size(), Complex{});
     for (std::size_t j = 0; j < basis.size(); ++j) {
-        for (std::size_t i = 0; i < x.size(); ++i) x[i] += coefficients[j] * basis[j][i];
+        fastsweep::vectors::accumulate<false>(x, coefficients[j], basis[j]);
     }
 }
 
@@ -260,7 +261,7 @@ Basis residualBasis(const Affine& affine, const Series& local, const fastsweep::
         const auto start = std::chrono::steady_clock::now();
         auto& x = result.field;
         scale = std::max(scale, fastsweep::norm2(x));
-        const double remainder = fastsweep::modifiedGramSchmidt(x, basis);
+        const double remainder = fastsweep::vectors::modifiedGramSchmidt(x, basis);
         if (!std::isfinite(remainder) || !std::isfinite(scale)) {
             throw std::runtime_error("MGAWE: nonfinite residual direction");
         }

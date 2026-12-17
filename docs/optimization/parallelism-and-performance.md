@@ -10,6 +10,8 @@
 - **I/O**：`OutputWriter::writeVTU` 单线程写 ASCII，扫频时大模型 VTU 输出耗时占比可观。
 - **内存**按每元两个实对称上三角数组计算，零阶 336 字节，一阶 3360 字节，另计材料、拓扑、约束与全局矩阵。固定图使用[有序 CSR](../primitives/linear-algebra.md)，局部 K/M 共享一次查槽。积分复测与整机结果分列于[架构调整记录](../changes/2026-12-16-architecture.md)。
 
+运行记录 `run.json` 与 `timing.json` 中的 `profile` 按调用及入射列累计经过时间。嵌套调用的用时有重叠，未观测阶段记为 `null`。例如 WCAWE 校正右端计入了小型上三角运算，线性残差计入了稀疏矩阵乘。字段定义、计时边界与配对数据见 [WCAWE 分项计时和验证](../changes/2026-12-16-wcawe-performance.md)。
+
 ## 2. 节点内并行（早期方案）
 
 以下各节为早期路线和备选方案。当前实现没有 `--threads` 求解器选项，也没有对 CSR 槽使用原子累加。下文的 `entryIndexByRow` 指已替换的历史固定图结构。

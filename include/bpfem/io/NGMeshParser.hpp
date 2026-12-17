@@ -12,6 +12,9 @@ public:
     // 读取 Ansys NGMesh，并移除不参与 FEM 求解的 background 体。
     Mesh parse(const std::filesystem::path& path) const;
 
+    // Call after resolving sheet ports so every protected face is known.
+    static std::size_t retainVolumeSurfaces(Mesh& mesh, const ProjectDefinition& project);
+
 private:
     // 读取 body 的编号、名称和体单元数。
     static void parseBody(const std::string& line, Mesh& mesh);

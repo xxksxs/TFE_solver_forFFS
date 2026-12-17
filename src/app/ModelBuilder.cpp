@@ -124,6 +124,11 @@ SimulationModel buildModel(Options& options, const RunEnvironment& env, RunRepor
     log.info("Reading NGMesh: " + options.mesh.string());
     Mesh mesh = NGMeshParser{}.parse(options.mesh);
     verifyRunInputs(report, options);
+    PortFaceResolver::resolve(project, mesh);
+    const auto removed = NGMeshParser::retainVolumeSurfaces(mesh, project);
+    if (removed != 0) {
+        log.warn("Discarded surface triangles between background and excluded PEC: " + std::to_string(removed));
+    }
     log.info("Mesh points: " + std::to_string(mesh.pointsById.size()));
     log.info("Surface triangles: " + std::to_string(mesh.surfaceTriangles.size()));
     log.info("Tetrahedra: " + std::to_string(mesh.tetrahedra.size()));
@@ -139,7 +144,6 @@ SimulationModel buildModel(Options& options, const RunEnvironment& env, RunRepor
             }
         }
     }
-    PortFaceResolver::resolve(project, mesh);
     const bool direct = options.sweepStrategy == SweepStrategy::Direct;
     const bool singlePortDirect = direct && project.ports.size() == 1;
     const bool referenceTransform = std::any_of(project.ports.begin(), project.ports.end(), hasReferenceTransform);

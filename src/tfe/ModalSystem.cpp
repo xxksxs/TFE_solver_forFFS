@@ -1,4 +1,5 @@
 #include "bpfem/tfe/ModalSystem.hpp"
+#include "bpfem/core/RunProfile.hpp"
 
 #include "bpfem/core/Constants.hpp"
 
@@ -42,9 +43,10 @@ void ModalSystem::prepareTrace(std::size_t n, const std::unordered_set<int>& con
                                const ProjectDefinition& project, const PortModeSolver& modes) {
     check(n && n <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
           "Invalid modal TFE volume dimensions");
-    physicalPorts_ = project.ports.size();
-    check(physicalPorts_ > 0 && physicalPorts_ <= n, "Modal TFE requires wave ports");
-    ports_.resize(physicalPorts_);
+    scaling_.physicalPorts_ = project.ports.size();
+    check(portCount() > 0 && portCount() <= n, "Modal TFE requires wave ports");
+    auto& ports = scaling_.ports_;
+    ports.resize(portCount());
     // Negative tags mark unassigned interior (-1) and PEC (-2). Until
     // compaction every free trace DOF is tagged by its owning physical port.
     compactIndex_.assign(n, -1);
@@ -55,7 +57,7 @@ void ModalSystem::prepareTrace(std::size_t n, const std::unordered_set<int>& con
         compactIndex_[dof] = -2;
     }
     std::unordered_set<int> faces;
-    for (int id = 0; id < static_cast<int>(physicalPorts_); ++id) {
+    for (int id = 0; id < static_cast<int>(portCount()); ++id) {
         const auto& port = project.ports[id];
         check(port.modes == 1 && !port.parameters.lumpedResistanceOhm && port.faceId >= 0 &&
               faces.insert(port.faceId).second, "Modal TFE requires distinct single-signal wave ports");
@@ -82,9 +84,9 @@ void ModalSystem::prepareTrace(std::size_t n, const std::unordered_set<int>& con
             check(std::isfinite(cutoff) && cutoff > 0. && std::isfinite(scale) && scale > 0.,
                   "Invalid numerical TE cutoff or port material");
             checkPower(mode, cutoff, scale);
-            const auto index = i == 0 ? id : static_cast<int>(ports_.size());
-            if (i == 0) ports_[index] = {cutoff, scale};
-            else ports_.push_back({cutoff, scale});
+            const auto index = i == 0 ? id : static_cast<int>(ports.size());
+            if (i == 0) ports[index] = {cutoff, scale};
+            else ports.push_back({cutoff, scale});
             seen.clear();
             for (const auto& [dof, u] : mode.edgeDofs) {
                 check(valid(dof) && compactIndex_[dof] == id && seen.insert(dof).second && std::isfinite(u),
@@ -95,7 +97,7 @@ void ModalSystem::prepareTrace(std::size_t n, const std::unordered_set<int>& con
         }
         // Check every entry of U^T M_gamma U, including off-diagonal overlaps.
         const auto count = multi->modes.size();
-        const auto firstExtra = ports_.size() - (count - 1);
+        const auto firstExtra = ports.size() - (count - 1);
         std::vector<double> overlap(count);
         for (std::size_t i = 0; i < count; ++i) {
             std::fill(overlap.begin(), overlap.end(), 0.);
@@ -201,7 +203,7 @@ ModalSystem::ModalSystem(FEMAssembler::AffineSystem affine, const ProjectDefinit
     }
 }
 
-std::vector<double> ModalSystem::scales(double frequencyHz) const {
+std::vector<double> ModalSystem::PortScaling::scales(double frequencyHz) const {
     const double omega = 2. * pi * frequencyHz;
     const double k = omega / c0;
     const double k2 = k * k;
@@ -246,6 +248,7 @@ void ModalSystem::visitMatrixEntries(double frequencyHz, const std::vector<doubl
 }
 
 SparseMatrix ModalSystem::matrix(double frequencyHz) const {
+    const StageTimer timer(&RunProfile::modalMatrix);
     const auto factors = scales(frequencyHz);
     SparseMatrix a(pattern_);
     visitMatrixEntries(frequencyHz, factors, [&](int t, int, int, Complex value) {

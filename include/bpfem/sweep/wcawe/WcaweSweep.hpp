@@ -22,6 +22,8 @@ class FactorizedSolveSession;
 
 namespace fem::sweep {
 
+namespace wcawe { struct Column; }
+
 struct WcaweOptions {
     // 论文 WCAWE 单展开点递推的目标基阶数。
     bool checkMoments = false;
@@ -79,13 +81,13 @@ private:
     SweepResult runMatrix(const std::vector<double>& frequencies, const SweepContext& ctx,
                           double expansionHz, const linalg::SolverConfig& solverConfig);
     void resetModel();
-    FEMAssembler::AffineSystem buildLosslessAffineSystem() const;
-    int buildColumn(const FEMAssembler::AffineSystem& affine,
-                    const fastsweep::SparsePortVectors& portVectors,
-                    const PortTaylorSeries& series, const SparseMatrix& matrixAtExpansion,
-                    const std::vector<Complex>& rhsAtExpansion,
-                    linalg::FactorizedSolveSession& solveSession, const char* solverName,
-                    std::size_t observationCount);
+    FEMAssembler::AffineSystem buildExpansionOperators() const;
+    void buildColumns(const FEMAssembler::AffineSystem& affine,
+                      const fastsweep::SparsePortVectors& portVectors, const SparseMatrix& matrixAtExpansion,
+                      std::vector<wcawe::Column>& columns, std::size_t firstIncident,
+                      linalg::FactorizedSolveSession& solveSession, const char* solverName);
+    void activateColumn(const FEMAssembler::AffineSystem& affine, const SparseMatrix& matrixAtExpansion,
+                        wcawe::Column& column, std::size_t observationCount);
     void projectPolynomial(
         const FEMAssembler::AffineSystem& affine,
         const PortTaylorSeries& series,

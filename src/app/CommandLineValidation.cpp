@@ -12,12 +12,26 @@ void Parser::validate() {
     if (options.alpsAdaptive && options.alpsModel != "block" && options.alpsModel != "ritz") {
         throw std::runtime_error("--alps-adaptive requires --alps-model block or ritz");
     }
+    const bool alps = options.sweepStrategy == SweepStrategy::Alps;
+    const bool fixedBlock = alps && options.alpsModel == "block" && !options.alpsAdaptive;
+    if (alps && options.fullSMatrix && !fixedBlock) {
+        throw std::runtime_error("ALPS --s-output matrix requires fixed --alps-model block");
+    }
+#ifndef BPFEM_USE_MKL
+    if (alps && (options.alpsModel == "block" || options.alpsModel == "ritz")) {
+        throw std::runtime_error("ALPS block and ritz require a oneMKL-enabled build");
+    }
+#endif
+    // Require matrix validation even when --s-output is omitted. Invalid ports
+    // must not silently turn a fixed Block ALPS run into a legacy sweep.
+    if (fixedBlock && !sOutputSpecified) options.fullSMatrix = true;
     if (tfeFormulationSpecified && options.portMethod != PortMethod::Transfinite) {
         throw std::runtime_error("--tfe-formulation requires --port-method tfe");
     }
     if (options.modalTfe && options.sweepStrategy != SweepStrategy::Direct &&
-        !(options.sweepStrategy == SweepStrategy::Mgawe && options.mgaweModel == "paper")) {
-        throw std::runtime_error("Modal TFE requires Direct or fixed MGAWE paper");
+        !(options.sweepStrategy == SweepStrategy::Mgawe && options.mgaweModel == "paper") &&
+        !(fixedBlock && options.fullSMatrix)) {
+        throw std::runtime_error("Modal TFE requires Direct, fixed MGAWE paper or fixed Block ALPS matrix output");
     }
     if ((mgaweModelSpecified || degreeSpecified) && options.sweepStrategy != SweepStrategy::Mgawe) {
         throw std::runtime_error("MGAWE model and interpolation options require --sweep mgawe");
@@ -45,7 +59,7 @@ void Parser::validate() {
     if (options.reportedTrueResidualTolerance
         && (options.mgaweAdaptiveTrueResidual
             || (options.sweepStrategy != SweepStrategy::Mgawe && options.sweepStrategy != SweepStrategy::Wcawe
-                && options.alpsModel == "pade"))) {
+                && !(alps && options.alpsModel != "pade")))) {
         throw std::runtime_error("--report-true-residual requires a MGAWE or WCAWE paper mode, or projected/block/ritz ALPS");
     }
     options.matrixFieldsRequested = (fieldWritingSpecified && options.writeAllFields)
@@ -61,8 +75,9 @@ void Parser::validate() {
     if (options.sweepStrategy == SweepStrategy::Vf) validateVf();
     if (options.fullSMatrix) {
         if (options.sweepStrategy != SweepStrategy::Direct && options.sweepStrategy != SweepStrategy::Mgawe
-            && options.sweepStrategy != SweepStrategy::Wcawe && options.sweepStrategy != SweepStrategy::Vf) {
-            throw std::runtime_error("--s-output matrix requires --sweep direct, mgawe, wcawe or vf");
+            && options.sweepStrategy != SweepStrategy::Wcawe && options.sweepStrategy != SweepStrategy::Vf
+            && !fixedBlock) {
+            throw std::runtime_error("--s-output matrix requires Direct, MGAWE, WCAWE, VF or fixed Block ALPS");
         }
         if (options.portMethod == PortMethod::Transfinite && options.tfeModesPerPort != 1 && !options.modalTfe) {
             throw std::runtime_error("--s-output matrix requires one mode per physical port");

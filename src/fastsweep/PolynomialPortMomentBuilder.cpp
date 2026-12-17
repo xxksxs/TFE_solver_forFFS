@@ -274,7 +274,8 @@ std::vector<PolynomialPortMomentBuilder::Complex> PolynomialPortMomentBuilder::b
     }
     const auto& mode = virtualPortMode(modes, affine, virtualPort);
     const auto coefficient = bc::unitPowerWavePortCoefficient(mode, frequencyHz);
-    std::vector<Complex> rhs(affine.K.size());
+    // Positive-order WCAWE operators need only the mass and port data.
+    std::vector<Complex> rhs(affine.M.size());
     for (const auto& [dof, weight] : affine.portCoupling[static_cast<std::size_t>(virtualPort)]) {
         rhs.at(static_cast<std::size_t>(dof)) += coefficient * weight;
     }

@@ -38,6 +38,11 @@ struct PolynomialWcaweModel {
     // requests ordinary full-space assembly (e.g. a nonzero mass term).
     std::function<std::optional<std::vector<Complex>>(
         std::size_t, const std::vector<std::vector<Complex>>&, const std::vector<Complex>&)> applyCombination;
+    // Optional validated accumulators for sparse coefficients. A false
+    // matrix result leaves the RHS unchanged and requests the ordinary path.
+    std::function<void(std::size_t, Complex, std::vector<Complex>&)> addSparseRhs;
+    std::function<bool(std::size_t, const std::vector<std::vector<Complex>>&,
+                       const std::vector<Complex>&, std::vector<Complex>&)> subtractSparseCombination;
 };
 
 struct WcaweBuildOptions {

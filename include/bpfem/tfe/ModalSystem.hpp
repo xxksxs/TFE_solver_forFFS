@@ -18,6 +18,23 @@ class ModalSystem {
 public:
     using Vector = std::vector<std::complex<double>>;
 
+    // An owning, small copy of this data can outlive the sparse operators in
+    // an S-only reduced model. The cutoff and power conventions stay shared.
+    class PortScaling {
+    public:
+        std::size_t portCount() const { return physicalPorts_; }
+        std::size_t modeCount() const { return ports_.size(); }
+        std::vector<double> scales(double frequencyHz) const;
+    private:
+        friend class ModalSystem;
+        struct Port {
+            double cutoffSquared;
+            double admittanceScale;
+        };
+        std::size_t physicalPorts_ = 0;
+        std::vector<Port> ports_;
+    };
+
     ModalSystem(const FEMAssembler& assembler, const ProjectDefinition& project,
                 const PortModeSolver& modes);
     // Full-volume reference path for independent verification.
@@ -25,13 +42,14 @@ public:
                 const PortModeSolver& modes);
 
     std::size_t interiorSize() const { return interior_; }
-    std::size_t portCount() const { return physicalPorts_; }
-    std::size_t modeCount() const { return ports_.size(); }
+    std::size_t portCount() const { return scaling_.portCount(); }
+    std::size_t modeCount() const { return scaling_.modeCount(); }
+    PortScaling portScaling() const { return scaling_; }
     const SparseMatrix& stiffness() const { return stiffness_; }
     const SparseMatrix& mass() const { return mass_; }
 
     // N/sqrt(2) for propagating TE modes and sqrt(omega mu0/|Y|) for evanescent ones.
-    std::vector<double> scales(double frequencyHz) const;
+    std::vector<double> scales(double frequencyHz) const { return scaling_.scales(frequencyHz); }
     SparseMatrix matrix(double frequencyHz) const;
     // Same upper-triangle traversal as matrix(f).multiply(x), without a
     // frequency-specific CSR value array. In-place application is allowed.
@@ -42,13 +60,8 @@ public:
     Vector lift(double frequencyHz, const Vector& solution) const;
 
 private:
-    struct Port {
-        double cutoffSquared;
-        double admittanceScale;
-    };
     std::size_t interior_ = 0;
-    std::size_t physicalPorts_ = 0;
-    std::vector<Port> ports_;
+    PortScaling scaling_;
     std::vector<int> compactIndex_;
     std::vector<double> weight_;
     std::unordered_map<int, std::vector<std::pair<int, double>>> extra_;

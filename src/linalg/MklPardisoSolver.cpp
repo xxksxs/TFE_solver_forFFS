@@ -8,9 +8,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace fem {
@@ -29,6 +31,35 @@ MklPardisoSolver::~MklPardisoSolver() {
 }
 
 #ifdef BPFEM_USE_MKL
+namespace {
+constexpr MKL_INT tinySystemLimit = 8;
+
+// PARDISO accepts void* arrays. oneMKL supports the interleaved real/imaginary
+// representation of std::complex<double>; require the matching native layout.
+static_assert(sizeof(std::complex<double>) == sizeof(MKL_Complex16));
+static_assert(alignof(std::complex<double>) >= alignof(MKL_Complex16));
+static_assert(std::is_trivially_copyable_v<std::complex<double>>);
+static_assert(offsetof(MKL_Complex16, real) == 0 && offsetof(MKL_Complex16, imag) == sizeof(double));
+
+// Threaded oneMKL 2025.3 can corrupt the heap during analysis/factorization
+// of tiny complex symmetric systems, even without a subsequent solve.
+// Keep the same thread policy through release; never change process defaults.
+class TinySystemThreads {
+public:
+    explicit TinySystemThreads(MKL_INT n) : local_(n <= tinySystemLimit) {
+        if (local_) previous_ = mkl_set_num_threads_local(1);
+    }
+    ~TinySystemThreads() {
+        if (local_) mkl_set_num_threads_local(previous_);
+    }
+    TinySystemThreads(const TinySystemThreads&) = delete;
+    TinySystemThreads& operator=(const TinySystemThreads&) = delete;
+private:
+    bool local_;
+    int previous_ = 0;
+};
+}  // namespace
+
 // 设置 PARDISO 的零基 CSR、重排序和迭代改进参数。
 void MklPardisoSolver::initializeParameters() {
     pt_.fill(nullptr);
@@ -66,8 +97,7 @@ bool MklPardisoSolver::hasSamePattern(
 void MklPardisoSolver::analyzePattern(
     MKL_INT n,
     const std::vector<int>& rowOffsets,
-    const std::vector<int>& columnIndices,
-    std::vector<MKL_Complex16>& values) {
+    const std::vector<int>& columnIndices) {
     n_ = n;
     ia_.assign(rowOffsets.begin(), rowOffsets.end());
     ja_.assign(columnIndices.begin(), columnIndices.end());
@@ -83,7 +113,7 @@ void MklPardisoSolver::analyzePattern(
     MKL_Complex16 ddum{0.0, 0.0};
 
     const auto started = std::chrono::steady_clock::now();
-    pardiso(pt_.data(), &maxfct, &mnum, &mtype, &phase, &n_, values.data(),
+    pardiso(pt_.data(), &maxfct, &mnum, &mtype, &phase, &n_, factorValues_.data(),
             ia_.data(), ja_.data(), &idum, &nrhs, iparm_.data(), &msglvl,
             &ddum, &ddum, &error);
     const double elapsed = std::chrono::duration<double>(
@@ -107,6 +137,7 @@ void MklPardisoSolver::analyzePattern(
 // 释放 PARDISO 的全部内部内存，并清空当前分解标记。
 void MklPardisoSolver::release() {
     if (analyzed_) {
+        const TinySystemThreads threads(n_);
         MKL_INT maxfct = 1;
         MKL_INT mnum = 1;
         MKL_INT mtype = 6;
@@ -121,9 +152,11 @@ void MklPardisoSolver::release() {
                 &ddum, &ddum, &error);
     }
     pt_.fill(nullptr);
-    ia_.clear();
-    ja_.clear();
-    factorValues_.clear();
+    decltype(ia_){}.swap(ia_);
+    decltype(ja_){}.swap(ja_);
+    decltype(factorValues_){}.swap(factorValues_);
+    decltype(rhsValues_){}.swap(rhsValues_);
+    decltype(solutionValues_){}.swap(solutionValues_);
     n_ = 0;
     analyzed_ = false;
     factorized_ = false;
@@ -166,16 +199,13 @@ void MklPardisoSolver::factorize(const SparseMatrix& matrix) {
         release();
     }
 
-    factorValues_.resize(csrValues.size());
-    const auto loadValues = [&] {
-        for (std::size_t i = 0; i < csrValues.size(); ++i) {
-            factorValues_[i] = MKL_Complex16{csrValues[i].real(), csrValues[i].imag()};
-        }
-    };
-    loadValues();
+    const TinySystemThreads threads(n);
+    // oneMKL takes A as const input in all phases. Keep one owned snapshot
+    // for iterative refinement, independent of the caller's matrix lifetime.
+    factorValues_ = csrValues;
 
     if (!samePattern) {
-        analyzePattern(n, rowOffsets, columnIndices, factorValues_);
+        analyzePattern(n, rowOffsets, columnIndices);
     }
 
     MKL_INT maxfct = 1;
@@ -203,8 +233,6 @@ void MklPardisoSolver::factorize(const SparseMatrix& matrix) {
         throw std::runtime_error(
             "MKL PARDISO factorization failed with error " + std::to_string(error));
     }
-    // phase=33 的迭代改进需要原始矩阵数值；phase=22 后重新装载输入值。
-    loadValues();
     factorized_ = true;
     ++statistics_.numericFactorizationCount;
 #endif
@@ -214,24 +242,43 @@ void MklPardisoSolver::factorize(const SparseMatrix& matrix) {
 SolveResult MklPardisoSolver::solveFactorized(
     const std::vector<std::complex<double>>& rhs) {
     SolveResult result;
-    solveColumns(&rhs, 1, &result);
+    solveColumns(&rhs, 1, &result, true);
     return result;
+}
+
+bool MklPardisoSolver::supportsCheckedBatch() const {
+#if defined(BPFEM_USE_MKL) && defined(_WIN64) && defined(MKL_ILP64)
+    // Limit the opt-in path to the characterized in-core runtime and thread
+    // budgets. Avoid small matrices with fewer rows than PARDISO workers.
+    if (!factorized_ || outOfCore_ || n_ <= tinySystemLimit || iparm_[7] != 2) return false;
+    const auto threads = mkl_domain_get_max_threads(MKL_DOMAIN_PARDISO);
+    if (threads > n_ || (threads != 1 && threads != 2 && threads != 4)) return false;
+    MKLVersion version{};
+    mkl_get_version(&version);
+    return version.MajorVersion == 2025 && version.MinorVersion == 0 && version.UpdateVersion == 3;
+#else
+    return false;
+#endif
 }
 
 // 用一次 phase=33 回代多个列主序 RHS，减少 PARDISO 调用和线程调度开销。
 std::vector<SolveResult> MklPardisoSolver::solveFactorizedBatch(
-    const std::vector<std::vector<std::complex<double>>>& rhsList) {
+    const std::vector<std::vector<std::complex<double>>>& rhsList, bool preserveRefinement) {
+    if (preserveRefinement && (!supportsCheckedBatch() || (rhsList.size() != 2 && rhsList.size() != 4))) {
+        throw std::logic_error("Unsupported refined PARDISO batch");
+    }
     std::vector<SolveResult> results(rhsList.size());
-    solveColumns(rhsList.data(), rhsList.size(), results.data());
+    solveColumns(rhsList.data(), rhsList.size(), results.data(), preserveRefinement);
     return results;
 }
 
 void MklPardisoSolver::solveColumns(const std::vector<std::complex<double>>* rhsList,
-                                    std::size_t count, SolveResult* results) {
+                                    std::size_t count, SolveResult* results, bool preserveRefinement) {
 #ifndef BPFEM_USE_MKL
     (void)rhsList;
     (void)count;
     (void)results;
+    (void)preserveRefinement;
     throw std::runtime_error(
         "MKL PARDISO batch solve was requested, but this binary was built without BPFEM_USE_MKL.");
 #else
@@ -253,16 +300,21 @@ void MklPardisoSolver::solveColumns(const std::vector<std::complex<double>>* rhs
     }
 
     const std::size_t valueCount = n * count;
-    if (rhsValues_.size() < valueCount) rhsValues_.resize(valueCount);
-    if (solutionValues_.size() < valueCount) solutionValues_.resize(valueCount);
-    auto& b = rhsValues_;
-    auto& x = solutionValues_;
-    for (std::size_t column = 0; column < count; ++column) {
-        for (std::size_t row = 0; row < n; ++row) {
-            const auto& value = rhsList[column][row];
-            b[column * n + row] = MKL_Complex16{value.real(), value.imag()};
-        }
+    // A short final batch often precedes the next full batch. Reclaim large
+    // buffers only after two consecutive requests at half capacity or less.
+    if (valueCount <= rhsValues_.capacity() / 2 && rhsValues_.size() <= rhsValues_.capacity() / 2) {
+        decltype(rhsValues_){}.swap(rhsValues_);
+        decltype(solutionValues_){}.swap(solutionValues_);
     }
+    // B is a writable argument. X can be the result itself for one column
+    // (iparm[5] == 0), while multiple columns need a contiguous output block.
+    rhsValues_.clear();
+    rhsValues_.reserve(valueCount);
+    for (std::size_t column = 0; column < count; ++column) {
+        rhsValues_.insert(rhsValues_.end(), rhsList[column].begin(), rhsList[column].end());
+    }
+    auto& x = count == 1 ? results[0].field : solutionValues_;
+    x.resize(valueCount);
 
     MKL_INT maxfct = 1;
     MKL_INT mnum = 1;
@@ -272,14 +324,15 @@ void MklPardisoSolver::solveColumns(const std::vector<std::complex<double>>* rhs
     MKL_INT error = 0;
     MKL_INT idum = 0;
     MKL_INT mutableNrhs = static_cast<MKL_INT>(count);
+    const TinySystemThreads threads(n_);
     const MKL_INT savedRefinementSteps = iparm_[7];
-    if (count > 1) {
+    if (count > 1 && !preserveRefinement) {
         iparm_[7] = 0;
     }
     const auto started = std::chrono::steady_clock::now();
     pardiso(pt_.data(), &maxfct, &mnum, &mtype, &phase, &n_,
             factorValues_.data(), ia_.data(), ja_.data(), &idum, &mutableNrhs,
-            iparm_.data(), &msglvl, b.data(), x.data(), &error);
+            iparm_.data(), &msglvl, rhsValues_.data(), x.data(), &error);
     statistics_.factorizedRhsSolveSec += std::chrono::duration<double>(
         std::chrono::steady_clock::now() - started).count();
     iparm_[7] = savedRefinementSteps;
@@ -294,12 +347,10 @@ void MklPardisoSolver::solveColumns(const std::vector<std::complex<double>>* rhs
         statistics_.batchRhsMax, static_cast<std::uint64_t>(count));
 
     for (std::size_t column = 0; column < count; ++column) {
-        auto& field = results[column].field;
-        field.resize(n);
         results[column].iterations = 1;
-        for (std::size_t row = 0; row < field.size(); ++row) {
-            const auto value = x[column * n + row];
-            field[row] = std::complex<double>(value.real, value.imag);
+        if (count > 1) {
+            const auto* first = x.data() + column * n;
+            results[column].field.assign(first, first + n);
         }
     }
 #endif

@@ -80,13 +80,13 @@ bp_fem_solver.exe `
 | `--sweep-points` | 在所选频段均匀取指定点数。设为 1 时取频段算术中点 |
 | `--max-sweep-points` | 兼容旧工作流，限制所选 Setup 和 Sweep 的点数。希望明确指定输出点数时使用 `--sweep-points` |
 | `--port-method` | 数值端口、解析 TE10 或多模 TFE |
-| `--tfe-formulation` | 仅适用于 `--port-method tfe`。默认 `legacy` 保留全部端口迹，`modal` 显式替换，支持 Direct 和固定 MGAWE paper |
+| `--tfe-formulation` | 仅适用于 `--port-method tfe`。默认 `legacy` 保留全部端口迹，`modal` 显式替换，支持 Direct、固定 MGAWE paper 和固定 Block ALPS 矩阵 |
 | `--tfe-modes-per-port` | 每端口保留的 TE 模态总数，默认 1。显式替换时额外模式须全带倏逝 |
 | `--wave-port-extra-modes N` | 数值 Direct 或 VF 每个波端口附加的无激励 TE 端接数。默认 0 |
 | `--linear-solver` | 自动路由、PARDISO 直接法或迭代法 |
 | `--precon` | `none`、`jacobi`、`ilu0` 或 `schwarz`，只对迭代法生效 |
 | `--sweep` | 选择直接扫频或快速扫频策略 |
-| `--report-true-residual <容差>` | 按指定容差报告 MGAWE 论文模式和 WCAWE 最终重构场的真实相对残差 |
+| `--report-true-residual <容差>` | 报告 MGAWE 论文模式、WCAWE 或 ALPS 投影模型的真实相对残差 |
 | `--write-all-fields` | 支持逐点写场的路径为每个频点写 VTU。WCAWE 和 MGAWE 的 legacy 路径仍只交付最后一个场 |
 | `--no-write-all-fields` | 如已请求场输出，只保留最后频点的场 |
 | `--field-output-order` | 控制 VTU 采样阶数，不改变 S 参数 |
@@ -96,6 +96,8 @@ bp_fem_solver.exe `
 参数解析见 [CommandLine.cpp](../src/app/CommandLine.cpp)，扫频参数、组合校验和帮助见[模块布局](architecture/module-layout.md)，默认值见 [SimulationConfig.hpp](../include/bpfem/core/SimulationConfig.hpp)，端口与输入相关的运行条件见 [ModelBuilder.cpp](../src/app/ModelBuilder.cpp)。新增参数时必须同步 CLI 帮助、README/本文和 smoke test。
 
 整数和实数参数要求提供完整的数值。部分解析的输入（例如 `2junk`、用于整数参数的 `0.5` 或带单位后缀的 `1e-10Hz`）以参数错误退出。
+
+网格导入时，保留的表面三角形必须对应有效四面体的一个完整面。三条棱边分别存在仍不足以建立面上的自由度。端口映射完成后，仅当孤立三角形曾邻接背景、关联明确关闭内部求解的 PEC 对象且该对象没有体单元、所有关联面号均未分配端口或显式物理边界时，程序才移除该三角形并输出数量。其他孤立三角形触发导入错误。有效体间的内部界面继续保留。详见[拓扑检查记录](changes/2026-12-17-mumps-wcawe-stability.md)。
 
 端口解析完成后，每个端口必须映射到不同的 NGMesh 面。完整矩阵模式逐端口独立施加 1 W、0° 入射，保留所有端口载荷，输出按接收端口行和入射端口列组织。Driven Modal 波端口的保留主模须全带传播。Direct 和 WCAWE 支持均匀、无损、各向同性波端口截面。Direct、WCAWE 和固定点 MGAWE 支持有向积分线定义的正实常数阻抗集总端口，可与各自支持的波端口混用。积分线须与网格关联，并有未受 PEC 约束的迹。双通道兼容模式使用工程的激励配置，要求第一个端口有有限的正入射功率及有限相位，其他端口保持无正功率入射。
 
@@ -188,15 +190,15 @@ VF 要求 oneMKL 构建、无损体材料、真空数值单模波端口和覆盖
 
 ### ALPS
 
-`AlpsSweep` 默认使用 `--alps-model pade`，通过增广线性化和双边 Lanczos–Padé 计算首端口入射的 S11、S21。`projected`、`block` 和 `ritz` 在不同空间内投影完整频变方程，其中后两种需要 oneMKL，`ritz` 限诊断。各模式的阶数、停止条件与范围见 [ALPS 专题](optimization/alps-sweep/README.md)。这些模式均不生成完整多端口矩阵。
+`--sweep alps` 默认采用固定 `block`，12 个块步，输出完整矩阵。所有物理端口的单位入射列共用同一展开点、同一个降阶空间和每个输出频率的一次稠密分解。默认展开点为实际输出频率上下限的算术平均，`--alps-expansion` 以 Hz 指定。`block` 和 `ritz` 都需要启用 oneMKL。适用的无损波端口、显式模态替换和诊断字段见 [ALPS 专题](optimization/alps-sweep/README.md)。
 
 ```powershell
 .\build_pardiso\Release\bp_fem_solver.exe `
   --aedt IOStructure.aedt --mesh current.ngmesh `
-  --sweep alps --alps-order 6 --out result
+  --sweep alps --alps-model block --alps-order 12 --s-output matrix --out result
 ```
 
-默认 `pade` 路径的 `--alps-order` 表示每个标量 Padé 模型的阶数。`block` 和 `ritz` 使用块步数。旧参数 `--alps-krylov-order` 仅作为弃用别名保留。
+复现旧版默认双边 Lanczos–Padé 须指定 `--alps-model pade --s-output legacy`。仅指定 `--s-output legacy` 仍使用 `block`，改为首端口入射的 S11、S21。`pade`、`projected`、`ritz` 或 `--alps-adaptive` 均走双通道接口，显式请求矩阵会报错。`--alps-order` 在 `block`、`ritz` 下计块步，在 `pade`、`projected` 下计标量 Padé 阶数。弃用别名 `--alps-krylov-order` 不可与它并用。
 
 ## 端口方法
 
@@ -231,20 +233,33 @@ result/
   result_MGAWE/
   result_WCAWE/
   result_DIRECT_MATRIX/
+  result_ALPS_MATRIX/
   result_MGAWE_MATRIX/
   result_WCAWE_MATRIX/
   result_VF_MATRIX/
 ```
 
-Direct、WCAWE 和 MGAWE 在受支持的单模频带默认发布完整矩阵。用 `--s-output matrix` 显式要求该模式，或用 `--s-output legacy` 选用旧版双通道输出。矩阵路径按端口编号从 1 开始，在 `s_matrix.csv` 中逐频率、入射列、接收行写入实部与虚部，在 `s_matrix_ports.json` 中记录对应的 AEDT ID、端口名、网格面、模态、极性和参考面。两端口以上另写兼容 `s_parameters.csv`，按第一列提取 S11 和 S21。单端口矩阵只有 S11。
+Direct、WCAWE 和常规 MGAWE 在受支持的单模频带默认发布完整矩阵。固定 Block ALPS 默认强制校验矩阵条件，条件不满足时会报错。可用 `--s-output matrix` 显式要求完整矩阵，或用 `--s-output legacy` 选用可用的双通道路径。矩阵路径按端口编号从 1 开始，在 `s_matrix.csv` 中逐频率、入射列、接收行写入实部与虚部，在 `s_matrix_ports.json` 中记录对应的 AEDT ID、端口名、网格面、模态、极性和参考面。至少两个端口时另写兼容 `s_parameters.csv`，按第一列提取 S11 和 S21。单端口矩阵只有 S11。
 
 矩阵求解诊断 `max_passivity_error` 记录所计算原生列的最大正功率超量 `max(0, sum_i |Sij|² − 1)`，未评估时为 `null`。该值为零仍需检查组合激励。完整矩阵可用 `scripts/compare_s_matrix.py` 复核最大奇异值，幅度超量 σmax − 1 和功率超量 σmax² − 1 不能混用。逐列统计与参考面变换后的矩阵须按各自口径解释。
 
 WCAWE、MGAWE 矩阵模式的在线计时包括为请求的场所做的重构，排除场写出回调及只用于报告的残差计算。自适应选点依赖的残差计算属于建模成本。总耗时覆盖整个运行，正交化耗时包含在建模成本中，不能再加到总耗时上。
 
+固定 Block ALPS 矩阵模式的 `online_sweep_s` 只累计逐频降阶矩阵和右端组合、全部入射列的降阶求解及复数 S 矩阵形成。诊断、场重构和写出另计入总时间。仅需 S 参数时，投影后释放全阶基和相应矩阵，日志中的 `full_order_released` 标记该阶段。释放前的分解和构基仍可能决定整个进程的峰值工作集。
+
 成功运行的总时间从参数解析前开始，到 [RunPublisher::writeResults](../src/app/RunPublisher.cpp) 写完结果并输出日志摘要后采集，同时读取进程峰值工作集。关闭日志、写最终 `timing.json`、`run.json` 和发布目录发生在该采样之后。`total_assemble_s`、`total_solve_s` 汇总逐频上报值，未逐频上报的降阶路径按 `offline_build_s` 和 `online_sweep_s` 解读。
 
 完整矩阵的展开点、阶数与残差按入射列保存在 `incident_<编号>/diagnostics.json`，WCAWE 每列另有 `basis_condition.csv`。根目录的 `diagnostics.json` 保存聚合诊断。矩阵模式默认发布网络参数。显式请求场文件时，同一运行写出选定入射列的场并保留完整矩阵，场文件与入射列写入 `run.json`。
+
+MUMPS-WCAWE 在有逐项回代记录时，通过 [diagnostics.json](../src/post/SweepDiagnosticsJson.cpp) 报告以下字段。矩阵模式根目录汇总所有入射列，分列文件仅统计本列。无相应记录时省略这些字段。
+
+| 字段 | 含义 |
+|---|---|
+| `wcawe_logical_rhs_count` | 原始右端项数，包含可选独立矩检查，不含精化。 |
+| `wcawe_refinement_rhs_count` | 所有原始右端项的修正步数之和。 |
+| `wcawe_linear_solves` | 每个原始右端项一条记录。`incident_channel` 和列内顺序 `rhs_index` 均从 1 起。布尔值 `moment_check` 标识独立矩检查。`initial_relative_residual`、`final_relative_residual` 记录展开点线性方程精化前后的相对残差，`refinement_steps` 为修正步数（0、1 或 2）。 |
+
+同一统计范围内，前两项之和为实际回代右端项数 `factorized_rhs_solve_count`。批量求解时一次后端调用可处理多个右端项。修正回代不增加 WCAWE 阶数或输出频点数。详见[按需精化与复测](changes/2026-12-17-mumps-wcawe-stability.md)。
 
 带可核实积分线的波端口按线方向定模态极性。请求支持的参考面移动或参考阻抗时，`s_matrix.csv` 保存网格端口面口径，`s_matrix_calibrated.csv` 保存经转换的复数矩阵。转换设置和输出哈希写入 `run.json`。旧工程如缺少 CAD 附着点坐标且未请求变换，程序报告求解器原始极性。提供配对文件后，工程和网格不一致会使运行失败。旧输入无配对文件时记录 `unverified`。
 
@@ -252,7 +267,7 @@ WCAWE、MGAWE 矩阵模式的在线计时包括为请求的场所做的重构，
 
 成功标志为最终目录中的 `run.json` 且 `status` 为 `ok`。运行中的文件位于同一输出根目录下的 `.bpfem-pending-*`。失败返回非零，并在可写时保留 `run.log`、`run.crash.log` 与 `status: fatal` 的报告。诊断的真实残差是否达到阈值见 `diagnostics.json` 的 `true_residual_acceptance`。
 
-给出 `--report-true-residual` 时，MGAWE 论文模式和 WCAWE 报告各输出频点的真实残差。超差时照常发布 S 参数，`diagnostics.json` 记录 `unmet` 和未达标频点。旧参数 `--require-true-residual` 作为兼容别名使用同一报告行为。 [残差口径](optimization/awe-family/paper-reproduction.md#论文模式的真实残差报告)
+给出 `--report-true-residual` 时，MGAWE 论文模式、WCAWE 以及 ALPS 的 `projected`、`block`、`ritz` 报告各输出频点的真实残差。超差时照常发布 S 参数，`diagnostics.json` 记录 `unmet` 和未达标频点。旧参数 `--require-true-residual` 作为兼容别名使用同一报告行为。 [残差口径](optimization/awe-family/paper-reproduction.md#论文模式的真实残差报告)
 
 运行记录保存 AEDT、网格、源码与可执行文件的 SHA-256、编译特性、Git 源码状态和实际线性求解后端。双通道 schema 3 在 `outputs.s_parameters_sha256` 记录 S 参数 CSV 哈希。完整矩阵 schema 4 还校验矩阵与端口映射文件的字节哈希。Windows 用系统 CNG，Linux 和 macOS 用 OpenSSL Crypto。
 

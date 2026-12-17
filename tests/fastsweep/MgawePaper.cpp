@@ -1,4 +1,5 @@
 #include "WaveguideFixture.hpp"
+#include "../../src/sweep/mgawe/MgaweReduction.hpp"
 
 #include "bpfem/bc/WavePortBC.hpp"
 #include "bpfem/core/Constants.hpp"
@@ -36,6 +37,50 @@ void requireRelative(const Vector& actual, const Vector& expected, double tolera
     auto error = actual;
     for (std::size_t i = 0; i < error.size(); ++i) error[i] -= expected[i];
     require(fem::fastsweep::norm2(error) <= tolerance * fem::fastsweep::norm2(expected), message);
+}
+
+void checkFullSizeMgaweBasis() {
+    using namespace fem::sweep::mgawe;
+    using Model = fem::fastsweep::GalerkinReducedModel;
+    constexpr int n = 4097;
+    Vector v(n), near(n);
+    v.front() = 1.;
+    v.back() = {0., 1.};
+    near.front() = {1. + 1.e-6, .5};
+    near.back() = {-.5, 1. - 1.e-6};
+    Basis basis;
+    double timer = 0.;
+    mergeDirections({v, near, v}, basis, 1.e-12, timer);
+    require(basis.size() == 2 && fem::fastsweep::orthogonalityError(basis) < 1.e-13,
+            "MGAWE lost the independent component or retained a duplicate");
+
+    // For v=(1,0,...,i), K=diag(1,0,...,2), b=e0 the projected solution
+    // is -v with the transpose and v/3 with the Hermitian test space.
+    fem::Mesh mesh;
+    fem::EdgeTopology topology(mesh, 0);
+    fem::PortModeSolver modes(mesh, topology);
+    fem::ProjectDefinition project;
+    project.ports = {{1, 10, 1, true, 1., 0.}};
+    Affine affine;
+    affine.K = fem::SparseMatrix(n);
+    affine.K.add(0, 0, 1.);
+    affine.K.add(n - 1, n - 1, 2.);
+    affine.M = fem::SparseMatrix(n);
+    affine.portCoupling = {{{0, 1.}}};
+    fem::fastsweep::SparsePortVectors ports(affine, n);
+    Series series;
+    series.expansionHz = 1.e9;
+    series.lambda = {0.};
+    series.excitation = {{1.}};
+    series.admittance = {{0.}};
+    for (auto projection : {Model::Projection::Transpose, Model::Projection::Hermitian}) {
+        Model model;
+        model.buildSparse(project, affine, modes, {basis.front()}, ports, projection);
+        auto expected = v;
+        for (auto& entry : expected) entry *= projection == Model::Projection::Transpose ? -1. : 1./3.;
+        requireRelative(model.reconstructField(1.e9, &series), expected, 1.e-13,
+                        "MGAWE used the wrong test space or conjugated the lifted field");
+    }
 }
 
 void checkEvanescentModalMgawe() {
@@ -294,6 +339,7 @@ void checkModalMgawe() {
 }  // namespace
 
 void testMgawePaper() {
+    checkFullSizeMgaweBasis();
     checkEvanescentModalMgawe();
     checkModalMgawe();
     checkThreePortModalMgawe();

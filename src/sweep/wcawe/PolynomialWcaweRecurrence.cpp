@@ -1,4 +1,6 @@
 #include "bpfem/sweep/wcawe/PolynomialWcaweRecurrence.hpp"
+#include "bpfem/core/RunProfile.hpp"
+#include "WcaweGroup.hpp"
 
 #include "bpfem/sweep/wcawe/UpperTriangularBlockAction.hpp"
 #include "bpfem/sweep/wcawe/WellConditionedBasisBuilder.hpp"
@@ -59,6 +61,7 @@ double recurrenceResidual(const PolynomialWcaweModel& model,
                           const std::vector<Complex>& candidate,
                           const std::vector<Complex>& rhs,
                           std::vector<Complex> residual) {
+    const StageTimer timer(&RunProfile::wcaweRecurrenceResidual);
     if (residual.empty()) residual = model.applyA0(candidate);
     validateVector(residual, model.fullDimension, "WCAWE A0 operator");
     for (std::size_t i = 0; i < residual.size(); ++i) {
@@ -69,10 +72,9 @@ double recurrenceResidual(const PolynomialWcaweModel& model,
 
 // 校验通用多项式模型和构建选项的基本契约。
 void validateInputs(const PolynomialWcaweModel& model,
-                    const WcaweProductSolveFunction& solveAtExpansion,
                     const WcaweBuildOptions& options) {
     if (model.fullDimension == 0 || model.matrixDegree < 1
-        || !model.applyA0 || !model.rhsCoefficientAt || !solveAtExpansion) {
+        || !model.applyA0 || !model.rhsCoefficientAt) {
         throw std::invalid_argument(
             "PolynomialWcaweRecurrence: incomplete polynomial model");
     }
@@ -130,6 +132,7 @@ std::vector<Complex> PolynomialWcaweRecurrence::assembleCorrectedRhs(
     int n,
     double singularTolerance,
     std::uint64_t* triangularSolveCount) {
+    const StageTimer timer(&RunProfile::wcaweCorrectedRhs);
     if (n < 1 || n > stride || static_cast<int>(basis.size()) != n - 1) {
         throw std::invalid_argument(
             "PolynomialWcaweRecurrence: inconsistent order in corrected RHS");
@@ -147,6 +150,10 @@ std::vector<Complex> PolynomialWcaweRecurrence::assembleCorrectedRhs(
         const auto action = UpperTriangularBlockAction::applyToLastUnitVector(
             upperTriangularU, stride, n - 1, n, m, 1,
             singularTolerance, triangularSolveCount);
+        if (model.addSparseRhs && std::isfinite(action.front().real()) && std::isfinite(action.front().imag())) {
+            model.addSparseRhs(static_cast<std::size_t>(m), action.front(), rhs);
+            continue;
+        }
         std::vector<Complex> coefficient =
             model.rhsCoefficientAt(static_cast<std::size_t>(m));
         validateVector(coefficient, model.fullDimension, "WCAWE RHS coefficient");
@@ -165,6 +172,10 @@ std::vector<Complex> PolynomialWcaweRecurrence::assembleCorrectedRhs(
         const auto action = UpperTriangularBlockAction::applyToLastUnitVector(
             upperTriangularU, stride, n - 1, n, m, 2,
             singularTolerance, triangularSolveCount);
+        if (model.subtractSparseCombination &&
+            model.subtractSparseCombination(static_cast<std::size_t>(m), basis, action, rhs)) {
+            continue;
+        }
         if (model.applyCombination) {
             if (const auto applied = model.applyCombination(static_cast<std::size_t>(m), basis, action)) {
                 validateVector(*applied, model.fullDimension, "WCAWE higher-order operator");
@@ -200,131 +211,164 @@ WcaweBuildResult PolynomialWcaweRecurrence::buildWithProduct(
     const PolynomialWcaweModel& model,
     const WcaweProductSolveFunction& solveAtExpansion,
     const WcaweBuildOptions& options) {
-    validateInputs(model, solveAtExpansion, options);
+    if (!solveAtExpansion) throw std::invalid_argument("PolynomialWcaweRecurrence: incomplete polynomial model");
+    auto results = WcaweGroup::build({model}, options, [&](const auto&, const auto& rhs) {
+        std::vector<WcaweSolvedCandidate> solved;
+        solved.push_back(solveAtExpansion(rhs.front()));
+        return solved;
+    });
+    return std::move(results.front());
+}
 
-    WcaweBuildResult result;
-    result.requestedOrder = options.requestedOrder;
-    result.steps.reserve(static_cast<std::size_t>(options.requestedOrder));
-    result.minUpperDiagonalAbs = std::numeric_limits<double>::infinity();
+std::vector<WcaweBuildResult> WcaweGroup::build(const Models& models,
+                                                const WcaweBuildOptions& options,
+                                                const Solve& solve) {
+    if (models.empty() || !solve) throw std::invalid_argument("WCAWE: missing column or solver");
+    std::vector<WcaweBuildResult> results(models.size());
+    std::vector<WellConditionedBasisBuilder> builders(models.size());
+    std::vector<std::uint64_t> solvesBefore(models.size());
+    for (std::size_t i = 0; i < models.size(); ++i) {
+        validateInputs(models[i], options);
+        auto& result = results[i];
+        result.requestedOrder = options.requestedOrder;
+        result.steps.reserve(static_cast<std::size_t>(options.requestedOrder));
+        result.minUpperDiagonalAbs = std::numeric_limits<double>::infinity();
+        builders[i].reset(options.requestedOrder, options.breakdownTolerance,
+                          options.reorthogonalizationPasses);
+    }
 
-    WellConditionedBasisBuilder builder;
-    builder.reset(options.requestedOrder, options.breakdownTolerance,
-                  options.reorthogonalizationPasses);
-
+    std::vector<std::size_t> active;
+    std::vector<std::vector<Complex>> batch;
     for (int n = 1; n <= options.requestedOrder; ++n) {
-        const std::uint64_t solvesBefore = result.triangularSolveCount;
-        std::vector<Complex> rhs;
-        try {
-            rhs = assembleCorrectedRhs(
-                model, builder.basis(), builder.upperTriangularU(),
-                builder.stride(), n, options.breakdownTolerance,
-                &result.triangularSolveCount);
-        } catch (const UpperTriangularBreakdown& error) {
-            if (n == 1) {
-                throw;
+        active.clear();
+        batch.clear();
+        for (std::size_t i = 0; i < models.size(); ++i) {
+            auto& result = results[i];
+            if (result.terminationReason != WcaweTerminationReason::ReachedRequestedOrder) continue;
+            auto& builder = builders[i];
+            solvesBefore[i] = result.triangularSolveCount;
+            try {
+                batch.push_back(PolynomialWcaweRecurrence::assembleCorrectedRhs(
+                    models[i], builder.basis(), builder.upperTriangularU(),
+                    builder.stride(), n, options.breakdownTolerance,
+                    &result.triangularSolveCount));
+                active.push_back(i);
+            } catch (const UpperTriangularBreakdown& error) {
+                if (n == 1) throw;
+                result.terminationReason = WcaweTerminationReason::NearSingularUpperTriangularFactor;
+                result.terminationMessage = error.what();
             }
-            result.terminationReason =
-                WcaweTerminationReason::NearSingularUpperTriangularFactor;
-            result.terminationMessage = error.what();
-            break;
         }
-
-        WcaweSolvedCandidate solved;
+        if (active.empty()) break;
+        std::vector<WcaweSolvedCandidate> candidates;
         try {
-            solved = solveAtExpansion(rhs);
+            candidates = solve(active, batch);
         } catch (const std::exception& error) {
-            if (n == 1) {
-                throw;
+            // Retain the public single-model failure contract. A shared
+            // solver failure invalidates the batch and cannot be retried.
+            if (n == 1 || models.size() != 1) throw;
+            results.front().terminationReason = WcaweTerminationReason::SolverFailure;
+            results.front().terminationMessage = error.what();
+            break;
+        }
+        if (candidates.size() != active.size()) throw std::runtime_error("WCAWE: wrong number of solutions");
+        for (std::size_t k = 0; k < active.size(); ++k) {
+            const auto i = active[k];
+            const auto& model = models[i].get();
+            auto& result = results[i];
+            auto& builder = builders[i];
+            auto& rhs = batch[k];
+            auto& solved = candidates[k];
+            const auto& candidate = solved.field;
+            if (candidate.size() != model.fullDimension || !isFiniteVector(candidate)) {
+                if (n == 1) {
+                    throw std::runtime_error(
+                        "PolynomialWcaweRecurrence: invalid first solve result");
+                }
+                result.terminationReason = WcaweTerminationReason::NonFiniteValue;
+                result.terminationMessage =
+                    "solver returned a wrong-sized or non-finite candidate";
+                continue;
             }
-            result.terminationReason = WcaweTerminationReason::SolverFailure;
-            result.terminationMessage = error.what();
-            break;
-        }
-        const auto& candidate = solved.field;
-        if (candidate.size() != model.fullDimension || !isFiniteVector(candidate)) {
-            if (n == 1) {
-                throw std::runtime_error(
-                    "PolynomialWcaweRecurrence: invalid first solve result");
+
+            const double residual = recurrenceResidual(model, candidate, rhs, std::move(solved.checkedProduct));
+            if (!std::isfinite(residual) || residual > options.recurrenceTolerance) {
+                result.terminationReason = WcaweTerminationReason::ToleranceExceeded;
+                result.terminationMessage = "Relative recurrence residual exceeds tolerance at order " + std::to_string(n);
+                continue;
             }
-            result.terminationReason = WcaweTerminationReason::NonFiniteValue;
-            result.terminationMessage =
-                "solver returned a wrong-sized or non-finite candidate";
-            break;
-        }
-
-        const double residual = recurrenceResidual(model, candidate, rhs, std::move(solved.checkedProduct));
-        if (!std::isfinite(residual) || residual > options.recurrenceTolerance) {
-            result.terminationReason = WcaweTerminationReason::ToleranceExceeded;
-            result.terminationMessage = "Relative recurrence residual exceeds tolerance at order " + std::to_string(n);
-            break;
-        }
-        const auto orthogonalizationStarted = std::chrono::steady_clock::now();
-        // Equation (7) has consumed this RHS. Reuse it for the independent
-        // equation (8) check without modifying the original candidate.
-        const WcaweAppendResult append = builder.appendWithWorkspace(candidate, rhs);
-        result.orthogonalizationSec += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - orthogonalizationStarted).count();
-        if (!append.accepted) {
-            if (n == 1) {
-                throw std::runtime_error(
-                    "PolynomialWcaweRecurrence: first WCAWE candidate broke down");
+            const auto orthogonalizationStarted = std::chrono::steady_clock::now();
+            // Equation (7) has consumed this RHS. Reuse it for the independent
+            // equation (8) check without modifying the original candidate.
+            const WcaweAppendResult append = builder.appendWithWorkspace(candidate, rhs);
+            result.orthogonalizationSec += std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - orthogonalizationStarted).count();
+            if (!append.accepted) {
+                if (n == 1) {
+                    throw std::runtime_error(
+                        "PolynomialWcaweRecurrence: first WCAWE candidate broke down");
+                }
+                result.terminationReason =
+                    append.candidateNormBeforeMgs <= options.breakdownTolerance
+                        ? WcaweTerminationReason::HappyBreakdown
+                        : WcaweTerminationReason::NearSingularUpperTriangularFactor;
+                result.terminationMessage =
+                    "MGS produced a near-zero U diagonal at order " + std::to_string(n);
+                continue;
             }
-            result.terminationReason =
-                append.candidateNormBeforeMgs <= options.breakdownTolerance
-                    ? WcaweTerminationReason::HappyBreakdown
-                    : WcaweTerminationReason::NearSingularUpperTriangularFactor;
-            result.terminationMessage =
-                "MGS produced a near-zero U diagonal at order " + std::to_string(n);
-            break;
-        }
 
-        if (append.orthogonalityError > options.orthogonalityTolerance) {
-            throw std::runtime_error("WCAWE basis orthogonality exceeds tolerance at order " + std::to_string(n));
-        }
-        const double diagonal = append.diagonalAbs;
-        result.minUpperDiagonalAbs = std::min(result.minUpperDiagonalAbs, diagonal);
-        double maxDiagonal = 0.0;
-        for (int index = 0; index < n; ++index) {
-            maxDiagonal = std::max(
-                maxDiagonal,
-                diagonalAbs(builder.upperTriangularU(), builder.stride(), index));
-        }
-        result.upperDiagonalRatio =
-            maxDiagonal / std::max(result.minUpperDiagonalAbs, 1.0e-300);
+            if (append.orthogonalityError > options.orthogonalityTolerance) {
+                throw std::runtime_error("WCAWE basis orthogonality exceeds tolerance at order " + std::to_string(n));
+            }
+            const double diagonal = append.diagonalAbs;
+            result.minUpperDiagonalAbs = std::min(result.minUpperDiagonalAbs, diagonal);
+            double maxDiagonal = 0.0;
+            for (int index = 0; index < n; ++index) {
+                maxDiagonal = std::max(
+                    maxDiagonal,
+                    diagonalAbs(builder.upperTriangularU(), builder.stride(), index));
+            }
+            result.upperDiagonalRatio =
+                maxDiagonal / std::max(result.minUpperDiagonalAbs, 1.0e-300);
 
-        WcaweStepDiagnostics step;
-        step.order = n;
-        step.candidateNormBeforeMgs = append.candidateNormBeforeMgs;
-        step.diagonalAbs = diagonal;
-        step.diagonalRatio = result.upperDiagonalRatio;
-        step.recurrenceResidual = residual;
-        step.basisRelationResidual = append.basisRelationResidual;
-        step.orthogonalityError = append.orthogonalityError;
-        step.reorthogonalizationPasses = append.reorthogonalizationPasses;
-        step.triangularSolveCount =
-            result.triangularSolveCount - solvesBefore;
-        result.steps.push_back(step);
-        result.maxRecurrenceResidual =
-            std::max(result.maxRecurrenceResidual, residual);
-        result.maxBasisRelationResidual =
-            std::max(result.maxBasisRelationResidual, append.basisRelationResidual);
-        result.maxOrthogonalityError =
-            std::max(result.maxOrthogonalityError, append.orthogonalityError);
+            WcaweStepDiagnostics step;
+            step.order = n;
+            step.candidateNormBeforeMgs = append.candidateNormBeforeMgs;
+            step.diagonalAbs = diagonal;
+            step.diagonalRatio = result.upperDiagonalRatio;
+            step.recurrenceResidual = residual;
+            step.basisRelationResidual = append.basisRelationResidual;
+            step.orthogonalityError = append.orthogonalityError;
+            step.reorthogonalizationPasses = append.reorthogonalizationPasses;
+            step.triangularSolveCount =
+                result.triangularSolveCount - solvesBefore[i];
+            result.steps.push_back(step);
+            result.maxRecurrenceResidual =
+                std::max(result.maxRecurrenceResidual, residual);
+            result.maxBasisRelationResidual =
+                std::max(result.maxBasisRelationResidual, append.basisRelationResidual);
+            result.maxOrthogonalityError =
+                std::max(result.maxOrthogonalityError, append.orthogonalityError);
+        }
     }
 
-    result.achievedOrder = builder.dimension();
-    result.upperTriangularU = builder.upperTriangularU();
-    result.basis = builder.takeBasis();
-    if (result.achievedOrder == options.requestedOrder) {
-        result.terminationReason = WcaweTerminationReason::ReachedRequestedOrder;
-        result.terminationMessage.clear();
+    for (std::size_t i = 0; i < models.size(); ++i) {
+        auto& result = results[i];
+        auto& builder = builders[i];
+        result.achievedOrder = builder.dimension();
+        result.upperTriangularU = builder.upperTriangularU();
+        result.basis = builder.takeBasis();
+        if (result.achievedOrder == options.requestedOrder) {
+            result.terminationReason = WcaweTerminationReason::ReachedRequestedOrder;
+            result.terminationMessage.clear();
+        }
+        if (!std::isfinite(result.minUpperDiagonalAbs)) {
+            result.minUpperDiagonalAbs = 0.0;
+        }
+        result.momentMatchingError =
+            std::max(result.maxRecurrenceResidual, result.maxBasisRelationResidual);
     }
-    if (!std::isfinite(result.minUpperDiagonalAbs)) {
-        result.minUpperDiagonalAbs = 0.0;
-    }
-    result.momentMatchingError =
-        std::max(result.maxRecurrenceResidual, result.maxBasisRelationResidual);
-    return result;
+    return results;
 }
 
 }  // namespace fem::fastsweep

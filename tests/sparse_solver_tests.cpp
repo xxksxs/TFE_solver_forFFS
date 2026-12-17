@@ -1,4 +1,6 @@
 #include "bpfem/factory/SparseSolverFactory.hpp"
+#include "bpfem/core/RunProfile.hpp"
+#include "bpfem/linalg/SolveResidual.hpp"
 #include "bpfem/linalg/BiCGStabBackend.hpp"
 #include "bpfem/linalg/FactorizedSolveSession.hpp"
 #include "bpfem/linalg/GmresBackend.hpp"
@@ -7,6 +9,9 @@
 #include "bpfem/linalg/PardisoBackend.hpp"
 #include "bpfem/linalg/PreconIlu0.hpp"
 #include "bpfem/linalg/PreconSchwarz.hpp"
+#ifdef BPFEM_USE_MUMPS
+#include "MumpsWorkspace.hpp"
+#endif
 
 #include <cmath>
 #include <future>
@@ -62,6 +67,92 @@ void requireRejected(Operation operation, const char* message) {
         return;
     }
     throw std::runtime_error(message);
+}
+
+class InexactIdentity final : public ISparseSolver, public IFactorizedSparseSolver {
+public:
+    bool optedIn = true;
+    std::vector<double> scales;
+    std::size_t calls = 0;
+    int factors = 0;
+    const char* name() const override { return "inexact identity"; }
+    void factorize(const SparseMatrix&, const SolverConfig&) override { ++factors; }
+    void clearFactorization() override {}
+    FactorizationStatistics factorizationStatistics() const override { return {}; }
+    bool supportsResidualCorrection() const override { return optedIn; }
+    bool supportsEquivalentBatch() const override { return true; }
+    SolveResult solve(const SparseMatrix&, const Vector&, const SolverConfig&) override {
+        throw std::logic_error("Unexpected unprepared solve");
+    }
+    SolveResult solveFactorized(const Vector& rhs, const SolverConfig&) override {
+        const auto scale = scales.at(calls++);
+        auto x = rhs;
+        for (auto& v : x) v *= scale;
+        return {std::move(x), 1};
+    }
+};
+
+void checkSelectiveRefinement() {
+    SparseMatrix matrix(2);
+    matrix.add(0, 0, 1.);
+    matrix.add(1, 1, 1.);
+    InexactIdentity backend;
+    FactorizedSolveSession session(backend, matrix, {1, 1.e-10});
+    const Vector first{{1., -2.}, 3.}, second{0., {2., -1.}};
+    backend.scales = {1., .5, .5, 1.};
+    RunProfile profile;
+    {
+        const ProfileScope scope(profile);
+        auto batch = session.solveBatchWithProducts(matrix, {first, second});
+        require(session.refineResidual(first, batch[0]) == 0 && backend.calls == 2 &&
+                profile.sparseMultiply.calls == 2, "A good solution was refined or multiplied twice");
+        require(session.refineResidual(second, batch[1]) == 2 && backend.calls == 4 &&
+                profile.sparseMultiply.calls == 4 && backend.factors == 1,
+                "Only the inaccurate RHS should reuse the original factors for correction");
+        require(batch[1].solution.status == SolveStatus::Converged &&
+                batch[1].solution.field == second && batch[1].product == second &&
+                batch[1].solution.residual == 0., "Corrected field or A*x was stale");
+    }
+    auto run = [&](std::vector<double> scales, int steps, SolveStatus status) {
+        backend.calls = 0;
+        backend.scales = std::move(scales);
+        auto checked = session.solveWithProduct(matrix, first);
+        require(session.refineResidual(first, checked) == steps && checked.solution.status == status &&
+                backend.calls == backend.scales.size(), "Bad refinement stop or residual status");
+    };
+    run({.25, 1.}, 1, SolveStatus::Converged);
+    run({.5, .5, .5}, 2, SolveStatus::ResidualTooLarge);
+    run({std::numeric_limits<double>::infinity()}, 0, SolveStatus::NonFinite);
+    run({.5, std::numeric_limits<double>::quiet_NaN()}, 1, SolveStatus::NonFinite);
+    backend.optedIn = false;
+    run({.5}, 0, SolveStatus::ResidualTooLarge);
+}
+
+void checkRunProfileIsolation() {
+    SparseMatrix matrix(1);
+    matrix.add(0, 0, 2.);
+    RunProfile outer, inner;
+    {
+        const ProfileScope scope(outer);
+        Vector x{1.};
+        matrix.multiply(x, x);
+        require(outer.sparseMultiply.calls == 1, "Aliased multiply must record exactly one SpMV");
+        requireRejected<std::runtime_error>([&] {
+            const ProfileScope nested(inner);
+            SolveResult result;
+            result.field = {1.};
+            checkResidual(matrix, x, 1.e-10, result);
+            throw std::runtime_error("Exit nested profile");
+        }, "Missing nested exit");
+        matrix.multiply(x);
+        require(inner.linearResidual.calls == 1 && inner.sparseMultiply.calls == 1
+                && inner.linearResidual.seconds >= inner.sparseMultiply.seconds,
+                "Linear residual must include its unique SpMV");
+        require(outer.sparseMultiply.calls == 2 && outer.linearResidual.calls == 0,
+                "Nested run counters leaked into the caller or scope was not restored");
+    }
+    matrix.multiply({1.});
+    require(outer.sparseMultiply.calls == 2, "Run profile remained bound after scope exit");
 }
 
 void checkFixedPattern() {
@@ -120,7 +211,45 @@ void checkReusableProduct(const SparseMatrix& matrix) {
     requireRejected<std::runtime_error>([&] { matrix.multiply(Vector(2), out); }, "Short SpMV input accepted");
 }
 
+void checkMixedUpperRows() {
+    SparseMatrix fixed(SparseMatrix::createPattern(7, {{1, 3, 4}, {}, {2, 4}, {3, 5}, {5}, {}, {}}));
+    SparseMatrix dynamic(7);
+    const Vector x{{1., 1.}, 2., {0., 1.}, {1., -1.}, -2., {3., 1.}, 5.};
+    const Vector expectedY{{6., -6.}, {5., -1.}, {-6., -2.}, {-3., 5.}, {5., -4.}, {-1., 9.}, 0.};
+    for (auto* a : {&fixed, &dynamic}) {
+        a->add(1, 0, {2., -3.});
+        a->add(0, 3, {1., 1.});
+        a->add(0, 4, 0.);
+        a->add(2, 2, {0., -2.});
+        a->add(2, 4, {4., 1.});
+        a->add(3, 3, 2.);
+        a->add(3, 5, {-1., 2.});
+        a->add(4, 5, {1., -3.});
+        Vector out(10, 9.);
+        a->multiply(x, out);
+        require(out == expectedY, "Missing diagonal, empty row, or symmetric scatter changed complex SpMV");
+        auto alias = x;
+        a->multiply(alias, alias);
+        require(alias == expectedY, "In-place mixed-row SpMV corrupted a later input");
+        auto nonfinite = x;
+        nonfinite[4] = std::numeric_limits<double>::quiet_NaN();
+        require(std::isnan(a->multiply(nonfinite)[0].real()) == (a == &fixed),
+                "Fixed explicit zero or compressed dynamic zero changed semantics");
+        a->add(4, 0, 1.);
+        auto updated = expectedY;
+        updated[0] += x[4];
+        updated[4] += x[0];
+        require(a->multiply(x) == updated, "SpMV retained stale values after reassembly");
+    }
+    SparseMatrix cancellation(4);
+    cancellation.add(0, 2, 1.e16);
+    cancellation.add(2, 2, -1.e16);
+    cancellation.add(2, 3, 1.);
+    require(cancellation.multiply(Vector(4, 1.))[2] == 1., "SpMV reassociated lower, diagonal and upper terms");
+}
+
 void checkProducts() {
+    checkMixedUpperRows();
     SparseMatrix fixed(SparseMatrix::createPattern(3, {{0, 1}, {1}, {2}})), dynamic(3);
     for (auto* matrix : {&fixed, &dynamic}) {
         matrix->add(0, 0, 6.);
@@ -174,6 +303,161 @@ void checkSessionIsolation(ISparseSolver& solver, const SparseMatrix& matrix) {
     FactorizedSolveSession second(solver, next, strict);
     check(second.solve(next.multiply(expected)), expected);
 }
+
+template<class Backend>
+void checkBatchProducts(Backend& solver, const SparseMatrix& matrix) {
+    const auto before = solver.factorizationStatistics();
+    FactorizedSolveSession session(solver, matrix, strict);
+    const auto first = matrix.multiply(expected);
+    const auto second = matrix.multiply(otherExpected);
+    auto small = first;
+    for (auto& entry : small) entry *= 1e-52;
+    auto other = matrix;
+    requireRejected<std::invalid_argument>([&] { session.solveBatchWithProducts(other, {first, second}); },
+                                            "Products requested for a different matrix");
+    requireRejected<std::invalid_argument>([&] { session.solveBatchWithProducts(matrix, {first, Vector(1), second}); },
+                                            "A malformed tail was partially solved");
+    require(session.solveBatchWithProducts(matrix, {}).empty(), "Empty product batch generated results");
+    RunProfile profile;
+    const ProfileScope scope(profile);
+    auto columns = session.solveBatchWithProducts(matrix, {second, Vector(4), first, small});
+    require(columns.size() == 4 && profile.sparseMultiply.calls == 4 && profile.linearResidual.calls == 4,
+            "Batch products need one residual and one matrix application per column");
+    for (const auto& column : columns) {
+        require(column.product == matrix.multiply(column.solution.field), "Batch returned a stale product");
+    }
+    check(columns[0].solution, otherExpected);
+    check(columns[1].solution, Vector(4));
+    check(columns[2].solution, expected);
+    for (auto& entry : columns[3].solution.field) entry /= 1e-52;
+    check(columns[3].solution, expected);
+    const auto after = solver.factorizationStatistics();
+    require(after.factorizedRhsSolveCount == before.factorizedRhsSolveCount + 4 &&
+            after.factorizedSolveCallCount == before.factorizedSolveCallCount +
+                (session.supportsCheckedBatch() ? 1 : 4), "Batch reused a wrong solve policy");
+}
+
+#ifdef BPFEM_USE_MKL
+void checkPardisoStorage() {
+    constexpr int n = 16;
+    SparseMatrix matrix(n);
+    Vector field(n);
+    for (int i = 0; i < n; ++i) {
+        matrix.add(i, i, {4. + i, -.25});
+        if (i) matrix.add(i - 1, i, {.5, .75});
+        field[i] = {.25 * i, .5 - i};
+    }
+    PardisoBackend backend;
+    const auto original = matrix.values();
+    const Vector rhs = matrix.multiply(field);
+    {
+        auto temporary = matrix;
+        backend.factorize(temporary);
+        require(temporary.values() == original, "PARDISO modified the input matrix");
+        temporary.add(0, 0, 100.);
+    }
+    auto first = backend.solveFactorized(rhs);
+    const std::vector<Vector> block{rhs, Vector(n), rhs, Vector(n)};
+    auto batch = backend.solveFactorizedBatch(block);
+    require(block == std::vector<Vector>{rhs, Vector(n), rhs, Vector(n)} && rhs == matrix.multiply(field),
+            "PARDISO modified input right hand sides");
+    for (int i = 0; i < 2; ++i) {
+        auto single = backend.solveFactorized(rhs);
+        checkResidual(matrix, rhs, strict.tolerance, single);
+        check(single, field);
+    }
+    auto next = matrix;
+    next.add(0, 0, {-2., .5});
+    backend.factorize(next);
+    const auto nextRhs = next.multiply(field);
+    auto second = backend.solveFactorized(nextRhs);
+    backend.clearFactorization();
+    checkResidual(next, nextRhs, strict.tolerance, second);
+    check(second, field);
+    checkResidual(matrix, rhs, strict.tolerance, first);
+    check(first, field);
+    for (std::size_t i = 0; i < block.size(); ++i) {
+        checkResidual(matrix, block[i], strict.tolerance, batch.at(i));
+        check(batch.at(i), i % 2 ? Vector(n) : field);
+    }
+    const auto stats = backend.factorizationStatistics();
+    require(stats.symbolicAnalysisCount == 1 && stats.numericFactorizationCount == 2 &&
+            stats.factorizedRhsSolveCount == 8 && stats.factorizedSolveCallCount == 5 &&
+            stats.batchRhsMax == 4, "PARDISO lost analysis reuse or counted storage operations");
+}
+
+void checkTinyPardisoThreads() {
+    // Repeated factorization/release of tiny dense complex systems exposed
+    // a heap failure even without a solve on threaded oneMKL 2025.3.
+    const int saved = mkl_set_num_threads_local(2);
+    const int budget = mkl_domain_get_max_threads(MKL_DOMAIN_PARDISO);
+    for (int n : {1, 2, 4, 8, 9}) {
+        SparseMatrix matrix(n);
+        for (int i = 0; i < n; ++i) {
+            matrix.add(i, i, i % 2 ? std::complex<double>(-4., .3) : std::complex<double>(5., 1.));
+            for (int j = i + 1; j < n; ++j) matrix.add(i, j, {1., 2.});
+        }
+        PardisoBackend backend;
+        for (int repeat = 0; repeat < 8; ++repeat) {
+            backend.factorize(matrix);
+            require(mkl_domain_get_max_threads(MKL_DOMAIN_PARDISO) == budget, "PARDISO changed caller's thread budget");
+            if (repeat == 0) {
+                if (n <= 8) require(!backend.supportsCheckedBatch(), "Tiny system accepted refined batches");
+#if defined(_WIN64) && defined(MKL_ILP64)
+                MKLVersion version{};
+                mkl_get_version(&version);
+                if (n == 9 && budget == 2 && version.MajorVersion == 2025 &&
+                    version.MinorVersion == 0 && version.UpdateVersion == 3) {
+                    require(backend.supportsCheckedBatch(), "Larger system retained tiny-system restrictions");
+                }
+#endif
+                const Vector ones(n, 1.);
+                const auto solved = backend.solveFactorized(matrix.multiply(ones));
+                for (const auto& x : solved.field) require(std::abs(x - 1.) < 1.e-10, "Tiny solve changed solution");
+            }
+            backend.clearFactorization();
+            require(mkl_domain_get_max_threads(MKL_DOMAIN_PARDISO) == budget, "Release leaked local thread policy");
+        }
+    }
+    mkl_set_num_threads_local(saved);
+}
+
+void checkPardisoRefinement() {
+    // Suppressing refinement on this scaled 2x2 block causes a large original-system
+    // residual on oneMKL 2025.3. Pad it with independent diagonal unknowns.
+    SparseMatrix matrix(16);
+    matrix.add(0, 0, 1.0000000000000001e-20);
+    matrix.add(0, 1, 3.e-11);
+    for (int i = 1; i < 16; ++i) matrix.add(i, i, -1.);
+    PardisoBackend backend;
+    require(!backend.supportsCheckedBatch(), "Unprepared PARDISO advertised batch products");
+    {
+        FactorizedSolveSession session(backend, matrix, strict);
+        require(!session.supportsEquivalentBatch(), "Direct batch behavior changed");
+        Vector first(16), second(16);
+        first[0] = second[1] = 1.;
+        const auto reference = session.solve(first);
+        const auto columns = session.solveBatchWithProducts(matrix, {first, second});
+        require(columns.size() == 2 && columns[0].solution.status == reference.status &&
+                columns[0].solution.residual <= std::max(reference.residual, strict.tolerance),
+                "Checked PARDISO batch lost iterative refinement");
+        require(session.solve(first).status == reference.status, "Batch changed subsequent single RHS policy");
+    }
+    backend.clearFactorization();
+    require(!backend.supportsCheckedBatch(), "Cleared PARDISO advertised batch products");
+    SparseMatrix tiny(2);
+    tiny.add(0, 0, 1.);
+    tiny.add(1, 1, 1.);
+    FactorizedSolveSession session(backend, tiny, strict);
+    require(!session.supportsCheckedBatch(), "Tiny PARDISO system accepted checked batches");
+    const auto before = backend.factorizationStatistics();
+    const auto fallback = session.solveBatchWithProducts(tiny, {{1., 0.}, {0., 1.}});
+    check(fallback.at(0).solution, {1., 0.});
+    check(fallback.at(1).solution, {0., 1.});
+    require(backend.factorizationStatistics().factorizedSolveCallCount == before.factorizedSolveCallCount + 2,
+            "Tiny PARDISO system combined separate solves");
+}
+#endif
 
 template<class Backend>
 void checkPreparedBatch(Backend& solver, const SparseMatrix& matrix, bool equivalent) {
@@ -372,6 +656,8 @@ void testIteration(const SparseMatrix& matrix) {
 
 int main() {
     try {
+        checkRunProfileIsolation();
+        checkSelectiveRefinement();
         checkFixedPattern();
         checkFixedSlots();
         checkProducts();
@@ -386,6 +672,10 @@ int main() {
 #ifdef BPFEM_USE_MKL
         PardisoBackend pardiso;
         checkPreparedBatch(pardiso, matrix, false);
+        checkTinyPardisoThreads();
+        checkPardisoStorage();
+        checkPardisoRefinement();
+        checkBatchProducts(pardiso, matrix);
         checkSessionIsolation(pardiso, matrix);
         checkConcurrentSessionIsolation(pardiso, matrix);
         const IterativeOperator sparseBlas(matrix, true);
@@ -401,9 +691,12 @@ int main() {
         check(solver.solve(matrix, rhs, strict), expected);
 #endif
 #ifdef BPFEM_USE_MUMPS
+        checkMumpsWorkspace();
         for (const auto mode : {MumpsMode::InCore, MumpsMode::BlockLowRank, MumpsMode::OutOfCore}) {
             MumpsBackend mumps(mode, 1e-12);
+            require(mumps.supportsResidualCorrection(), "MUMPS must allow checked RHS correction");
             checkPreparedBatch(mumps, matrix, true);
+            checkBatchProducts(mumps, matrix);
             checkSessionIsolation(mumps, matrix);
             const auto factorizationsBefore = mumps.factorizationStatistics().numericFactorizationCount;
             FactorizedSolveSession session(mumps, matrix, strict);

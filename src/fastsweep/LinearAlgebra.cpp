@@ -85,11 +85,15 @@ double orthogonalityError(const std::vector<std::vector<Complex>>& basis) {
     return err;
 }
 
-// 用带部分主元的稠密 LU 解小型复线性系统，供 ROM 和 Padé 小系统使用。
-bool denseSolve(std::vector<Complex>& a,
-                std::vector<Complex>& rhs,
-                int n,
-                double* pivotRatio) {
+namespace {
+
+// Eliminate every RHS with the same partial pivots and multipliers.
+bool solveColumns(std::vector<Complex>& a, std::vector<Complex>* columns,
+                  std::size_t count, int n, double* pivotRatio) {
+    if (n <= 0 || count == 0 || a.size() != static_cast<std::size_t>(n) * n) return false;
+    for (std::size_t j = 0; j < count; ++j) {
+        if (columns[j].size() != static_cast<std::size_t>(n)) return false;
+    }
     double minPivot = std::numeric_limits<double>::infinity();
     double maxPivot = 0.0;
 
@@ -112,8 +116,9 @@ bool denseSolve(std::vector<Complex>& a,
             for (int c = 0; c < n; ++c) {
                 std::swap(a[idx(k, c, n)], a[idx(pivotRow, c, n)]);
             }
-            std::swap(rhs[static_cast<std::size_t>(k)],
-                      rhs[static_cast<std::size_t>(pivotRow)]);
+            for (std::size_t j = 0; j < count; ++j) {
+                std::swap(columns[j][k], columns[j][pivotRow]);
+            }
         }
 
         const Complex pivot = a[idx(k, k, n)];
@@ -123,26 +128,42 @@ bool denseSolve(std::vector<Complex>& a,
             for (int c = k + 1; c < n; ++c) {
                 a[idx(r, c, n)] -= factor * a[idx(k, c, n)];
             }
-            rhs[static_cast<std::size_t>(r)] -= factor * rhs[static_cast<std::size_t>(k)];
+            for (std::size_t j = 0; j < count; ++j) {
+                columns[j][r] -= factor * columns[j][k];
+            }
         }
     }
 
-    for (int r = n - 1; r >= 0; --r) {
-        Complex sum = rhs[static_cast<std::size_t>(r)];
-        for (int c = r + 1; c < n; ++c) {
-            sum -= a[idx(r, c, n)] * rhs[static_cast<std::size_t>(c)];
+    for (std::size_t j = 0; j < count; ++j) {
+        auto& rhs = columns[j];
+        for (int r = n - 1; r >= 0; --r) {
+            Complex sum = rhs[r];
+            for (int c = r + 1; c < n; ++c) {
+                sum -= a[idx(r, c, n)] * rhs[c];
+            }
+            const Complex solution = sum / a[idx(r, r, n)];
+            if (!std::isfinite(solution.real()) || !std::isfinite(solution.imag())) {
+                return false;
+            }
+            rhs[r] = solution;
         }
-        const Complex solution = sum / a[idx(r, r, n)];
-        if (!std::isfinite(solution.real()) || !std::isfinite(solution.imag())) {
-            return false;
-        }
-        rhs[static_cast<std::size_t>(r)] = solution;
     }
 
     if (pivotRatio != nullptr) {
         *pivotRatio = maxPivot / std::max(minPivot, 1.0e-300);
     }
     return true;
+}
+
+}  // namespace
+
+bool denseSolve(std::vector<Complex>& a, std::vector<Complex>& rhs, int n, double* pivotRatio) {
+    return solveColumns(a, &rhs, 1, n, pivotRatio);
+}
+
+bool denseSolveBatch(std::vector<Complex>& a, std::vector<std::vector<Complex>>& rhs,
+                     int n, double* pivotRatio) {
+    return solveColumns(a, rhs.data(), rhs.size(), n, pivotRatio);
 }
 
 }  // namespace fem::fastsweep

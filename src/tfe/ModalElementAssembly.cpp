@@ -1,4 +1,5 @@
 #include "bpfem/tfe/ModalSystem.hpp"
+#include "bpfem/core/RunProfile.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,6 +10,7 @@
 namespace fem::tfe {
 
 void ModalSystem::assembleElements(const ElementAssemblyView& view) {
+    const StageTimer timer(&RunProfile::modalElementAssembly);
     const auto& elements = *view.elements;
     const auto& refs = view.topology.elementDofs();
     const auto size = interiorSize() + modeCount();

@@ -64,6 +64,7 @@ GAWE 使用单展开点的 MGAWE 工程路径，在归一化波数平方坐标�
   --wcawe-check-moments 用同一 A₀ 分解额外回代独立的传统矩，并检验其到基的相对投影残差。
   此选项会增加回代次数和内存。full_moment_projection_error 是该检查值。
   旧 wcawe_moment_matching_error 字段仍表示内部递推及基关系误差。
+  [高阶端口校正](../../../src/sweep/wcawe/WcawePortCorrection.hpp)在体项系数为零的高阶矩阵作用中仅访问耦合自由度，非零体项仍作用于全空间。校正右端、展开点线性求解与逐频残差分开计时，见[本轮配对验证](../../changes/2026-12-16-wcawe-performance.md)。
 - diagnostics.json 的 max_passivity_error 计算已输出端口功率超出 1 的正值，
   因此适用于只报告部分端口的单入射归一化情形。完整能量守恒需要所有传播端口的数据。
 

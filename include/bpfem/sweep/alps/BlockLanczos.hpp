@@ -23,6 +23,11 @@ struct BlockLanczosOptions {
 struct BlockLanczosResult {
     AlpsBlock basis;
     std::vector<double> frequenciesHz, residuals;
+    int initialBlockWidth = 0;
+    // Columns retained per attempted block solve, before Euclidean QR or
+    // optional Ritz selection. A trailing zero marks an invariant subspace
+    // and does not add to the count of successful expansion steps.
+    std::vector<int> retainedBlockWidths;
     int steps = 0;
     int converged = 0;
     int deflated = 0;

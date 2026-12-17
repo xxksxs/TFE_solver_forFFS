@@ -1,6 +1,8 @@
 #include "bpfem/fem/EdgeTopology.hpp"
+#include "bpfem/core/RunProfile.hpp"
 
 #include "bpfem/core/Math.hpp"
+#include "bpfem/core/MeshValidation.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -8,6 +10,7 @@
 namespace fem {
 
 EdgeTopology::EdgeTopology(const Mesh& mesh, int basisOrder) : mesh_(mesh), basisOrder_(basisOrder) {
+    const StageTimer timer(&RunProfile::edgeTopology);
     if (basisOrder_ < 0 || basisOrder_ > 1) {
         throw std::runtime_error("Unsupported basis order: " + std::to_string(basisOrder_));
     }
@@ -25,10 +28,18 @@ EdgeTopology::EdgeTopology(const Mesh& mesh, int basisOrder) : mesh_(mesh), basi
         }
         elementDofs_.push_back(std::move(refs));
     }
+    // First order already has an index of all tetrahedral faces.
+    const auto missing = basisOrder_ == 0
+        ? unsupportedTraces(mesh_, [](const Tetrahedron&) { return true; })
+        : std::unordered_set<TriangleKey, TriangleKeyHash>{};
     for (const auto& tri : mesh_.surfaceTriangles) {
         const auto fit = mesh_.facets.find(tri.facetId);
         if (fit == mesh_.facets.end()) {
             continue;
+        }
+        if (missing.count(triangleKey(tri.vertexIds))) {
+            throw std::runtime_error("Surface triangle " + std::to_string(tri.id) + " on face "
+                + std::to_string(fit->second.faceId) + " has no adjacent volume cell");
         }
         addFaceTraceDofs(fit->second.faceId, tri.vertexIds);
     }
@@ -125,20 +136,22 @@ void EdgeTopology::addFaceTraceDofs(int faceId, const std::array<int, 3>& vertex
     addFaceEdge(faceId, vertexIds[1], vertexIds[2]);
     addFaceEdge(faceId, vertexIds[2], vertexIds[0]);
     if (basisOrder_ >= 1) {
-        const int faceIndex = addFace(vertexIds[0], vertexIds[1], vertexIds[2]);
-        const FaceInfo& face = faces_[static_cast<std::size_t>(faceIndex)];
-        faceDofs_[faceId].insert(face.firstDofs[0]);
-        faceDofs_[faceId].insert(face.firstDofs[1]);
+        const auto dofs = faceFirstDofsForNodes(vertexIds[0], vertexIds[1], vertexIds[2]);
+        if (dofs[0] < 0) {
+            throw std::runtime_error("Surface face " + std::to_string(faceId) + " has no adjacent volume cell");
+        }
+        faceDofs_[faceId].insert(dofs.begin(), dofs.end());
     }
 }
 
 void EdgeTopology::addFaceEdge(int faceId, int aNode, int bNode) {
-    const int edgeIndex = addEdge(aNode, bNode);
-    const EdgeInfo& edge = edges_[static_cast<std::size_t>(edgeIndex)];
-    faceDofs_[faceId].insert(edge.zeroDof);
-    if (basisOrder_ >= 1) {
-        faceDofs_[faceId].insert(edge.firstDof);
+    const auto [zero, first] = edgeDofsForNodes(aNode, bNode);
+    if (zero < 0) {
+        throw std::runtime_error("Surface face " + std::to_string(faceId) + " has no volume edge "
+                                 + std::to_string(aNode) + "-" + std::to_string(bNode));
     }
+    faceDofs_[faceId].insert(zero);
+    if (first >= 0) faceDofs_[faceId].insert(first);
 }
 
 int EdgeTopology::addEdge(int aNode, int bNode) {

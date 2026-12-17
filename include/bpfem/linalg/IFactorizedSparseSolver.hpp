@@ -41,6 +41,20 @@ public:
     // policy. Explicit batch callers retain their existing contract.
     virtual bool supportsEquivalentBatch() const { return false; }
 
+    // Allow a caller to refine a checked solution with the same factors.
+    // This is independent of the backend's internal refinement policy.
+    virtual bool supportsResidualCorrection() const { return false; }
+
+    // A separate opt-in path for callers that check every A*x. Backends with
+    // equivalent ordinary batches can use those without another implementation.
+    virtual bool supportsCheckedBatch() const { return supportsEquivalentBatch(); }
+
+    virtual std::vector<SolveResult> solveFactorizedCheckedBatch(
+        const std::vector<std::vector<std::complex<double>>>& rhsList,
+        const SolverConfig& config = {}) {
+        return solveFactorizedBatch(rhsList, config);
+    }
+
     // 批量求解共享同一数值因子的 RHS。默认实现保证旧后端仍可工作，
     // PARDISO 后端会覆盖该函数并用一次 phase=33 完成整批回代。
     virtual std::vector<SolveResult> solveFactorizedBatch(

@@ -1,4 +1,5 @@
 #include "bpfem/sweep/wcawe/UpperTriangularBlockAction.hpp"
+#include "bpfem/core/RunProfile.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -90,6 +91,7 @@ std::vector<Complex> UpperTriangularBlockAction::applyToLastUnitVector(
     int w,
     double singularTolerance,
     std::uint64_t* triangularSolveCount) {
+    const StageTimer timer(&RunProfile::wcaweTriangularAction);
     validateStorage(upper, stride, availableOrder, singularTolerance);
     if (n < 2 || w < 1 || m < w || m > n - 1 || availableOrder < n - 1) {
         throw std::invalid_argument(

@@ -10,13 +10,133 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
 
 namespace fastsweep_tests {
 
+namespace {
+
+void testDenseBatchPivoting() {
+    using fem::fastsweep::denseSolveBatch;
+    using Vector = std::vector<Complex>;
+    const Vector matrix{0., 1., {0., 2.}, 1., 0., 2., 3., 5., 1.};
+    const std::vector<Vector> exact{{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.},
+                                    {{1., -1.}, {2., 3.}, {-4., 2.}}};
+    for (std::size_t width = 1; width <= exact.size(); ++width) {
+        auto a = matrix;
+        std::vector<Vector> rhs(width, Vector(3));
+        for (std::size_t j = 0; j < width; ++j)
+            for (std::size_t i = 0; i < 3; ++i)
+                for (std::size_t k = 0; k < 3; ++k)
+                    rhs[j][i] += matrix[i * 3 + k] * exact[j][k];
+        double ratio = 0.;
+        require(denseSolveBatch(a, rhs, 3, &ratio), "Complex batch solve failed");
+        require(std::isfinite(ratio) && ratio >= 1., "Invalid shared LU pivot ratio");
+        for (std::size_t j = 0; j < width; ++j)
+            for (std::size_t i = 0; i < 3; ++i)
+                requireNear(rhs[j][i], exact[j][i], 1.e-12, "Incorrect pivot or RHS column");
+    }
+    Vector singular{1., 2., 2., 4.};
+    std::vector<Vector> columns{{1., 2.}, {2., 1.}};
+    require(!denseSolveBatch(singular, columns, 2), "Singular batch accepted");
+    Vector a{1., 0., 0., 1.};
+    columns[1].pop_back();
+    require(!denseSolveBatch(a, columns, 2), "Ragged RHS block accepted");
+    columns[1].push_back(std::numeric_limits<double>::infinity());
+    require(!denseSolveBatch(a, columns, 2), "Non-finite second column accepted");
+}
+
+void testSharedGalerkinColumns() {
+    using Model = fem::fastsweep::GalerkinReducedModel;
+    using Vector = std::vector<Complex>;
+    const fem::Mesh mesh;
+    const fem::EdgeTopology topology(mesh, 0);
+    const fem::PortModeSolver modes(mesh, topology);
+    for (int n = 1; n <= 4; ++n) {
+        fem::ProjectDefinition project;
+        fem::FEMAssembler::AffineSystem affine;
+        affine.K = fem::SparseMatrix(n);
+        affine.M = fem::SparseMatrix(n);
+        affine.lossless = true;
+        std::vector<Vector> basis(n, Vector(n)), ports(n, Vector(n));
+        for (int i = 0; i < n; ++i) {
+            const int face = 10 + i;
+            modes.setPrecomputed(face, makePortMode(face, i));
+            // Project drive is intentionally unrelated to the unit incident columns.
+            project.ports.push_back({i + 1, face, 1, i == 0, 7., 60.});
+            affine.K.add(i, i, 5. + i);
+            if (i) affine.K.add(i - 1, i, 2.);
+            affine.M.add(i, i, 0.01);
+            basis[i][i] = i % 2 ? Complex(0., 1.) : Complex(1.);
+            // Virtual ordering is reversed relative to the physical channels.
+            const int port = n - 1 - i;
+            ports[i][port] = 1.;
+            affine.portCoupling.push_back({{port, 1.}});
+            affine.portFaceIds.push_back(10 + port);
+            affine.projectPortIndex.push_back(port);
+            affine.isExcitationMode.push_back(port == 0);
+            affine.portCutoffSquared.push_back(0.);
+        }
+        for (const auto projection : {Model::Projection::Transpose, Model::Projection::Hermitian}) {
+            Model shared;
+            shared.build(project, affine, modes, basis, ports, projection);
+            auto compactAffine = affine;
+            Model compact;
+            compact.build(project, compactAffine, modes, basis, ports, projection);
+            compact.releaseFullOrderStorage();
+            compactAffine.K = fem::SparseMatrix{};
+            compactAffine.M = fem::SparseMatrix{};
+            require(compact.ready() && compact.dimension() == n, "Releasing the basis invalidated the ROM");
+            for (const double f : {1.e9, 1.1e9}) {
+                const auto all = shared.solveReducedBatch(f);
+                const auto reducedOnly = compact.solveReducedBatch(f);
+                require(reducedOnly == all, "Basis release changed the reduced solve");
+                require(all.size() == project.ports.size(), "Missing Galerkin incident column");
+                const double k = 2. * fem::pi * f / fem::c0;
+                const double norm = fem::powerNormalizationFactor(modes.solve(10), f);
+                for (std::size_t j = 0; j < all.size(); ++j) {
+                    Model single;
+                    single.build(project, affine, modes, basis, ports, projection, j);
+                    const auto reference = single.evaluateMatrixColumn(f);
+                    const auto column = shared.matrixColumn(f, j, all[j]);
+                    require(compact.matrixColumn(f, j, reducedOnly[j]) == column,
+                            "Basis release changed S parameters");
+                    const auto field = shared.liftField(all[j]);
+                    const auto image = affine.K.multiply(field);
+                    require(column.size() == all.size(), "Incomplete Galerkin receive channels");
+                    for (std::size_t i = 0; i < all.size(); ++i) {
+                        const double unit = i == j ? 1. : 0.;
+                        requireNear(image[i] + Complex(-0.01 * k * k, k) * field[i],
+                                    Complex(0., 2. * k * norm * unit), 1.e-10, "Incorrect unit RHS");
+                        requireNear(column[i], field[i] / norm - unit, 1.e-12, "Incorrect receive projection");
+                        requireNear(column[i], reference[i], 1.e-12, "Batch differs from single-column solve");
+                    }
+                }
+            }
+            const auto rejects = [](auto operation) {
+                try { operation(); } catch (const std::logic_error&) { return true; }
+                return false;
+            };
+            require(rejects([&] { compact.liftField(Vector(n)); }), "Lift accepted after basis release");
+            require(rejects([&] { compact.reconstructField(1.e9); }), "Reconstruction accepted after basis release");
+            require(rejects([&] { compact.relativeResidual(1.e9); }), "Residual accepted after basis release");
+            require(rejects([&] { compact.basisOrthogonalityError(); }), "Missing basis reported as orthogonal");
+            require(rejects([&] { std::move(compact).releaseBasis(); }), "Released basis could be consumed");
+            compact.build(project, affine, modes, basis, ports, projection);
+            require(compact.liftField(Vector(n, 1.)) == shared.liftField(Vector(n, 1.)),
+                    "Rebuilt model cannot lift full fields");
+        }
+    }
+}
+
+}  // namespace
+
 void testGalerkinReducedModel() {
+    testDenseBatchPivoting();
+    testSharedGalerkinColumns();
     fem::ProjectDefinition project;
     project.ports.push_back({1, 10, 1, true, 1.0, 0.0});
     project.ports.push_back({2, 20, 1, false, 0.0, 0.0});

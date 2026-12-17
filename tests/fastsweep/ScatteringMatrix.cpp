@@ -4,6 +4,7 @@
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/fastsweep/GalerkinReducedModel.hpp"
 #include "bpfem/fastsweep/PolynomialPortMomentBuilder.hpp"
+#include "bpfem/post/FastSweepDiagnostics.hpp"
 #include "bpfem/sweep/AlpsSweep.hpp"
 #include "bpfem/sweep/AweSweep.hpp"
 #include "bpfem/sweep/FullOrderPortSampler.hpp"
@@ -12,12 +13,42 @@
 #include <cstddef>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace fastsweep_tests {
 
+static void testFullMatrixDiagnostics() {
+    fem::fastsweep::FastSweepDiagnostics summary;
+    const Complex i{0., 1.};
+    summary.observeFullMatrix({1.e9, {0., i, i, 0.}}, 2);
+    require(summary.maxReciprocityError == 0. && summary.maxUnitarityError == 0.,
+            "Reciprocal unitary matrix failed complex diagnostics");
+    // Both columns have unit power, but coherent excitation gives gain sqrt(2).
+    const fem::SParameterMatrixPoint aligned{2.e9, {0.8, 0.6 * i, 0.8, 0.6 * i}};
+    summary.observeFullMatrix(aligned, 2);
+    summary.observeFullMatrix({3.e9, {0., -i, i, 0.}}, 2);
+    require(summary.maxReciprocityError == 2. && summary.maxReciprocityErrorHz == 3.e9,
+            "Reciprocity peak should use the transpose, not the adjoint");
+    requireNear(summary.maxUnitarityError.value(), 1., 1.e-12, "Incorrect column Gram matrix");
+    require(summary.maxUnitarityErrorHz == 2.e9, "Unitarity peak frequency was lost");
+#ifdef BPFEM_USE_MKL
+    requireNear(summary.maxSingularValue.value(), std::sqrt(2.), 1.e-12, "Incorrect coherent gain");
+    require(summary.maxSingularValueHz == 2.e9, "Singular value peak frequency was lost");
+#else
+    require(!summary.maxSingularValue && !summary.maxSingularValueHz, "Uncomputed gain must be absent");
+#endif
+    for (const auto n : {0u, 3u}) {
+        bool rejected = false;
+        try { summary.observeFullMatrix(aligned, n); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected, "Invalid matrix dimensions were accepted");
+    }
+}
+
 void testUnitPortExcitationAndMatrixColumn() {
+    testFullMatrixDiagnostics();
     constexpr double frequencyHz = 1.0e9;
     using Builder = fem::fastsweep::PolynomialPortMomentBuilder;
     const auto mesh = makeWavePortTestMesh();

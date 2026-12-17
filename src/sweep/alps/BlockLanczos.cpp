@@ -64,6 +64,7 @@ bool inspectRitz(BlockLanczosResult& out, const AlpsBlock& h, const AlpsMultiply
     }
     std::vector<std::pair<double, double>> pairs;
     AlpsBlock selected;
+    AlpsVector u;
     constexpr double eigenTolerance = 1.e-8;
     for (int j = 0; j < n; ++j) {
         const Complex lambda(eigen[j].real, eigen[j].imag);
@@ -72,7 +73,8 @@ bool inspectRitz(BlockLanczosResult& out, const AlpsBlock& h, const AlpsMultiply
         // complex resonance for the band check, never its magnitude.
         const double f = options.expansionHz * std::sqrt(1. + 2. / lambda).real();
         if (!std::isfinite(f)) throw std::runtime_error("ALPS invalid mapped Ritz frequency");
-        AlpsVector u(out.basis.front().size());
+        // Reuse the Ritz workspace unless the previous vector was retained.
+        u.assign(out.basis.front().size(), Complex{});
         for (int i = 0; i < n; ++i) {
             const auto z = vectors[i*n+j];
             addMultiple(u, Complex(z.real, z.imag), out.basis[i]);
@@ -131,6 +133,7 @@ BlockLanczosResult buildBlockLanczos(const AlpsBlock& ports, const AlpsMultiply&
         throw std::invalid_argument("ALPS invalid block Lanczos options or starts");
     }
     BlockLanczosResult out;
+    out.initialBlockWidth = static_cast<int>(ports.size());
     auto& q = out.basis;
     std::size_t previous = 0;
     AlpsBlock h, rhs;
@@ -147,6 +150,8 @@ BlockLanczosResult buildBlockLanczos(const AlpsBlock& ports, const AlpsMultiply&
             if (x.size() != ports.front().size()) throw std::runtime_error("ALPS bad block solve size");
             if (!appendDirection(x, q, previous, A0, options.dropTolerance)) ++out.deflated;
         }
+        candidates.clear(); // Free any deflated full-order vectors before Ritz analysis.
+        out.retainedBlockWidths.push_back(static_cast<int>(q.size() - first));
         out.orthogonalizationSeconds += std::chrono::duration<double>(Clock::now() - start).count();
         if (q.empty()) throw std::runtime_error("ALPS empty starting block");
         if (q.size() == first) {
@@ -160,8 +165,9 @@ BlockLanczosResult buildBlockLanczos(const AlpsBlock& ports, const AlpsMultiply&
         for (auto& row : h) row.resize(q.size());
         // Q^T A0 Q = I, so H = Q^T A1 Q. Store only the current RHS block.
         for (std::size_t j = first; j < q.size(); ++j) {
-            rhs.push_back(A1(q[j]));
-            for (std::size_t i = 0; i <= j; ++i) h[i][j] = h[j][i] = bilinear(q[i], rhs.back());
+            auto image = A1(q[j]);
+            for (std::size_t i = 0; i <= j; ++i) h[i][j] = h[j][i] = bilinear(q[i], image);
+            if (step < options.maxSteps) rhs.push_back(std::move(image));
         }
         if (options.adaptive || step == options.maxSteps) covered = inspectRitz(out, h, A0, A1, options);
         if (covered && options.adaptive) {

@@ -1,4 +1,5 @@
 #include "bpfem/fem/ElementData.hpp"
+#include "bpfem/core/RunProfile.hpp"
 
 #include "bpfem/core/EnvironmentValue.hpp"
 #include "bpfem/core/Math.hpp"
@@ -110,6 +111,7 @@ BasisValue evaluateBasis(const LocalDofRef& ref, const std::array<double, 4>& la
 ElementData::ElementData(const Mesh& mesh, const ProjectDefinition& project, const EdgeTopology& topology)
     : dof_(static_cast<int>(topology.localDofCount())),
       stride_(topology.localDofCount() * (topology.localDofCount() + 1) / 2) {
+    const StageTimer timer(&RunProfile::elementIntegration);
     const auto& elementDofs = topology.elementDofs();
     const auto count = mesh.tetrahedra.size();
     if (elementDofs.size() != count || count > curlCurlGeo_.max_size() / stride_) {

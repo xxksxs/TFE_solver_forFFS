@@ -3,6 +3,7 @@
 #include "MgawePaper.hpp"
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
+#include "bpfem/fastsweep/detail/VectorOps.hpp"
 #include "bpfem/tfe/ModalSystem.hpp"
 
 #include <algorithm>
@@ -110,7 +111,7 @@ SparseMatrix constantMatrix(const System& system, const Polynomial& local) {
 void lift(const Basis& basis, const Vector& coefficients, Vector& x) {
     x.assign(basis.front().size(), Complex{});
     for (std::size_t j = 0; j < basis.size(); ++j) {
-        for (std::size_t i = 0; i < x.size(); ++i) x[i] += basis[j][i] * coefficients[j];
+        fastsweep::vectors::accumulate<false>(x, coefficients[j], basis[j]);
     }
 }
 
@@ -134,7 +135,7 @@ struct Projection {
         // reduced stiffness column while computing the full mass action.
         system.stiffness().multiply(v, image);
         Vector stiffness(j + 1);
-        for (std::size_t i = 0; i <= j; ++i) stiffness[i] = fastsweep::hdot(basis[i], image);
+        for (std::size_t i = 0; i <= j; ++i) stiffness[i] = fastsweep::vectors::hermitian(basis[i], image);
         system.mass().multiply(v, image);
         trace.emplace_back(law.degree + 1, Vector(system.modeCount()));
         for (const auto& e : law.corrections) {
@@ -144,7 +145,7 @@ struct Projection {
         for (auto& a : reduced) a.emplace_back(j+1);
         for (std::size_t i = 0; i <= j; ++i) {
             const auto kij = stiffness[i];
-            const auto mij = fastsweep::hdot(basis[i], image);
+            const auto mij = fastsweep::vectors::hermitian(basis[i], image);
             Complex signals{}, evanescent{};
             for (std::size_t p = 0; p < system.modeCount(); ++p) {
                 auto& sum = p < system.portCount() ? signals : evanescent;
@@ -224,7 +225,7 @@ void residual(const Projection& projection, const Basis& basis, const SparseMatr
 bool append(Basis& basis, Vector&& x, double scale, double tolerance, double& timer) {
     const auto start = Clock::now();
     scale = std::max(scale, fastsweep::norm2(x));
-    const double norm = fastsweep::modifiedGramSchmidt(x, basis);
+    const double norm = fastsweep::vectors::modifiedGramSchmidt(x, basis);
     if (!std::isfinite(scale) || !std::isfinite(norm)) throw std::runtime_error("Modal MGAWE: nonfinite moment");
     const bool keep = norm > tolerance * scale;
     if (keep) {

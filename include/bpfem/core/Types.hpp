@@ -72,6 +72,8 @@ struct ProjectDefinition {
     std::vector<int> explicitPecFaces;
     std::vector<PerfectHBoundary> perfectHBoundaries;
     bool hasScopedBodyAssignments = false;
+    // Explicit AEDT PEC objects with SolveInside=false, never inferred from a name.
+    std::vector<std::string> excludedPecObjects;
 };
 
 struct BodyInfo {
@@ -88,12 +90,14 @@ struct SurfaceTriangle {
     int id = -1;
     int facetId = -1;
     std::array<int, 3> vertexIds{};
+    bool touchedBackground = false;
 };
 
 struct FacetInfo {
     int id = -1;
     int faceId = -1;
     std::vector<int> surfaceTriangleIds;
+    std::vector<int> additionalFaceIds;
 };
 
 struct Tetrahedron {

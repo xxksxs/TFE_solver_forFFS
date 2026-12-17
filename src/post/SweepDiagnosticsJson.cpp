@@ -129,7 +129,34 @@ void writePadeDiagnostics(std::ostream& output, const PadeDiagnostics& d) {
            << d.padeOutputPivotRatio << ",\n";
 }
 
+void writeWcaweLinearSolves(std::ostream& output, const WcaweDiagnostics& d) {
+    if (d.wcaweLinearSolves.empty()) return;
+    // Count the logical RHS once, including independent moments. The backend
+    // already accounts for each scalar correction in factorized_rhs_solve_count.
+    std::size_t logical = 0, refinements = 0;
+    output << "  \"wcawe_linear_solves\": [";
+    for (const auto& column : d.wcaweLinearSolves) {
+        std::size_t rhsIndex = 0;
+        for (const auto& solve : column.solves) {
+            if (logical != 0) output << ',';
+            ++logical;
+            refinements += solve.refinementSteps;
+            output << "\n    {\"incident_channel\": " << column.incidentChannel
+                   << ", \"rhs_index\": " << ++rhsIndex
+                   << ", \"moment_check\": " << (solve.momentCheck ? "true" : "false")
+                   << ", \"initial_relative_residual\": ";
+            writeOptionalNumber(output, solve.initialResidual);
+            output << ", \"final_relative_residual\": ";
+            writeOptionalNumber(output, solve.finalResidual);
+            output << ", \"refinement_steps\": " << solve.refinementSteps << '}';
+        }
+    }
+    output << "\n  ],\n  \"wcawe_logical_rhs_count\": " << logical
+           << ",\n  \"wcawe_refinement_rhs_count\": " << refinements << ",\n";
+}
+
 void writeWcaweDiagnostics(std::ostream& output, const WcaweDiagnostics& d) {
+    writeWcaweLinearSolves(output, d);
     output << "  \"wcawe_moment_reconstruction_error\": "
            << d.wcaweMomentReconstructionError << ",\n";
     output << "  \"wcawe_recurrence_residual_max\": "
@@ -151,6 +178,27 @@ void writeWcaweDiagnostics(std::ostream& output, const WcaweDiagnostics& d) {
     output << ",\n";
     output << "  \"wcawe_moment_matching_error\": "
            << d.wcaweMomentMatchingError << ",\n";
+}
+
+void writeBlockDiagnostics(std::ostream& output, const FastSweepDiagnostics& d) {
+    output << "  \"initial_block_width\": " << d.initialBlockWidth << ",\n"
+           << "  \"retained_block_widths\": [";
+    for (std::size_t i = 0; i < d.retainedBlockWidths.size(); ++i) {
+        if (i != 0) output << ", ";
+        output << d.retainedBlockWidths[i];
+    }
+    output << "],\n  \"reduced_factorization_count\": " << d.reducedFactorizationCount
+           << ",\n  \"reduced_rhs_solve_count\": " << d.reducedRhsSolveCount << ",\n";
+    const auto writePeak = [&](const char* key, std::optional<double> peak, std::optional<double> hz) {
+        output << "  \"" << key << "\": ";
+        writeOptionalNumber(output, peak);
+        output << ",\n  \"" << key << "_hz\": ";
+        writeOptionalNumber(output, hz);
+        output << ",\n";
+    };
+    writePeak("max_reciprocity_error", d.maxReciprocityError, d.maxReciprocityErrorHz);
+    writePeak("max_unitarity_error", d.maxUnitarityError, d.maxUnitarityErrorHz);
+    writePeak("max_singular_value", d.maxSingularValue, d.maxSingularValueHz);
 }
 
 void writeLanczosDiagnostics(std::ostream& output, const LanczosDiagnostics& d) {
@@ -258,6 +306,7 @@ bool writeDiagnosticsJson(const std::filesystem::path& path,
     writePadeDiagnostics(output, d);
     writeWcaweDiagnostics(output, d);
     writeLanczosDiagnostics(output, d);
+    if (d.initialBlockWidth > 0) writeBlockDiagnostics(output, d);
     if (d.lanczosBlockSteps > 0) {
         output << "  \"lanczos_block_steps\": " << d.lanczosBlockSteps << ",\n";
         output << "  \"converged_ritz_count\": " << d.convergedRitzCount << ",\n";

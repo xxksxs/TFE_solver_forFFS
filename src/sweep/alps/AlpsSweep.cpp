@@ -24,7 +24,14 @@ AlpsSweep::AlpsSweep(const ProjectDefinition& project,
 SweepResult AlpsSweep::run(const std::vector<double>& frequencies, const SweepContext& ctx) {
     const auto offlineStarted = std::chrono::steady_clock::now();
     resetModel();
-    if (projected() && (ctx.fullSMatrix || frequencies.empty())) {
+    if (ctx.fullSMatrix) {
+        if (!options_.fullProjection || options_.projectedPade || options_.selectedRitz || options_.adaptiveEigen) {
+            throw std::invalid_argument("ALPS S matrix requires the fixed block model");
+        }
+        return runMatrix(frequencies, ctx);
+    }
+    if (ctx.modalTfe) throw std::invalid_argument("Modal TFE ALPS requires an S matrix");
+    if (projected() && frequencies.empty()) {
         throw std::invalid_argument("ALPS projection requires a nonempty legacy two-port sweep");
     }
     prepareAffineModel();
@@ -107,13 +114,13 @@ void AlpsSweep::resetModel() {
 }
 
 // 装配公共仿射数据，并找出用于 S11/S21 的主导虚拟端口。
-void AlpsSweep::prepareAffineModel() {
+void AlpsSweep::prepareAffineModel(bool matrix) {
     if ((options_.fullProjection && options_.projectedPade)
         || ((options_.adaptiveEigen || options_.selectedRitz) && !options_.fullProjection)) {
         throw std::invalid_argument("ALPS incompatible projection and adaptive options");
     }
     numProjectPorts_ = static_cast<int>(project_.ports.size());
-    if (numProjectPorts_ < 2) {
+    if (!matrix && numProjectPorts_ < 2) {
         throw std::runtime_error("AlpsSweep: at least two ports are required for S11/S21");
     }
     affine_ = assembler_.buildAffineSystem();
@@ -125,6 +132,12 @@ void AlpsSweep::prepareAffineModel() {
     if (!affine_.lossless) {
         throw std::runtime_error(
             "AlpsSweep: lossy materials are not supported; use --sweep direct");
+    }
+    if (matrix) {
+        if (numProjectPorts_ != numVirtualPorts_) {
+            throw std::invalid_argument("ALPS numerical S matrix requires one mode per port");
+        }
+        return;
     }
     portVectors_ = fastsweep::PolynomialPortMomentBuilder::buildPortVectors(
         affine_, affine_.K.size());

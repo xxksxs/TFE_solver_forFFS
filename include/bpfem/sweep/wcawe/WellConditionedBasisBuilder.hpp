@@ -52,7 +52,7 @@ public:
     int stride() const { return requestedOrder_; }
 
 private:
-    friend class PolynomialWcaweRecurrence;
+    friend class WcaweGroup;
     WcaweAppendResult appendWithWorkspace(const std::vector<Complex>& candidate,
                                           std::vector<Complex>& reconstructed);
 

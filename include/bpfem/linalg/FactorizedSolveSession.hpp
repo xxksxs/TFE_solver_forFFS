@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace fem::linalg {
@@ -106,6 +107,76 @@ public:
     bool reusesFactorization() const { return factorized_ != nullptr; }
     bool supportsEquivalentBatch() const {
         return factorized_ && factorized_->supportsEquivalentBatch();
+    }
+
+    bool supportsCheckedBatch() const {
+        return computeResidual_ && factorized_ && factorized_->supportsCheckedBatch();
+    }
+
+    bool supportsResidualCorrection() const {
+        return computeResidual_ && factorized_ && factorized_->supportsResidualCorrection();
+    }
+
+    // Explicit opt-in for checked callers. Reuse the initial A*x as scratch
+    // for b-A*x. Each correction is checked against the ORIGINAL equation,
+    // and the replacement A*x can be used by the moment recurrence.
+    int refineResidual(const std::vector<std::complex<double>>& rhs, CheckedSolve& checked) {
+        auto& result = checked.solution;
+        if (result.status != SolveStatus::ResidualTooLarge || !supportsResidualCorrection()) return 0;
+        if (rhs.size() != matrix_.size() || result.field.size() != rhs.size()
+            || checked.product.size() != rhs.size()) {
+            throw std::invalid_argument("Residual correction needs a complete checked product");
+        }
+        int steps = 0;
+        while (result.status == SolveStatus::ResidualTooLarge && steps < 2) {
+            for (std::size_t i = 0; i < rhs.size(); ++i) {
+                checked.product[i] = rhs[i] - checked.product[i];
+            }
+            {
+                const auto delta = factorized_->solveFactorized(checked.product, config_);
+                if (delta.status != SolveStatus::Unchecked) requireConverged(delta, solver_.name());
+                if (delta.field.size() != rhs.size()) {
+                    throw std::runtime_error("Wrong residual correction dimension");
+                }
+                for (std::size_t i = 0; i < rhs.size(); ++i) result.field[i] += delta.field[i];
+            }
+            ++steps;
+            ++result.iterations;
+            checked.product = checkResidualWithProduct(matrix_, rhs, config_.tolerance, result);
+        }
+        return steps;
+    }
+
+    // Never route a checked batch through a backend's unrefined batch path.
+    // A backend that already checked a column may not supply its product.
+    std::vector<CheckedSolve> solveBatchWithProducts(
+        const SparseMatrix& expectedMatrix,
+        const std::vector<std::vector<std::complex<double>>>& rhsList) {
+        if (&expectedMatrix != &matrix_) {
+            throw std::invalid_argument("FactorizedSolveSession: products requested for another matrix");
+        }
+        for (const auto& rhs : rhsList) {
+            if (rhs.size() != matrix_.size()) {
+                throw std::invalid_argument("FactorizedSolveSession: incorrect checked RHS size");
+            }
+        }
+        std::vector<CheckedSolve> checked;
+        checked.reserve(rhsList.size());
+        if ((rhsList.size() != 2 && rhsList.size() != 4) || !supportsCheckedBatch()) {
+            for (const auto& rhs : rhsList) {
+                checked.push_back(solveWithProduct(expectedMatrix, rhs));
+            }
+            return checked;
+        }
+        auto solutions = factorized_->solveFactorizedCheckedBatch(rhsList, config_);
+        if (solutions.size() != rhsList.size()) {
+            throw std::runtime_error("FactorizedSolveSession: incorrect checked batch result count");
+        }
+        for (std::size_t i = 0; i < solutions.size(); ++i) {
+            auto product = updateResidual(rhsList[i], solutions[i]);
+            checked.push_back({std::move(solutions[i]), std::move(product)});
+        }
+        return checked;
     }
 
 private:

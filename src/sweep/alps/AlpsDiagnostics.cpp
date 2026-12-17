@@ -9,25 +9,45 @@
 
 namespace fem::sweep {
 
-void AlpsSweep::writeDiagnostics(const std::vector<double>& frequencies, const SweepResult& result,
-                                 const SweepContext& ctx) const {
-    fastsweep::FastSweepDiagnostics diag;
+void AlpsSweep::describeProjection(fastsweep::FastSweepDiagnostics& diag, const SweepContext& ctx) const {
     diag.algorithm = name();
     diag.expansionFrequenciesHz = {expansionFrequencyHz_};
     diag.requestedOrder = options_.order;
     diag.romDimension = romDim_;
     diag.retainedColumns = retainedColumns_;
     diag.deflatedColumns = deflatedColumns_;
-    if (numProjectPorts_ == 2) diag.observeTwoPortPower(result.points);
     diag.model = options_.selectedRitz ? "selected_ritz_full_projection"
         : options_.fullProjection ? "symmetric_block_lanczos_full_projection"
         : options_.projectedPade ? "pade_basis_full_projection" : "bilateral_pade_p1";
     if (projected()) {
+        if (ctx.fullSMatrix) {
+            diag.initialBlockWidth = pencil_.initialBlockWidth;
+            diag.retainedBlockWidths = pencil_.retainedBlockWidths;
+        }
         diag.lanczosBlockSteps = pencil_.steps;
         diag.convergedRitzCount = pencil_.converged;
         diag.ritzFrequenciesHz = pencil_.frequenciesHz;
         diag.ritzResiduals = pencil_.residuals;
         diag.stoppingReason = pencil_.reason;
+    }
+    diag.portLinearizationSec = portLinearizationSec_;
+    diag.lanczosOperatorSec = lanczosOperatorSec_;
+    diag.orthogonalizationSec = orthogonalizationSec_;
+    diag.poleDecompositionSec = poleDecompositionSec_;
+    if (auto* factorized = dynamic_cast<linalg::IFactorizedSparseSolver*>(&ctx.solver)) {
+        const auto stats = factorized->factorizationStatistics();
+        diag.factorizedRhsSolveCount = stats.factorizedRhsSolveCount;
+        diag.factorizedSolveCallCount = stats.factorizedSolveCallCount;
+        diag.batchRhsMax = stats.batchRhsMax;
+    }
+}
+
+void AlpsSweep::writeDiagnostics(const std::vector<double>& frequencies, const SweepResult& result,
+                                 const SweepContext& ctx) const {
+    fastsweep::FastSweepDiagnostics diag;
+    describeProjection(diag, ctx);
+    if (numProjectPorts_ == 2) diag.observeTwoPortPower(result.points);
+    if (projected()) {
         diag.basisOrthogonalityError = projection_.basisOrthogonalityError();
         diag.reducedSolveSucceeded = projection_.lastSolveSucceeded();
     }
@@ -39,16 +59,6 @@ void AlpsSweep::writeDiagnostics(const std::vector<double>& frequencies, const S
         fastsweep::assessTrueResidual(diag, frequencies, *tol);
         if (diag.trueResidualWithinTolerance == false)
             ctx.log.warn("ALPS true residual reporting tolerance was not met. Publishing the computed sweep.");
-    }
-    diag.portLinearizationSec = portLinearizationSec_;
-    diag.lanczosOperatorSec = lanczosOperatorSec_;
-    diag.orthogonalizationSec = orthogonalizationSec_;
-    diag.poleDecompositionSec = poleDecompositionSec_;
-    if (auto* factorized = dynamic_cast<linalg::IFactorizedSparseSolver*>(&ctx.solver)) {
-        const auto stats = factorized->factorizationStatistics();
-        diag.factorizedRhsSolveCount = stats.factorizedRhsSolveCount;
-        diag.factorizedSolveCallCount = stats.factorizedSolveCallCount;
-        diag.batchRhsMax = stats.batchRhsMax;
     }
     for (const auto& local : localModels_) {
         diag.reducedSolveSucceeded = diag.reducedSolveSucceeded

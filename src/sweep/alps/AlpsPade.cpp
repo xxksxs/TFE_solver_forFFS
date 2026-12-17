@@ -20,7 +20,9 @@ using alps::Vector;
 
 // 把完整场向量扩充一个标量状态，用于表示 b(t)=b0+t*b1。
 Vector augmentedField(const Vector& field, Complex scalar) {
-    Vector state = field;
+    Vector state;
+    state.reserve(field.size() + 1);
+    state.insert(state.end(), field.begin(), field.end());
     state.push_back(scalar);
     return state;
 }
@@ -42,12 +44,15 @@ AlpsSweep::LocalPadeModel AlpsSweep::buildLocalModel(
     linalg::FactorizedSolveSession solveSession(
         solver, linearization.matrixAtExpansion, solverConfig);
     alps::snapshot(log, "pade_factorized");
-    const auto expansionSolve = solveSession.solve(linearization.rhs0);
-    linalg::requireConverged(expansionSolve, solver.name());
-    if (expansionSolve.field.size() != static_cast<std::size_t>(fullDim_)) {
-        throw std::runtime_error("AlpsSweep: expansion solve returned the wrong field size");
+    Vector rightStart;
+    {
+        const auto expansionSolve = solveSession.solve(linearization.rhs0);
+        linalg::requireConverged(expansionSolve, solver.name());
+        if (expansionSolve.field.size() != static_cast<std::size_t>(fullDim_)) {
+            throw std::runtime_error("AlpsSweep: expansion solve returned the wrong field size");
+        }
+        rightStart = augmentedField(expansionSolve.field, Complex(1.0, 0.0));
     }
-    const Vector rightStart = augmentedField(expansionSolve.field, Complex(1.0, 0.0));
 
     const auto rightHandSide = [&](const Vector& state) {
         const auto field = alps::fieldPart(state, static_cast<std::size_t>(fullDim_));
@@ -81,6 +86,7 @@ AlpsSweep::LocalPadeModel AlpsSweep::buildLocalModel(
         rhsBatch.push_back(std::move(rightRhs));
         rhsBatch.push_back(std::move(leftRhs));
         auto solved = solveSession.solveBatch(rhsBatch);
+        rhsBatch.clear();
         for (const auto& solution : solved) {
             linalg::requireConverged(solution, solver.name());
         }
@@ -98,27 +104,27 @@ AlpsSweep::LocalPadeModel AlpsSweep::buildLocalModel(
         return result;
     };
 
-    const Vector inputOutput = augmentedField(
-        portVectors_[static_cast<std::size_t>(inputVirtualPort_)], Complex(0.0, 0.0));
-    const Vector transmissionOutput = augmentedField(
-        portVectors_[static_cast<std::size_t>(outputVirtualPort_)], Complex(0.0, 0.0));
     LocalPadeModel local;
     local.expansionFrequencyHz = expansionFrequencyHz;
     local.lambda0 = linearization.lambda0;
     local.lambdaScale = linearization.lambdaScale;
 
     const double operatorBefore = lanczosOperatorSec_;
-    const auto lanczosStarted = std::chrono::steady_clock::now();
-    local.input.buildPaired(rightStart, inputOutput, applyRight, applyPair,
-                            localOrder, options_.dropTolerance, true);
-    alps::snapshot(log, "pade_input");
+    double totalLanczosSec = 0.;
+    const auto buildChannel = [&](fastsweep::LanczosPadeModel& model, int index,
+                                  bool retainBasis, const char* stage) {
+        const auto seed = augmentedField(portVectors_[static_cast<std::size_t>(index)], Complex{});
+        const auto started = std::chrono::steady_clock::now();
+        model.buildPaired(rightStart, seed, applyRight, applyPair,
+                          localOrder, options_.dropTolerance, retainBasis);
+        alps::snapshot(log, stage);
+        totalLanczosSec += std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - started).count();
+    };
+    buildChannel(local.input, inputVirtualPort_, true, "pade_input");
     if (!options_.projectedPade) {
-        local.output.buildPaired(rightStart, transmissionOutput, applyRight, applyPair,
-                                 localOrder, options_.dropTolerance, false);
-        alps::snapshot(log, "pade_output");
+        buildChannel(local.output, outputVirtualPort_, false, "pade_output");
     }
-    const double totalLanczosSec = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - lanczosStarted).count();
     const double poleSec = local.input.poleDecompositionSec()
         + local.output.poleDecompositionSec();
     poleDecompositionSec_ += poleSec;

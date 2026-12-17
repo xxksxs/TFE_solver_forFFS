@@ -1,7 +1,11 @@
 #pragma once
 
+#include "bpfem/core/WcaweBuildResult.hpp"
+
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace fem::fastsweep {
 
@@ -13,6 +17,11 @@ struct PadeDiagnostics {
 };
 
 struct WcaweDiagnostics {
+    struct ColumnSolves {
+        std::size_t incidentChannel; // 1-based S-matrix column, not the AEDT object ID
+        std::vector<WcaweLinearSolve> solves;
+    };
+    std::vector<ColumnSolves> wcaweLinearSolves;
     // 兼容旧结果读取器；WCAWE v2 中该字段等于 basis relation residual。
     double wcaweMomentReconstructionError = 0.0;
     double wcaweRecurrenceResidualMax = 0.0;

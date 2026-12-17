@@ -1,4 +1,5 @@
 #include "bpfem/linalg/SparseMatrix.hpp"
+#include "bpfem/core/RunProfile.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -188,21 +189,36 @@ void SparseMatrix::multiply(const std::vector<std::complex<double>>& x, std::vec
         y = multiply(x);
         return;
     }
+    const StageTimer timer(&RunProfile::sparseMultiply);
     compress();
     const auto& offsets = rowOffsets();
     const auto& columns = columnIndices();
     y.assign(n_, 0.0);
     for (std::size_t r = 0; r < n_; ++r) {
-        const int begin = offsets[r];
+        int k = offsets[r];
         const int end = offsets[r + 1];
-        for (int k = begin; k < end; ++k) {
-            const int c = columns[static_cast<std::size_t>(k)];
-            const auto value = values_[static_cast<std::size_t>(k)];
-            y[r] += value * x[static_cast<std::size_t>(c)];
-            if (c != static_cast<int>(r)) {
-                y[static_cast<std::size_t>(c)] += value * x[r];
-            }
+        if (k == end) continue;
+        const auto xr = x[r];
+        auto yr = y[r];  // Earlier rows already scattered the lower triangle here.
+        if (columns[k] == static_cast<int>(r)) yr += values_[k++] * xr;
+        // The remaining columns are strictly above the diagonal. Load two
+        // independent inputs together, retaining the original summation order.
+        for (; end - k >= 2; k += 2) {
+            const int c0 = columns[k], c1 = columns[k + 1];
+            const auto a0 = values_[k], a1 = values_[k + 1];
+            const auto x0 = x[c0], x1 = x[c1];
+            yr += a0 * x0;
+            yr += a1 * x1;
+            y[c0] += a0 * xr;
+            y[c1] += a1 * xr;
         }
+        if (k < end) {
+            const int c = columns[k];
+            const auto value = values_[k];
+            yr += value * x[c];
+            y[c] += value * xr;
+        }
+        y[r] = yr;
     }
 }
 

@@ -1,6 +1,7 @@
 #include "bpfem/app/Application.hpp"
 #include "../src/app/CommandLine.hpp"
 #include "bpfem/core/EnvironmentValue.hpp"
+#include "bpfem/core/Constants.hpp"
 #include "bpfem/core/RunEnvironment.hpp"
 #include "bpfem/core/RunReport.hpp"
 #include "bpfem/core/SimulationConfig.hpp"
@@ -78,7 +79,10 @@ void checkCommandLine() {
     for (const auto& args : std::vector<std::vector<std::string>>{
              {"--sweep","mgawe","--s-output","legacy","--mgawe-model","paper",
               "--mgawe-matrix-degree","10","--mgawe-rhs-degree","7"},
-             {"--sweep","alps","--alps-model","block","--alps-adaptive","--report-true-residual","0.001"}}) {
+#ifdef BPFEM_USE_MKL
+             {"--sweep","alps","--alps-model","block","--alps-adaptive","--report-true-residual","0.001"},
+#endif
+        }) {
         const auto cfg = parse(args);
         fem::RunReport record;
         fem::fillReportFromEnvironment(record, {}, cfg);
@@ -87,7 +91,8 @@ void checkCommandLine() {
             require(data.at("mgaweModel") == "paper" && data.at("mgaweMatrixDegree") == "10"
                     && data.at("mgaweRhsDegree") == "7", "Missing MGAWE interpolation configuration");
         } else {
-            require(data.at("alpsModel") == "block" && data.at("alpsAdaptive") == "true",
+            require(!cfg.fullSMatrix && !cfg.preferFullSMatrix && data.at("alpsModel") == "block"
+                    && data.at("alpsAdaptive") == "true",
                     "Missing ALPS block configuration");
         }
     }
@@ -101,7 +106,7 @@ void checkCommandLine() {
              {"--sweep","mgawe","--mgawe-model","paper","--s-output","legacy","--mgawe-adaptive"},
              {"--sweep","mgawe","--mgawe-matrix-degree","4"},
              {"--sweep","mgawe","--mgawe-model","paper","--s-output","legacy","--mgawe-rhs-degree","25"},
-             {"--sweep","wcawe","--alps-model","block"}, {"--sweep","alps","--alps-adaptive"},
+             {"--sweep","wcawe","--alps-model","block"}, {"--sweep","alps","--alps-model","pade","--alps-adaptive"},
              {"--sweep","alps","--alps-model","projected","--alps-adaptive"},
              {"--sweep", "awe", "--s-output", "matrix"}, {"--sweep-points", "2.5"},
              {"--field-incident", "0"}, {"--vf-poles", "4"}, {"--tolerance", "nan"}}) {
@@ -121,7 +126,8 @@ void checkCommandLineCompatibility() {
     require(config.mgaweExpansions == std::vector<std::pair<double, int>>{{9e9, 4}, {10e9, 6}}
             && config.portMethod == fem::PortMethod::Numerical && !config.matrixFieldsRequested
             && !config.writeAllFields, "Repeatable MGAWE options or last field flag lost");
-    config = parse({"--alps-krylov-order", "5", "--sweep", "alps", "--port-method", "transfinite"});
+    config = parse({"--alps-krylov-order", "5", "--sweep", "alps", "--alps-model", "pade",
+                    "--port-method", "transfinite"});
     require(config.alpsOrder == 5 && config.portMethod == fem::PortMethod::Transfinite,
             "Legacy ALPS order or port alias changed");
     config = parse({"--wcawe-expansion", "9.5e9", "--require-true-residual", "1e-5",
@@ -150,15 +156,51 @@ void checkCommandLineCompatibility() {
     expectError({"--alps-adaptive", "--sweep-points", "2junk"}, "--sweep-points requires an integer");
     expectError({"--vf-unknown"}, "Unknown VF option");
     expectError({"--vf-diagnostic-hz", "3e9,0"}, "--vf-diagnostic-hz");
+    for (const auto* name : {"direct", "awe", "gawe", "vf"}) {
+        expectError({"--sweep", name, "--report-true-residual", "1e-5"}, "--report-true-residual");
+    }
+    expectError({"--sweep", "alps", "--alps-model", "pade", "--report-true-residual", "0.01"},
+                "--report-true-residual");
 #ifdef BPFEM_USE_MKL
+    const auto block = parse({"--sweep", "alps", "--field-incident", "1", "--report-true-residual", "1e-5"});
+    require(block.alpsModel == "block" && block.alpsOrder == 12 && !block.alpsAdaptive
+            && block.fullSMatrix && !block.preferFullSMatrix && block.matrixFieldsRequested
+            && block.fieldIncidentChannel == 1 && block.reportedTrueResidualTolerance == 1e-5,
+            "ALPS must default to a fixed block matrix without legacy fallback");
+    const auto modal = parse({"--port-method", "tfe", "--tfe-formulation", "modal", "--sweep", "alps"});
+    require(modal.modalTfe && modal.fullSMatrix && modal.tfeModesPerPort == 1, "Missing ALPS modal matrix");
+    const auto retained = parse({"--sweep", "alps", "--alps-model", "block", "--port-method", "tfe",
+                                 "--tfe-formulation", "modal", "--tfe-modes-per-port", "2", "--s-output", "matrix"});
+    require(retained.modalTfe && retained.fullSMatrix && retained.tfeModesPerPort == 2, "Lost ALPS internal mode");
+    for (const auto& args : std::vector<std::vector<std::string>>{
+            {"--sweep", "alps", "--alps-model", "ritz"},
+            {"--sweep", "alps", "--s-output", "legacy"},
+            {"--sweep", "alps", "--alps-adaptive"}}) {
+        const auto old = parse(args);
+        require(!old.fullSMatrix && !old.preferFullSMatrix, "Legacy ALPS must keep first-column output");
+    }
+    expectError({"--sweep", "alps", "--alps-model", "ritz", "--s-output", "matrix"}, "fixed");
+    expectError({"--sweep", "alps", "--alps-adaptive", "--s-output", "matrix"}, "fixed");
+    expectError({"--sweep", "alps", "--port-method", "tfe", "--tfe-formulation", "modal",
+                 "--s-output", "legacy"}, "Modal TFE");
+    expectError({"--sweep", "alps", "--port-method", "tfe", "--tfe-formulation", "modal",
+                 "--alps-model", "projected"}, "Modal TFE");
+    expectError({"--sweep", "alps", "--port-method", "tfe", "--tfe-modes-per-port", "2"}, "one mode");
     config = parse({"--vf-diagnostic-hz", "8e9,9e9", "--vf-diagnostic", "reference", "--sweep", "vf"});
     require(config.vfDiagnosticFrequenciesHz == std::vector<double>{8e9, 9e9}
             && config.fullSMatrix && !config.preferFullSMatrix, "VF diagnostic grid or matrix output lost");
     expectError({"--sweep", "vf", "--vf-sampling", "adaptive-probe", "--vf-samples", "8"},
                 "--vf-solve-budget in place of --vf-samples");
 #else
+    expectError({"--sweep", "alps"}, "oneMKL");
+    expectError({"--sweep", "alps", "--alps-model", "ritz"}, "oneMKL");
     expectError({"--sweep", "vf", "--s-output", "legacy"}, "oneMKL-enabled build");
 #endif
+    for (const auto* model : {"pade", "projected"}) {
+        const auto old = parse({"--sweep", "alps", "--alps-model", model});
+        require(!old.fullSMatrix && !old.preferFullSMatrix, "ALPS single-channel model selected matrix output");
+        expectError({"--sweep", "alps", "--alps-model", model, "--s-output", "matrix"}, "fixed");
+    }
 }
 
 void checkHelpDispatch() {
@@ -192,12 +234,96 @@ void checkEnvironmentRead() {
 
 void checkStrategySelection() {
     for (const std::string name : {"direct", "awe", "gawe", "alps", "mgawe", "wcawe"}) {
-        auto strategy = fem::factory::makeSweepStrategy(parse({"--sweep", name}));
+        std::vector<std::string> args{"--sweep", name};
+#ifndef BPFEM_USE_MKL
+        if (name == "alps") args.insert(args.end(), {"--alps-model", "pade"});
+#endif
+        auto strategy = fem::factory::makeSweepStrategy(parse(args));
         require(strategy->name() == name, "Incorrect strategy selected for " + name);
     }
 }
 
+void checkVolumeAssembly(const std::filesystem::path& fixture) {
+    auto project = fem::AEDTParser{}.parse(fixture / "waveguide.aedt");
+    auto mesh = fem::NGMeshParser{}.parse(fixture / "waveguide.ngmesh");
+    fem::PortFaceResolver::resolve(project, mesh);
+    for (int order : {0, 1}) {
+        fem::EdgeTopology topology(mesh, order);
+        fem::PortModeSolver modes(mesh, topology);
+        fem::FEMAssembler assembler(mesh, project, topology, modes);
+        // Isolate volume terms and PEC. The affine route assembles K and M
+        // separately, while the ordinary path combines them inside each element.
+        const auto affine = assembler.buildAffineSystem();
+        require(!affine.constrainedDofs.empty() && affine.constrainedDofs.size() < topology.edgeCount(),
+                "Guide must contain both constrained and free unknowns");
+        std::vector<std::complex<double>> rhs;
+        for (double frequency : {9.e9, 10.e9}) {
+            const auto matrix = assembler.assemble(frequency, rhs);
+            require(matrix.rowOffsets() == affine.K.rowOffsets() && matrix.columnIndices() == affine.K.columnIndices()
+                    && rhs == std::vector<std::complex<double>>(topology.edgeCount()), "Volume pattern or RHS changed");
+            const double k = 2. * fem::pi * frequency / fem::c0;
+            for (std::size_t row = 0; row < matrix.size(); ++row) {
+                const bool fixed = affine.constrainedDofs.count(static_cast<int>(row)) != 0;
+                for (int p = matrix.rowOffsets()[row]; p < matrix.rowOffsets()[row + 1]; ++p) {
+                    const auto curl = affine.K.values()[p];
+                    const auto mass = k * k * affine.M.values()[p];
+                    const auto expected = fixed ? 1. : curl - mass;
+                    require(std::abs(matrix.values()[p] - expected) <= 1.e-12 * (1. + std::abs(curl) + std::abs(mass)),
+                            "Volume coefficient or PEC diagonal differs from affine assembly");
+                }
+            }
+        }
+        try {
+            (void)assembler.assemble(9.e9, rhs, project.ports.size());
+            throw std::runtime_error("Assembly accepted an out-of-range incident port");
+        } catch (const std::out_of_range&) {}
+    }
+}
+
 #ifdef BPFEM_USE_MKL
+void checkDirectFields(const std::filesystem::path& fixture) {
+    auto project = fem::AEDTParser{}.parse(fixture / "waveguide.aedt");
+    auto mesh = fem::NGMeshParser{}.parse(fixture / "waveguide.ngmesh");
+    for (auto& port : project.ports) port.modes = 1;
+    fem::PortFaceResolver::resolve(project, mesh);
+    fem::EdgeTopology topology(mesh);
+    fem::PortModeSolver modes(mesh, topology);
+    fem::FEMAssembler assembler(mesh, project, topology, modes);
+    assembler.setBoundaryConditions({std::make_shared<fem::bc::WavePortBC>()});
+    fem::ResultExtractor extractor(project, modes);
+    std::ostringstream messages;
+    fem::Logger log(messages);
+    auto solver = fem::factory::makeSparseSolver(parse({"--linear-solver", "direct"}));
+    auto direct = fem::factory::makeSweepStrategy(parse({"--sweep", "direct", "--s-output", "legacy"}));
+    fem::sweep::SweepContext context{{project, assembler, modes, extractor}, *solver, log, {}};
+    const std::vector<double> grid{9.e9, 9.5e9, 10.e9};
+    std::vector<double> emitted;
+    std::vector<std::complex<double>> last;
+    context.onFieldSolved = [&](double f, const auto& field) {
+        require(field.size() == topology.edgeCount() && field != last, "Missing or stale Direct field");
+        emitted.push_back(f);
+        last = field;
+    };
+    const auto result = direct->run(grid, context);
+    require(emitted == grid && result.lastEdgeDofs == last && result.lastFrequencyHz == grid.back(),
+            "Direct dropped or reordered field callbacks, or lost the last field");
+    context.onFieldSolved = {};
+    const auto single = direct->run({grid.back()}, context);
+    require(single.lastEdgeDofs == last, "Direct without callbacks lost its final field");
+    struct Stop {};
+    emitted.clear();
+    context.onFieldSolved = [&](double f, const auto&) {
+        emitted.push_back(f);
+        if (emitted.size() == 2) throw Stop{};
+    };
+    try {
+        (void)direct->run(grid, context);
+        throw std::runtime_error("Direct ignored a field callback failure");
+    } catch (const Stop&) {
+        require(emitted == std::vector<double>{grid[0], grid[1]}, "Direct emitted fields after callback failure");
+    }
+}
+
 std::vector<std::complex<double>> solveGuide(const std::filesystem::path& fixture, double lengthFactor,
                                            fem::sweep::ISweepStrategy& strategy) {
     auto project = fem::AEDTParser{}.parse(fixture / "waveguide.aedt");
@@ -247,7 +373,9 @@ int main(int argc, char** argv) {
         checkEnvironmentRead();
         checkStrategySelection();
         require(argc == 2 && std::filesystem::is_directory(argv[1]), "Missing rectangular guide fixture");
+        checkVolumeAssembly(argv[1]);
 #ifdef BPFEM_USE_MKL
+        checkDirectFields(argv[1]);
         checkModelLifetime(argv[1]);
 #endif
     } catch (const std::exception& error) {

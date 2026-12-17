@@ -25,6 +25,7 @@ public:
         const std::vector<std::vector<std::complex<double>>>& rhsList,
         const SolverConfig& config = {}) override;
     bool supportsEquivalentBatch() const override;
+    bool supportsResidualCorrection() const override { return true; }
     void clearFactorization() override;
     FactorizationStatistics factorizationStatistics() const override { return statistics_; }
     const char* name() const override { return "MUMPS"; }

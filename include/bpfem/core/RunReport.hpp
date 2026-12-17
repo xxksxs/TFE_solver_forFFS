@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bpfem/core/Types.hpp"
+#include "bpfem/core/RunProfile.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -136,6 +137,7 @@ struct RunReport {
     double symbolicAnalysisSec = 0.0;
     double numericFactorizationSec = 0.0;
     double factorizedRhsSolveSec = 0.0;
+    RunProfile profile;
 };
 
 // Populate the report's environment / options sections from a captured

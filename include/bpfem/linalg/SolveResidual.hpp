@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bpfem/linalg/ISparseSolver.hpp"
+#include "bpfem/core/RunProfile.hpp"
 
 #include <cmath>
 #include <sstream>
@@ -67,6 +68,7 @@ inline std::vector<std::complex<double>> checkResidualWithProduct(
     const SparseMatrix& matrix, const std::vector<std::complex<double>>& rhs,
     double tolerance, SolveResult& result,
     SolveStatus failure = SolveStatus::ResidualTooLarge) {
+    const StageTimer timer(&RunProfile::linearResidual);
     if (rhs.size() != matrix.size() || result.field.size() != matrix.size()) {
         throw std::invalid_argument("Linear solve returned incompatible vector dimensions");
     }

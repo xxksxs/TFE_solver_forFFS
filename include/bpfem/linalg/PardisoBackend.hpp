@@ -37,6 +37,11 @@ public:
         const std::vector<std::vector<std::complex<double>>>& rhsList,
         const SolverConfig& config = {}) override;
 
+    bool supportsCheckedBatch() const override;
+    std::vector<SolveResult> solveFactorizedCheckedBatch(
+        const std::vector<std::vector<std::complex<double>>>& rhsList,
+        const SolverConfig& config = {}) override;
+
     void clearFactorization() override;
 
     FactorizationStatistics factorizationStatistics() const override;

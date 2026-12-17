@@ -1,4 +1,5 @@
 #include "bpfem/fem/PortModeSolver.hpp"
+#include "bpfem/core/RunProfile.hpp"
 
 #include "PortBasis.hpp"
 #include "bpfem/core/Math.hpp"
@@ -196,6 +197,7 @@ std::pair<std::vector<double>, Matrix> jacobiEigen(Matrix a) {
 }
 
 std::pair<std::vector<double>, Matrix> generalizedEigen(const Matrix& stiffness, const Matrix& mass) {
+    const StageTimer timer(&RunProfile::portEigensolve);
 #ifdef BPFEM_USE_MKL
     const std::size_t n = stiffness.size();
     std::vector<double> a(n * n, 0.0);

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
@@ -36,12 +37,14 @@ MUMPS_INT toMumpsInt(std::size_t value) {
 struct MumpsBackend::State {
 #ifdef BPFEM_USE_MUMPS
     ZMUMPS_STRUC_C handle{};
-    std::vector<MUMPS_INT> rows;
-    std::vector<MUMPS_INT> columns;
-    std::vector<mumps_double_complex> values;
+    // Keep the original triplets through job -2, including unrefined solves.
+    std::unique_ptr<MUMPS_INT[]> rows;
+    std::unique_ptr<MUMPS_INT[]> columns;
+    std::unique_ptr<mumps_double_complex[]> values;
     // MUMPS overwrites the input RHS. Keep one typed buffer per active
     // factorization and expose it to the handle only during job 3.
-    std::vector<mumps_double_complex> rhsValues;
+    std::unique_ptr<mumps_double_complex[]> rhsValues;
+    std::size_t rhsCapacity = 0;
 
     void run(MUMPS_INT job) {
         handle.job = job;
@@ -119,24 +122,42 @@ void MumpsBackend::factorize(const SparseMatrix& matrix, const SolverConfig&) {
     const auto& offsets = matrix.rowOffsets();
     const auto& columns = matrix.columnIndices();
     const auto& values = matrix.values();
-    mumps.n = toMumpsInt(matrix.size());
+    const auto n = matrix.size();
+    mumps.n = toMumpsInt(n);
+    if (offsets.size() != n + 1 || offsets.front() != 0 ||
+        static_cast<std::size_t>(offsets.back()) != values.size() ||
+        columns.size() != values.size()) {
+        throw std::invalid_argument("MUMPS requires complete upper CSR storage");
+    }
     mumps.nnz = static_cast<MUMPS_INT8>(values.size());
     // Convert the 0-based upper CSR to 1-based lower COO once per factorization.
-    // This is a plain transpose, never a conjugate transpose.
-    state->rows.resize(values.size());
-    state->columns.resize(values.size());
-    state->values.resize(values.size());
-    for (std::size_t row = 0; row < matrix.size(); ++row) {
-        const auto column = toMumpsInt(row + 1);
-        for (int i = offsets[row]; i < offsets[row + 1]; ++i) {
-            state->rows[i] = toMumpsInt(static_cast<std::size_t>(columns[i]) + 1);
+    // Fill every slot before publishing pointers. C++17 new T[n] avoids a
+    // redundant zero-fill of the three trivial arrays, unlike resize().
+    state->rows.reset(new MUMPS_INT[values.size()]);
+    state->columns.reset(new MUMPS_INT[values.size()]);
+    state->values.reset(new mumps_double_complex[values.size()]);
+    for (std::size_t row = 0; row < n; ++row) {
+        const int begin = offsets[row], end = offsets[row + 1];
+        if (end < begin || static_cast<std::size_t>(end) > values.size()) {
+            throw std::invalid_argument("MUMPS invalid CSR row offsets");
+        }
+        const auto column = static_cast<MUMPS_INT>(row + 1);
+        std::size_t minimum = row;
+        for (int i = begin; i < end; ++i) {
+            const auto index = static_cast<std::size_t>(columns[i]);
+            if (index < minimum || index >= n) {
+                throw std::invalid_argument("MUMPS requires strictly increasing upper CSR columns");
+            }
+            minimum = index + 1;
+            state->rows[i] = static_cast<MUMPS_INT>(index + 1);
             state->columns[i] = column;
+            // Complex symmetric transpose, without conjugation.
             state->values[i] = {values[i].real(), values[i].imag()};
         }
     }
-    mumps.irn = state->rows.data();
-    mumps.jcn = state->columns.data();
-    mumps.a = state->values.data();
+    mumps.irn = state->rows.get();
+    mumps.jcn = state->columns.get();
+    mumps.a = state->values.get();
     auto started = Clock::now();
     state->run(1);
     statistics_.symbolicAnalysisSec += elapsedSince(started);
@@ -193,7 +214,8 @@ void MumpsBackend::solveColumns(const std::vector<std::complex<double>>* rhsList
     const auto n = static_cast<std::size_t>(mumps.n);
     const auto nrhs = toMumpsInt(count);
     auto& values = state_->rhsValues;
-    if (count > values.max_size() / n) {
+    constexpr auto maxEntries = std::numeric_limits<std::ptrdiff_t>::max() / sizeof(mumps_double_complex);
+    if (count > maxEntries / n) {
         throw std::overflow_error("MUMPS RHS batch is too large");
     }
     for (std::size_t k = 0; k < count; ++k) {
@@ -201,7 +223,13 @@ void MumpsBackend::solveColumns(const std::vector<std::complex<double>>* rhsList
             throw std::invalid_argument("MUMPS RHS size does not match the matrix");
         }
     }
-    if (values.size() < n * count) values.resize(n * count);
+    const auto required = n * count;
+    if (state_->rhsCapacity < required) {
+        // The previous solution is already owned by SolveResult. Allocate
+        // exactly the requested batch and overwrite the entire active span.
+        values.reset(new mumps_double_complex[required]);
+        state_->rhsCapacity = required;
+    }
     for (std::size_t k = 0; k < count; ++k) {
         for (std::size_t row = 0; row < n; ++row) {
             const auto& value = rhsList[k][row];
@@ -210,7 +238,7 @@ void MumpsBackend::solveColumns(const std::vector<std::complex<double>>* rhsList
     }
     mumps.nrhs = nrhs;
     mumps.lrhs = mumps.n;
-    mumps.rhs = values.data();
+    mumps.rhs = values.get();
     const auto started = Clock::now();
     try {
         state_->run(3);

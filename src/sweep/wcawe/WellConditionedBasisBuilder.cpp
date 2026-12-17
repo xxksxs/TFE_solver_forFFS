@@ -1,4 +1,6 @@
 #include "bpfem/sweep/wcawe/WellConditionedBasisBuilder.hpp"
+#include "bpfem/core/RunProfile.hpp"
+#include "bpfem/fastsweep/detail/VectorOps.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -92,17 +94,17 @@ WcaweAppendResult WellConditionedBasisBuilder::appendWithWorkspace(
     }
 
     std::vector<Complex> work(candidate);
+    if (auto* profile = ProfileScope::current()) {
+        profile->wcaweMgsCandidateCopyBytes += candidate.size() * sizeof(Complex);
+    }
     std::vector<Complex> coefficients(
         static_cast<std::size_t>(oldDim), Complex(0.0, 0.0));
     for (int pass = 0; pass < reorthogonalizationPasses_; ++pass) {
         for (int column = 0; column < oldDim; ++column) {
-            const Complex coefficient =
-                hdot(basis_[static_cast<std::size_t>(column)], work);
+            const auto& v = basis_[static_cast<std::size_t>(column)];
+            const Complex coefficient = vectors::hermitian(v, work);
             coefficients[static_cast<std::size_t>(column)] += coefficient;
-            for (std::size_t row = 0; row < work.size(); ++row) {
-                work[row] -= coefficient
-                    * basis_[static_cast<std::size_t>(column)][row];
-            }
+            vectors::accumulate<true>(work, coefficient, v);
         }
     }
 
@@ -130,9 +132,7 @@ WcaweAppendResult WellConditionedBasisBuilder::appendWithWorkspace(
         const Complex coefficient =
             upperTriangularU_[matrixIndex(column, oldDim, requestedOrder_)];
         const auto& basisVector = basis_[static_cast<std::size_t>(column)];
-        for (std::size_t row = 0; row < reconstructed.size(); ++row) {
-            reconstructed[row] += coefficient * basisVector[row];
-        }
+        vectors::accumulate<false>(reconstructed, coefficient, basisVector);
     }
     for (std::size_t row = 0; row < reconstructed.size(); ++row) {
         reconstructed[row] -= candidate[row];
@@ -144,7 +144,7 @@ WcaweAppendResult WellConditionedBasisBuilder::appendWithWorkspace(
     const auto& newest = basis_.back();
     for (std::size_t i = 0; i < basis_.size(); ++i) {
         const double target = i + 1 == basis_.size() ? 1.0 : 0.0;
-        maxGramError_ = std::max(maxGramError_, std::abs(hdot(basis_[i], newest) - target));
+        maxGramError_ = std::max(maxGramError_, std::abs(vectors::hermitian(basis_[i], newest) - target));
     }
     result.orthogonalityError = maxGramError_;
     result.accepted = true;

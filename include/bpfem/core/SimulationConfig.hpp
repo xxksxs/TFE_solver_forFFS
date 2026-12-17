@@ -90,8 +90,8 @@ struct SweepSettings {
     int maxSweepPoints = 101;
     std::optional<int> sweepPoints;
     SweepStrategy sweepStrategy = SweepStrategy::Direct;
-    int alpsOrder = 12;                     // scalar [q-1/q] Lanczos-Padé order
-    std::string alpsModel = "pade";
+    int alpsOrder = 12;                     // block steps or scalar [q-1/q] Lanczos-Padé order
+    std::string alpsModel = "block";
     bool alpsAdaptive = false;
     double alpsExpansionFrequencyHz = 0.0;  // 0 means "use band center"
     bool aweFieldPade = false;

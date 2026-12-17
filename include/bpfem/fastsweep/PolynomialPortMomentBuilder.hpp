@@ -24,6 +24,7 @@ public:
 
 private:
     friend class PolynomialPortMomentBuilder;
+    friend class WcawePortCorrection;
     std::size_t dimension_;
     std::vector<std::vector<std::pair<int, double>>> ports_;
 };

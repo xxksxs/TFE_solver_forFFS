@@ -1,6 +1,7 @@
 #include "MgaweReduction.hpp"
 
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
+#include "bpfem/fastsweep/detail/VectorOps.hpp"
 #include "bpfem/fastsweep/PolynomialMomentRecurrence.hpp"
 
 #include <chrono>
@@ -18,7 +19,7 @@ void appendMoment(Vector&& moment, std::vector<Vector>& basis, double dropTolera
     if (pre == 0.0) return;
     // Use the fraction outside the current space, independent of Taylor scale.
     for (auto& value : moment) value /= pre;
-    const double post = fastsweep::modifiedGramSchmidt(moment, basis);
+    const double post = fastsweep::vectors::modifiedGramSchmidt(moment, basis);
     if (post <= dropTolerance) return;
     for (auto& value : moment) value /= post;
     basis.push_back(std::move(moment));

@@ -43,6 +43,7 @@ void configurePardisoOutOfCore(const std::filesystem::path& outputDirectory) {
 void runSimulation(Options& options, RunPublisher& publisher, int argc, char** argv) {
     auto& log = publisher.log;
     auto& report = publisher.report;
+    const ProfileScope profiling(report.profile);
     auto& sweepStats = report.sweep;
     if (options.ignoredWcaweExpansionFrequencyHz > 0.0) {
         log.warn("--wcawe-expansion is ignored. WCAWE uses the midpoint of the sweep frequencies.");

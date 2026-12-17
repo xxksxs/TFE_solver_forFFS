@@ -1,4 +1,5 @@
 #include "bpfem/fem/FEMAssembler.hpp"
+#include "bpfem/core/RunProfile.hpp"
 
 #include "bpfem/bc/WavePortBC.hpp"
 #include "bpfem/core/Constants.hpp"
@@ -29,6 +30,17 @@ void FEMAssembler::setBoundaryConditions(std::vector<std::shared_ptr<bc::IBounda
 
 SparseMatrix FEMAssembler::assemble(double frequencyHz, std::vector<std::complex<double>>& rhs,
                                     std::optional<std::size_t> incidentPort) const {
+    return assembleFrequency(frequencyHz, rhs, incidentPort, false);
+}
+
+SparseMatrix FEMAssembler::assembleAndReleaseElements(double frequencyHz, std::vector<std::complex<double>>& rhs,
+                                                     std::optional<std::size_t> incidentPort) const {
+    return assembleFrequency(frequencyHz, rhs, incidentPort, true);
+}
+
+SparseMatrix FEMAssembler::assembleFrequency(double frequencyHz, std::vector<std::complex<double>>& rhs,
+                                             std::optional<std::size_t> incidentPort, bool releaseElements) const {
+    const StageTimer timer(&RunProfile::frequencyAssembly);
     if (incidentPort && *incidentPort >= project_.ports.size()) {
         throw std::out_of_range("Incident port index is outside the project port list");
     }
@@ -43,6 +55,9 @@ SparseMatrix FEMAssembler::assemble(double frequencyHz, std::vector<std::complex
     const auto isConstrained = [&constrainedDofs](int dof) {
         return constrainedDofs.count(dof) != 0;
     };
+    // ElementData validates the local width against the topology. Preserve
+    // local positions for the packed integrals, including constrained slots.
+    std::vector<int> active(topology_.localDofCount());
 
     for (std::size_t elementIndex = 0; elementIndex < mesh_.tetrahedra.size(); ++elementIndex) {
         const auto entry = (*elements)[elementIndex];
@@ -53,27 +68,31 @@ SparseMatrix FEMAssembler::assemble(double frequencyHz, std::vector<std::complex
         const std::complex<double> massScale = -k0Sq * epsC;
         const auto& refs = elementDofs[elementIndex];
         const int dof = entry.dof;
-
         for (int a = 0; a < dof; ++a) {
-            const auto& row = refs[static_cast<std::size_t>(a)];
-            if (row.globalIndex < 0 || isConstrained(row.globalIndex)) {
+            const int index = refs[a].globalIndex;
+            active[a] = index >= 0 && !isConstrained(index) ? index : -1;
+        }
+        for (int a = 0; a < dof; ++a) {
+            const int row = active[a];
+            if (row < 0) {
                 continue;
             }
             for (int b = a; b < dof; ++b) {
-                const auto& col = refs[static_cast<std::size_t>(b)];
-                if (col.globalIndex < 0 || isConstrained(col.globalIndex)) {
+                const int col = active[b];
+                if (col < 0) {
                     continue;
                 }
                 const std::size_t idx = detail::upperTriIndex(a, b, dof);
                 const std::complex<double> contribution =
                     curlScale * entry.curlCurlGeo[idx] + massScale * entry.massGeo[idx];
-                matrix.add(row.globalIndex, col.globalIndex, contribution);
+                matrix.add(row, col, contribution);
             }
         }
     }
 
     applyBoundaryConditions(matrix, rhs, frequencyHz, constrainedDofs, incidentPort);
     matrix.imposeZeroDirichlet(constrainedDofs, rhs);
+    if (releaseElements) detachElements(elements);
     return matrix;
 }
 
@@ -94,13 +113,16 @@ void FEMAssembler::validateModalTfe() const {
     (void)validatedModalElements();
 }
 
+void FEMAssembler::detachElements(std::shared_ptr<const ElementData> expected) const {
+    // Detach only this generation. Concurrent readers own their snapshots,
+    // and a later ordinary assembly may have already populated a new cache.
+    std::atomic_compare_exchange_strong(&elementCache_, &expected, std::shared_ptr<const ElementData>{});
+}
+
 ElementAssemblyView FEMAssembler::takeModalElements() const {
     auto elements = validatedModalElements();
     const auto& constrained = cachedConstrainedDofs();
-    // Detach only this generation. Concurrent readers own their snapshots,
-    // and a later ordinary assembly may have already populated a new cache.
-    auto expected = elements;
-    std::atomic_compare_exchange_strong(&elementCache_, &expected, std::shared_ptr<const ElementData>{});
+    detachElements(elements);
     return {topology_, constrained, std::move(elements)};
 }
 

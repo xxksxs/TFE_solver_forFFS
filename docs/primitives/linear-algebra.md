@@ -16,6 +16,8 @@
 
 [固定图](../../src/linalg/SparseMatrix.cpp)按行排序去重，保留显式零。`SparsePattern::slot(row,col)` 折叠到上三角后在行内二分查找，`addAt(slot,value)` 只适用于同一固定图的零基槽。`multiply(x,out)` 允许原地运算，使用复对称上三角恢复下三角，无共轭。原 `multiply(x)` 继续可用。MKL PARDISO 使用零基 CSR 和复对称矩阵类型。
 
+矩阵乘从已有下三角贡献开始，若存在对角项则先处理它，再依序处理严格上三角项。两项一组读取输入时仍逐项累加，保留原求和顺序。空行也可能已有其他行的对称散射贡献。见[本轮 SpMV 验证](../changes/2026-12-16-wcawe-performance.md)。
+
 `FEMAssembler` 会缓存固定稀疏图。只要约束 DOF 集合不变，扫频时每个频点复用同一套 `rowOffsets` 和
 `columnIndices`，只重新填充 `values`。
 

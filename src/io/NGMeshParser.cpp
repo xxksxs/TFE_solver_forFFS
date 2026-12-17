@@ -1,4 +1,5 @@
 #include "bpfem/io/NGMeshParser.hpp"
+#include "bpfem/core/RunProfile.hpp"
 
 #include "bpfem/core/MeshValidation.hpp"
 #include "bpfem/core/Utilities.hpp"
@@ -39,6 +40,14 @@ void removeBackgroundMesh(Mesh& mesh) {
     }
     if (backgroundBodyIds.empty()) {
         return;
+    }
+
+    // Retain evidence of the discarded neighbor, before removing its cells.
+    const auto outsideBackground = unsupportedTraces(mesh, [&](const Tetrahedron& tet) {
+        return backgroundBodyIds.count(tet.bodyId) != 0;
+    });
+    for (auto& tri : mesh.surfaceTriangles) {
+        tri.touchedBackground = !outsideBackground.count(triangleKey(tri.vertexIds));
     }
 
     mesh.tetrahedra.erase(std::remove_if(mesh.tetrahedra.begin(), mesh.tetrahedra.end(), [&](const Tetrahedron& tet) {
@@ -95,7 +104,54 @@ void removeBackgroundMesh(Mesh& mesh) {
 
 }  // namespace
 
+std::size_t NGMeshParser::retainVolumeSurfaces(Mesh& mesh, const ProjectDefinition& project) {
+    // Check even without excluded PEC objects: an unexplained orphan must be rejected.
+    const auto missing = unsupportedTraces(mesh, [](const Tetrahedron&) { return true; });
+    if (missing.empty()) return 0;
+
+    std::unordered_set<int> protectedFaces(project.explicitPecFaces.begin(), project.explicitPecFaces.end());
+    for (const auto& port : project.ports) protectedFaces.insert(port.faceId);
+    for (const auto& wall : project.perfectHBoundaries) {
+        protectedFaces.insert(wall.faceIds.begin(), wall.faceIds.end());
+    }
+    std::unordered_set<int> activeBodies;
+    for (const auto& tet : mesh.tetrahedra) activeBodies.insert(tet.bodyId);
+    std::unordered_set<int> excludedFaces;
+    const auto& excluded = project.excludedPecObjects;
+    for (const auto& [id, body] : mesh.bodies) {
+        if (body.volumeElementCount == 0 && !activeBodies.count(id)
+            && std::find(excluded.begin(), excluded.end(), body.name) != excluded.end()) {
+            excludedFaces.insert(body.faceIds.begin(), body.faceIds.end());
+        }
+    }
+
+    // Validate every orphan before mutating the mesh. A single facet can
+    // contain both real interfaces and caps between two excluded bodies.
+    for (const auto& tri : mesh.surfaceTriangles) {
+        if (!missing.count(triangleKey(tri.vertexIds))) continue;
+        const auto& facet = mesh.facets.at(tri.facetId);
+        const auto hasFace = [&](const auto& ids) {
+            return ids.count(facet.faceId) || std::any_of(facet.additionalFaceIds.begin(),
+                facet.additionalFaceIds.end(), [&](int face) { return ids.count(face); });
+        };
+        if (!tri.touchedBackground || !hasFace(excludedFaces) || hasFace(protectedFaces)) {
+            throw std::runtime_error("Surface triangle " + std::to_string(tri.id) + ", facet "
+                + std::to_string(tri.facetId) + ", face " + std::to_string(facet.faceId)
+                + " has no adjacent volume cell and is assigned or lacks excluded-body evidence");
+        }
+    }
+    auto& triangles = mesh.surfaceTriangles;
+    const auto before = triangles.size();
+    triangles.erase(std::remove_if(triangles.begin(), triangles.end(), [&](const auto& tri) {
+        return missing.count(triangleKey(tri.vertexIds)) != 0;
+    }), triangles.end());
+    for (auto& item : mesh.facets) item.second.surfaceTriangleIds.clear();
+    for (const auto& tri : triangles) mesh.facets.at(tri.facetId).surfaceTriangleIds.push_back(tri.id);
+    return before - triangles.size();
+}
+
 Mesh NGMeshParser::parse(const std::filesystem::path& path) const {
+    const StageTimer timer(&RunProfile::meshImport);
     std::ifstream in(path);
     if (!in) {
         throw std::runtime_error("Cannot open mesh file: " + path.string());
@@ -256,6 +312,8 @@ int NGMeshParser::parseFacet(const std::string& line, Mesh& mesh) {
     while (ss >> token) {
         if (token == "face_ids") {
             ss >> facet.faceId;
+            int alias;
+            while (ss >> alias) facet.additionalFaceIds.push_back(alias);
             break;
         }
     }

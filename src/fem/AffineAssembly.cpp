@@ -1,4 +1,5 @@
 #include "bpfem/fem/FEMAssembler.hpp"
+#include "bpfem/core/RunProfile.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -39,11 +40,20 @@ void FEMAssembler::applyLosslessVolumeMass(const std::vector<std::complex<double
 }
 
 FEMAssembler::AffineSystem FEMAssembler::buildAffineSystem() const {
+    return assembleAffine(true);
+}
+
+FEMAssembler::AffineSystem FEMAssembler::buildMassAndPorts() const {
+    return assembleAffine(false);
+}
+
+FEMAssembler::AffineSystem FEMAssembler::assembleAffine(bool includeStiffness) const {
+    const StageTimer timer(&RunProfile::affineAssembly);
     const auto elements = elementData();
     AffineSystem out;
     out.constrainedDofs = cachedConstrainedDofs();
     const auto pattern = volumePatternFor(out.constrainedDofs);
-    out.K = assembleVolumePiece(*elements, pattern, out.constrainedDofs, true);
+    if (includeStiffness) out.K = assembleVolumePiece(*elements, pattern, out.constrainedDofs, true);
     out.M = assembleVolumePiece(*elements, pattern, out.constrainedDofs, false);
 
     // Loss tangents or conductivity put the model outside the lossless affine path.

@@ -1,4 +1,6 @@
 #include "bpfem/sweep/wcawe/WcaweSweep.hpp"
+#include "bpfem/core/RunProfile.hpp"
+#include "bpfem/core/EnvironmentValue.hpp"
 
 #include "WcaweExpansion.hpp"
 #include "bpfem/fastsweep/GalerkinReducedModel.hpp"
@@ -13,10 +15,19 @@
 namespace fem::sweep {
 namespace {
 
+std::size_t requestedWidth() {
+    const auto value = fem::detail::environmentValue("BPFEM_WCAWE_BATCH_WIDTH");
+    if (value == "4") return 4;
+    if (value == "2") return 2;
+    return 1;
+}
+
 void addColumnDiagnostics(fastsweep::FastSweepDiagnostics& summary,
                           const fastsweep::FastSweepDiagnostics& column) {
     summary.localOrders.push_back(column.romDimension);
     summary.mergeColumn(column);
+    summary.wcaweLinearSolves.insert(summary.wcaweLinearSolves.end(),
+                                      column.wcaweLinearSolves.begin(), column.wcaweLinearSolves.end());
     summary.wcaweMomentReconstructionError = std::max(summary.wcaweMomentReconstructionError, column.wcaweMomentReconstructionError);
     summary.wcaweRecurrenceResidualMax = std::max(summary.wcaweRecurrenceResidualMax, column.wcaweRecurrenceResidualMax);
     summary.wcaweBasisRelationResidualMax = std::max(summary.wcaweBasisRelationResidualMax, column.wcaweBasisRelationResidualMax);
@@ -28,8 +39,6 @@ void addColumnDiagnostics(fastsweep::FastSweepDiagnostics& summary,
     summary.wcaweTriangularSolveCount += column.wcaweTriangularSolveCount;
     summary.wcaweMomentMatchingError = std::max(summary.wcaweMomentMatchingError, column.wcaweMomentMatchingError);
     summary.fullMomentProjectionError = std::max(summary.fullMomentProjectionError, column.fullMomentProjectionError);
-    summary.factorizedRhsSolveCount += column.factorizedRhsSolveCount;
-    summary.factorizedSolveCallCount += column.factorizedSolveCallCount;
     summary.batchRhsMax = std::max(summary.batchRhsMax, column.batchRhsMax);
     if (column.wcaweBreakdownOrder != 0
         && (summary.wcaweBreakdownOrder == 0 || column.wcaweBreakdownOrder < summary.wcaweBreakdownOrder)) {
@@ -52,10 +61,10 @@ SweepResult WcaweSweep::runMatrix(const std::vector<double>& frequencies, const 
     }
     using Builder = fastsweep::PolynomialPortMomentBuilder;
     const auto offlineStarted = std::chrono::steady_clock::now();
-    const auto affine = buildLosslessAffineSystem();
-    const fastsweep::SparsePortVectors portVectors(affine, affine.K.size());
+    const auto affine = buildExpansionOperators();
+    const fastsweep::SparsePortVectors portVectors(affine, affine.M.size());
     std::vector<Complex> firstRhs;
-    const auto a0 = assembler_.assemble(expansionHz, firstRhs, 0);
+    const auto a0 = assembler_.assembleAndReleaseElements(expansionHz, firstRhs, 0);
     linalg::FactorizedSolveSession solveSession(ctx.solver, a0, wcawe::expansionSolveConfig(solverConfig));
     output.offlineBuildSec = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - offlineStarted).count();
@@ -67,30 +76,72 @@ SweepResult WcaweSweep::runMatrix(const std::vector<double>& frequencies, const 
     summary.requestedOrder = options_.order;
     const bool sampleResiduals = options_.reportedTrueResidualTolerance
         || (options_.residualDiagnostics && ctx.hasOutput());
+    const auto requested = requestedWidth();
+    const auto width = !options_.checkMoments && solveSession.supportsCheckedBatch()
+        ? wcawe::batchWidth(requested, a0.size(), options_.order) : 1;
+    if (requested > 1) {
+        ctx.log.info("WCAWE requested batch width: " + std::to_string(requested)
+            + ", permitted width: " + std::to_string(width));
+    }
+    std::vector<wcawe::Column> group;
+    std::size_t first = 0;
     for (std::size_t incident = 0; incident < portCount; ++incident) {
         const std::string channel = std::to_string(incident + 1);
+        std::string context = "WCAWE incident channel " + channel;
         try {
             const auto columnBuildStarted = std::chrono::steady_clock::now();
-            const auto series = Builder::buildTaylorSeries(project_, portModeSolver_, affine, expansionHz,
-                std::max(3, options_.order), Builder::Variable::WavenumberShift, incident);
-            linalg::FactorizationStatistics statsBefore;
-            {
-                const auto rhs0 = incident == 0 ? std::move(firstRhs)
-                    : Builder::buildUnitPortRhs(portModeSolver_, affine, expansionHz, incident);
-                wcawe::requireExpansionRhs(rhs0, expansionHz);
-                statsBefore = wcawe::factorizationStatistics(ctx.solver);
-                buildColumn(affine, portVectors, series, a0, rhs0, solveSession, ctx.solver.name(), portCount);
-            }  // No expansion RHS is needed for online evaluation.
-            const auto statsAfter = wcawe::factorizationStatistics(ctx.solver);
+            if (incident == first + group.size()) {
+                first = incident;
+                const auto count = std::min(width, portCount - first);
+                group.clear();
+                group.resize(count == 3 ? 2 : count);
+                for (std::size_t i = 0; i < group.size(); ++i) {
+                    context = "WCAWE incident channel " + std::to_string(first + i + 1);
+                    auto& entry = group[i];
+                    {
+                        const StageTimer timer(&RunProfile::wcaweTaylor);
+                        entry.series = Builder::buildTaylorSeries(project_, portModeSolver_, affine, expansionHz,
+                            std::max(3, options_.order), Builder::Variable::WavenumberShift, first + i);
+                    }
+                    entry.rhs = first + i == 0 ? std::move(firstRhs)
+                        : Builder::buildUnitPortRhs(portModeSolver_, affine, expansionHz, first + i);
+                    wcawe::requireExpansionRhs(entry.rhs, expansionHz);
+                }
+                if (group.size() > 1) {
+                    context = "WCAWE incident channels " + channel + "-" + std::to_string(first + group.size());
+                }
+                const auto before = wcawe::factorizationStatistics(ctx.solver);
+                buildColumns(affine, portVectors, a0, group, first, solveSession, ctx.solver.name());
+                const auto after = wcawe::factorizationStatistics(ctx.solver);
+                // A shared solve participates in each active column's report.
+                // Aggregate backend calls are counted once, never summed over columns.
+                const auto calls = after.factorizedSolveCallCount - before.factorizedSolveCallCount;
+                const auto rhsCount = after.factorizedRhsSolveCount - before.factorizedRhsSolveCount;
+                summary.factorizedSolveCallCount += calls;
+                summary.factorizedRhsSolveCount += rhsCount;
+                if (group.size() == 1) {
+                    auto& stats = group.front().stats;
+                    stats.factorizedRhsSolveCount = rhsCount;
+                    stats.factorizedSolveCallCount = calls;
+                    stats.batchRhsMax = rhsCount ? 1 : 0;
+                }
+                context = "WCAWE incident channel " + channel;
+            }
+            auto& entry = group[incident - first];
+            const auto& series = entry.series;
+            activateColumn(affine, a0, entry, portCount);
             output.offlineBuildSec += std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - columnBuildStarted).count();
             output.orthogonalizationSec += orthogonalizationSec_;
             output.romProjectionSec += romProjectionSec_;
 
             auto diagnostics = columnDiagnostics(expansionHz);
-            diagnostics.factorizedRhsSolveCount = statsAfter.factorizedRhsSolveCount - statsBefore.factorizedRhsSolveCount;
-            diagnostics.factorizedSolveCallCount = statsAfter.factorizedSolveCallCount - statsBefore.factorizedSolveCallCount;
-            diagnostics.batchRhsMax = diagnostics.factorizedRhsSolveCount > 0 ? 1 : 0;
+            if (!wcaweBuild_.linearSolves.empty()) {
+                diagnostics.wcaweLinearSolves.push_back({incident + 1, wcaweBuild_.linearSolves});
+            }
+            diagnostics.factorizedRhsSolveCount = entry.stats.factorizedRhsSolveCount;
+            diagnostics.factorizedSolveCallCount = entry.stats.factorizedSolveCallCount;
+            diagnostics.batchRhsMax = entry.stats.batchRhsMax;
             ctx.log.info("WCAWE incident channel " + channel + " ROM dimension: " + std::to_string(romDim_)
                 + ", termination: " + diagnostics.wcaweTerminationReason);
             if (!wcaweBuild_.terminationMessage.empty()) {
@@ -118,6 +169,7 @@ SweepResult WcaweSweep::runMatrix(const std::vector<double>& frequencies, const 
                     const auto field = liftField(coordinates);
                     if (emitField) pause = Clock::now();
                     if (sampleResiduals) {
+                        const StageTimer timer(&RunProfile::wcaweSampleResidual);
                         diagnostics.residualSamples.push_back(fastsweep::losslessResiduals(project_, portModeSolver_,
                             affine, point.frequencyHz, field, &series, incident));
                     }
@@ -140,10 +192,15 @@ SweepResult WcaweSweep::runMatrix(const std::vector<double>& frequencies, const 
         } catch (const std::exception& error) {
             wcaweBuild_.basis.clear();
             ready_ = false;
-            throw std::runtime_error("WCAWE incident channel " + channel + ": " + error.what());
+            throw std::runtime_error(context + ": " + error.what());
         }
     }
 
+    if (requested > 1) {
+        ctx.log.info("WCAWE observed maximum batch width: " + std::to_string(summary.batchRhsMax)
+            + ", factorized solves: " + std::to_string(summary.factorizedSolveCallCount)
+            + ", RHS: " + std::to_string(summary.factorizedRhsSolveCount));
+    }
     summary.orthogonalizationSec = output.orthogonalizationSec;
     summary.wcaweTerminationReason = summary.wcaweBreakdownOrder == 0
         ? "reached_requested_order" : "one_or_more_columns_stopped_early";

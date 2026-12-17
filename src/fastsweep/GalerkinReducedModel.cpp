@@ -3,6 +3,7 @@
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/bc/WavePortBC.hpp"
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
+#include "bpfem/fastsweep/detail/VectorOps.hpp"
 #include "bpfem/fastsweep/PortModeUtilities.hpp"
 #include "bpfem/post/ResultExtractor.hpp"
 
@@ -215,7 +216,7 @@ void GalerkinReducedModel::buildWithPorts(
     lastSolveSucceeded_ = true;
     projection_ = projection;
     incidentPort_ = incidentPort;
-    const auto testProduct = projection == Projection::Hermitian ? hdot : bilinear;
+    const auto testProduct = projection == Projection::Hermitian ? vectors::hermitian : vectors::project;
     project_ = &project;
     affine_ = &affine;
     portModeSolver_ = &portModeSolver;
@@ -227,6 +228,12 @@ void GalerkinReducedModel::buildWithPorts(
     numVirtualPorts_ = static_cast<int>(affine.portCoupling.size());
     if (static_cast<int>(portVectors.size()) != numVirtualPorts_) {
         throw std::runtime_error("GalerkinReducedModel: port vector count mismatch");
+    }
+    // Taylor-only models can project a supplied RHS without a physical port
+    // map. Require the map only when extracting or driving matrix channels.
+    dominantPorts_.clear();
+    if (affine.portFaceIds.size() == portVectors.size() && affine.projectPortIndex.size() == portVectors.size()) {
+        dominantPorts_ = dominantVirtualPortsByProject(portModeSolver, affine, numProjectPorts_);
     }
 
     Ktilde_.assign(static_cast<std::size_t>(romDim_) * static_cast<std::size_t>(romDim_),
@@ -269,22 +276,16 @@ void GalerkinReducedModel::buildWithPorts(
     ready_ = true;
 }
 
-// 在 ROM 空间组装指定频率的小型端口边界系统，并求解 reduced 坐标。
 std::vector<GalerkinReducedModel::Complex>
-GalerkinReducedModel::solveReduced(double frequencyHz, const PortTaylorSeries* series) const {
-    if (!ready_ || project_ == nullptr || affine_ == nullptr || portModeSolver_ == nullptr) {
-        throw std::runtime_error("GalerkinReducedModel::solveReduced called before build");
-    }
-
-    const auto coefficients = coefficientsAt(*project_, *portModeSolver_, *affine_, frequencyHz, series, incidentPort_);
+GalerkinReducedModel::reducedMatrix(double mass, const std::vector<double>& admittance) const {
     const int q = romDim_;
     std::vector<Complex> Atilde(static_cast<std::size_t>(q) * static_cast<std::size_t>(q),
                                 Complex(0.0, 0.0));
     for (std::size_t k = 0; k < Atilde.size(); ++k) {
-        Atilde[k] = Ktilde_[k] - coefficients.mass * Mtilde_[k];
+        Atilde[k] = Ktilde_[k] - mass * Mtilde_[k];
     }
     for (int v = 0; v < numVirtualPorts_; ++v) {
-        const Complex jbeta(0.0, coefficients.admittance[static_cast<std::size_t>(v)]);
+        const Complex jbeta(0.0, admittance[static_cast<std::size_t>(v)]);
         const auto& vp = portModeReduced_[static_cast<std::size_t>(v)];
         for (int i = 0; i < q; ++i) {
             const Complex right = vp[static_cast<std::size_t>(i)];
@@ -299,6 +300,17 @@ GalerkinReducedModel::solveReduced(double frequencyHz, const PortTaylorSeries* s
         }
     }
 
+    return Atilde;
+}
+
+std::vector<GalerkinReducedModel::Complex>
+GalerkinReducedModel::solveReduced(double frequencyHz, const PortTaylorSeries* series) const {
+    if (!ready_ || project_ == nullptr || affine_ == nullptr || portModeSolver_ == nullptr) {
+        throw std::runtime_error("GalerkinReducedModel::solveReduced called before build");
+    }
+    const auto coefficients = coefficientsAt(*project_, *portModeSolver_, *affine_, frequencyHz, series, incidentPort_);
+    auto Atilde = reducedMatrix(coefficients.mass, coefficients.admittance);
+    const int q = romDim_;
     std::vector<Complex> rhs(static_cast<std::size_t>(q), Complex(0.0, 0.0));
     for (int v = 0; v < numVirtualPorts_; ++v) {
         const Complex factor = coefficients.excitation[static_cast<std::size_t>(v)];
@@ -310,14 +322,63 @@ GalerkinReducedModel::solveReduced(double frequencyHz, const PortTaylorSeries* s
         }
     }
 
-    std::vector<Complex> xTilde = rhs;
-    if (!denseSolve(Atilde, xTilde, q)) {
+    if (!denseSolve(Atilde, rhs, q)) {
         lastSolveSucceeded_ = false;
         throw std::runtime_error("GalerkinReducedModel::solveReduced: reduced system singular at "
                                  + std::to_string(frequencyHz) + " Hz");
     }
     lastSolveSucceeded_ = true;
-    return xTilde;
+    return rhs;
+}
+
+std::vector<std::vector<GalerkinReducedModel::Complex>>
+GalerkinReducedModel::solveReducedBatch(double frequencyHz) const {
+    if (!ready_ || dominantPorts_.empty() || affine_->portCutoffSquared.size() != portModeReduced_.size()) {
+        throw std::logic_error("Galerkin batch solve requires a model with ports");
+    }
+    lastSolveSucceeded_ = false;
+    const double k = 2. * pi * frequencyHz / c0;
+    std::vector<double> admittance(numVirtualPorts_);
+    for (int v = 0; v < numVirtualPorts_; ++v) {
+        const auto& mode = virtualPortMode(*portModeSolver_, *affine_, v);
+        admittance[v] = bc::wavePortAdmittance(k * k, affine_->portCutoffSquared[v], mode);
+    }
+    auto matrix = reducedMatrix(k * k, admittance);
+    std::vector<std::vector<Complex>> columns;
+    columns.reserve(dominantPorts_.size());
+    for (const int v : dominantPorts_) {
+        if (v < 0 || !(k * k > affine_->portCutoffSquared[v])) {
+            throw std::runtime_error("Galerkin batch solve requires a propagating mode on every port");
+        }
+        const auto& mode = virtualPortMode(*portModeSolver_, *affine_, v);
+        const auto drive = bc::unitPowerWavePortCoefficient(mode, frequencyHz);
+        auto& column = columns.emplace_back(portModeReduced_[v]);
+        for (auto& value : column) {
+            value = drive * (projection_ == Projection::Hermitian ? std::conj(value) : value);
+        }
+    }
+    if (!denseSolveBatch(matrix, columns, romDim_)) {
+        throw std::runtime_error("Galerkin batch solve failed at " + std::to_string(frequencyHz) + " Hz");
+    }
+    lastSolveSucceeded_ = true;
+    return columns;
+}
+
+std::vector<GalerkinReducedModel::Complex> GalerkinReducedModel::matrixColumn(
+    double frequencyHz, std::size_t incident, const std::vector<Complex>& reduced) const {
+    if (!ready_ || dominantPorts_.empty() || reduced.size() != static_cast<std::size_t>(romDim_)) {
+        throw std::invalid_argument("Invalid Galerkin matrix column coordinates");
+    }
+    std::vector<Complex> projections;
+    projections.reserve(dominantPorts_.size());
+    for (int virtualPort : dominantPorts_) {
+        if (virtualPort < 0) {
+            throw std::runtime_error("Galerkin matrix evaluation is missing a receive port mode");
+        }
+        projections.push_back(bilinear(portModeReduced_.at(static_cast<std::size_t>(virtualPort)), reduced));
+    }
+    return ResultExtractor(*project_, *portModeSolver_).extractMatrixColumnFromProjections(
+        frequencyHz, incident, projections);
 }
 
 std::vector<GalerkinReducedModel::Complex> GalerkinReducedModel::evaluateMatrixColumn(
@@ -326,17 +387,7 @@ std::vector<GalerkinReducedModel::Complex> GalerkinReducedModel::evaluateMatrixC
         throw std::logic_error("Galerkin matrix evaluation requires a unit incident port");
     }
     const auto reduced = solveReduced(frequencyHz, series);
-    const auto dominant = dominantVirtualPortsByProject(*portModeSolver_, *affine_, numProjectPorts_);
-    std::vector<Complex> projections;
-    projections.reserve(dominant.size());
-    for (int virtualPort : dominant) {
-        if (virtualPort < 0) {
-            throw std::runtime_error("Galerkin matrix evaluation is missing a receive port mode");
-        }
-        projections.push_back(bilinear(portModeReduced_.at(static_cast<std::size_t>(virtualPort)), reduced));
-    }
-    auto column = ResultExtractor(*project_, *portModeSolver_).extractMatrixColumnFromProjections(
-        frequencyHz, *incidentPort_, projections);
+    auto column = matrixColumn(frequencyHz, *incidentPort_, reduced);
     if (field) {
         using Clock = std::chrono::steady_clock;
         const auto start = liftSeconds ? Clock::now() : Clock::time_point{};
@@ -350,23 +401,20 @@ std::vector<GalerkinReducedModel::Complex> GalerkinReducedModel::evaluateMatrixC
 SParameterPoint GalerkinReducedModel::evaluate(double frequencyHz, const PortTaylorSeries* series) const {
     SParameterPoint sp;
     sp.frequencyHz = frequencyHz;
-    if (!ready_ || numProjectPorts_ < 2 || affine_ == nullptr || project_ == nullptr
+    if (!ready_ || dominantPorts_.size() < 2 || affine_ == nullptr || project_ == nullptr
         || portModeSolver_ == nullptr) {
         return sp;
     }
 
     const auto xTilde = solveReduced(frequencyHz, series);
-    const auto dominant = dominantVirtualPortsByProject(*portModeSolver_, *affine_,
-                                                        numProjectPorts_);
-
     auto portProjection = [&](int virtualIdx) {
         if (virtualIdx < 0) return Complex{};
         const auto& vp = portModeReduced_[static_cast<std::size_t>(virtualIdx)];
         return bilinear(vp, xTilde);
     };
 
-    const int vIn = dominant[0];
-    const int vOut = (numProjectPorts_ >= 2) ? dominant[1] : -1;
+    const int vIn = dominantPorts_[0];
+    const int vOut = dominantPorts_[1];
     if (vIn < 0) {
         return sp;
     }
@@ -377,18 +425,31 @@ SParameterPoint GalerkinReducedModel::evaluate(double frequencyHz, const PortTay
 // 将 reduced 坐标按基向量线性组合回全阶场，用于 VTU 场文件输出。
 std::vector<GalerkinReducedModel::Complex>
 GalerkinReducedModel::reconstructField(double frequencyHz, const PortTaylorSeries* series) const {
+    requireBasis();
     return liftField(solveReduced(frequencyHz, series));
+}
+
+void GalerkinReducedModel::releaseFullOrderStorage() {
+    std::vector<std::vector<Complex>>().swap(basis_);
+}
+
+void GalerkinReducedModel::requireBasis() const {
+    if (ready_ && basis_.empty()) {
+        throw std::logic_error("Galerkin model released its full-order basis");
+    }
 }
 
 std::vector<GalerkinReducedModel::Complex>
 GalerkinReducedModel::liftField(const std::vector<Complex>& coordinates) const {
+    requireBasis();
+    if (!ready_ || coordinates.size() != basis_.size()) {
+        throw std::invalid_argument("Invalid Galerkin field coordinates");
+    }
     std::vector<Complex> field(static_cast<std::size_t>(fullDim_), Complex(0.0, 0.0));
     for (int j = 0; j < romDim_; ++j) {
         const auto& v = basis_[static_cast<std::size_t>(j)];
         const Complex coeff = coordinates[static_cast<std::size_t>(j)];
-        for (int i = 0; i < fullDim_; ++i) {
-            field[static_cast<std::size_t>(i)] += coeff * v[static_cast<std::size_t>(i)];
-        }
+        vectors::accumulate<false>(field, coeff, v);
     }
     return field;
 }
@@ -403,6 +464,7 @@ double GalerkinReducedModel::relativeResidual(double frequencyHz, const PortTayl
 
 // Return the same storage to the next adaptive expansion and invalidate this projection.
 std::vector<std::vector<GalerkinReducedModel::Complex>> GalerkinReducedModel::releaseBasis() && {
+    requireBasis();
     auto basis = std::move(basis_);
     *this = GalerkinReducedModel{};
     return basis;
@@ -410,6 +472,7 @@ std::vector<std::vector<GalerkinReducedModel::Complex>> GalerkinReducedModel::re
 
 // 返回当前 ROM 基的最大正交性误差。
 double GalerkinReducedModel::basisOrthogonalityError() const {
+    requireBasis();
     return orthogonalityError(basis_);
 }
 

@@ -70,6 +70,8 @@ public:
         return selectiveReorthogonalizationCount_;
     }
     const std::vector<Vector>& rightBasis() const { return rightBasis_; }
+    // The physical projection owns the columns after consuming a local Padé model.
+    std::vector<Vector> takeRightBasis() && { return std::exchange(rightBasis_, {}); }
     const std::vector<Vector>& leftBasis() const { return leftBasis_; }
     const std::vector<Complex>& reducedOperator() const { return reducedOperator_; }
 

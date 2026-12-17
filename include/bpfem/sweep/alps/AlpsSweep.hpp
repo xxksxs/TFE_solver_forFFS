@@ -83,7 +83,13 @@ private:
 
     void resetModel();
     // 装配频率无关系统并解析主导输入、输出虚拟端口。
-    void prepareAffineModel();
+    void prepareAffineModel(bool matrix = false);
+    SweepResult runMatrix(const std::vector<double>& frequencies, const SweepContext& ctx);
+    fastsweep::AlpsBlock buildPencil(const SparseMatrix& a0, const fastsweep::AlpsMultiply& a1,
+                                    const fastsweep::AlpsBlock& starts, double lower, double upper,
+                                    linalg::ISparseSolver& solver, const linalg::SolverConfig& config, Logger* log);
+    fastsweep::AlpsBlock orthonormalize(fastsweep::AlpsBlock basis);
+    void describeProjection(fastsweep::FastSweepDiagnostics& diag, const SweepContext& ctx) const;
     void buildPrepared(double lower, double upper, linalg::ISparseSolver& solver,
                        const linalg::SolverConfig& config, Logger* log);
     void writeDiagnostics(const std::vector<double>& frequencies, const SweepResult& result,

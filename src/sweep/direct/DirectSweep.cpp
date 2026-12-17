@@ -121,8 +121,10 @@ SweepResult DirectSweep::run(const std::vector<double>& frequencies,
         if (ctx.onFieldSolved) {
             ctx.onFieldSolved(f, result.field);
         }
-        out.lastEdgeDofs = std::move(result.field);
-        out.lastFrequencyHz = f;
+        if (i + 1 == frequencies.size()) {
+            out.lastEdgeDofs = std::move(result.field);
+            out.lastFrequencyHz = f;
+        }
 
         ctx.log.popContext();
     }

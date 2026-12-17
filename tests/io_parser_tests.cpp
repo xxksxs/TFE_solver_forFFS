@@ -480,6 +480,64 @@ void testBackgroundRemovedBeforeValidation() {
             "Background removal invalidated a small but valid retained tetrahedron");
 }
 
+void testNoTraceOnlyDofs() {
+    auto mesh = parseMeshFixture("pid 5 coords 0 0 -1\nfacet_id 2 face_ids 7 88\n"
+                                 "seid 6 facet_id 2 vert_ids 1 2 5\n");
+    for (int order : {0, 1}) {
+        requireRejected([&] { fem::EdgeTopology topology(mesh, order); }, "face 7",
+                        "Surface-only edges were allocated as unconstrained volume DOFs");
+    }
+    // Every edge exists individually, but no active element has this triangular face.
+    mesh.pointsById[6] = {2, 0, 0};
+    mesh.tetrahedra.push_back({2, 6, {1, 3, 5, 6}});
+    mesh.tetrahedra.push_back({3, 6, {2, 3, 5, 6}});
+    for (int order : {0, 1}) {
+        requireRejected([&] { fem::EdgeTopology topology(mesh, order); }, "face 7",
+                        "A triangle with three separate volume edges was mistaken for a volume face");
+    }
+}
+
+void testExcludedPecTrace() {
+    const BoundaryFixture fixture;
+    auto project = fixture.parse("$begin 'Attributes'\nName='rod'\nMaterialValue='\"pec\"'\n"
+                                 "SolveInside=false\n$end 'Attributes'\n");
+    auto mesh = parseMeshFixture("body_id 8 body_name rod nvelems_on_body 0 face_ids 88\n"
+                                 "body_id 9 body_name background face_ids 99\n"
+                                 "pid 5 coords 0 0 -1\npid 6 coords 0 1 -1\n"
+                                 "veid 2 body_id 9 vert_ids 1 2 5 6\n"
+                                 "facet_id 2 face_ids 7 88\n"
+                                 "seid 6 facet_id 2 vert_ids 5 1 2\n"
+                                 "seid 7 facet_id 2 vert_ids 3 2 1\n");
+    requireRejected([&] { fem::NGMeshParser::retainVolumeSurfaces(mesh, {}); }, "triangle 6",
+                    "An unknown orphan was discarded");
+    const auto reject = [&](fem::ProjectDefinition protectedProject) {
+        requireRejected([&] { fem::NGMeshParser::retainVolumeSurfaces(mesh, protectedProject); },
+                        "triangle 6", "An assigned boundary was silently removed");
+    };
+    auto wall = project;
+    wall.explicitPecFaces = {7};
+    reject(wall);
+    wall = project;
+    wall.perfectHBoundaries.push_back({"wall", "2", {88}});
+    reject(wall);
+    wall = project;
+    wall.ports = {{0, 88}};
+    reject(wall);
+    auto unknown = mesh;
+    unknown.surfaceTriangles[0].touchedBackground = false;
+    requireRejected([&] { fem::NGMeshParser::retainVolumeSurfaces(unknown, project); }, "triangle 6",
+                    "An orphan with no background evidence was discarded");
+    require(fem::NGMeshParser::retainVolumeSurfaces(mesh, project) == 1
+            && mesh.surfaceTriangles.size() == 1 && mesh.surfaceTriangles.front().id == 7
+            && mesh.facets.at(2).surfaceTriangleIds == std::vector<int>{7},
+            "An inactive PEC trace was retained or a volume trace was removed");
+    for (int order : {0, 1}) {
+        const fem::EdgeTopology topology(mesh, order);
+        require(topology.edgeCount() == (order == 0 ? 6 : 20) && topology.geometricEdgeCount() == 6,
+                "Inactive PEC traces created unsupported DOFs");
+    }
+}
+
 void testTranslatedTetraGradients() {
     using fem::Vec3;
     // All errors below are dimensionless. Both shapes are well conditioned.
@@ -691,9 +749,10 @@ void testDielectricInterfaceAssembly() {
 void inspectRealInputs(const std::filesystem::path& aedtPath,
                        const std::filesystem::path& meshPath) {
     fem::ProjectDefinition project = fem::AEDTParser{}.parse(aedtPath);
-    const fem::Mesh mesh = fem::NGMeshParser{}.parse(meshPath);
+    auto mesh = fem::NGMeshParser{}.parse(meshPath);
     fem::verifyBodyMaterialAssignments(mesh, project);
     fem::PortFaceResolver::resolve(project, mesh);
+    fem::NGMeshParser::retainVolumeSurfaces(mesh, project);
 
     std::cout << "points=" << mesh.pointsById.size()
               << " surface_triangles=" << mesh.surfaceTriangles.size()
@@ -718,8 +777,9 @@ void inspectPortBaseline(const std::filesystem::path& aedtPath,
     using fem::fastsweep::norm2;
     constexpr double tolerance = 1e-11;
     auto project = fem::AEDTParser{}.parse(aedtPath);
-    const auto mesh = fem::NGMeshParser{}.parse(meshPath);
+    auto mesh = fem::NGMeshParser{}.parse(meshPath);
     fem::PortFaceResolver::resolve(project, mesh);
+    fem::NGMeshParser::retainVolumeSurfaces(mesh, project);
     require(project.ports.size() == 2, "The port baseline requires two physical ports");
     fem::EdgeTopology topology(mesh, 0);
     fem::PortModeSolver modes(mesh, topology);
@@ -850,7 +910,8 @@ int main(int argc, char** argv) {
                             testVolumeLossTangents, testInvalidLossTangentValues, testScopedBodyMaterialAssignments,
                             testAedtDesignSelectionAndSweepRange, testDuplicateMeshBodyIds,
                             testMalformedMeshPoints, testInvalidRetainedElements,
-                            testBackgroundRemovedBeforeValidation, testInvalidInMemoryMesh,
+                            testBackgroundRemovedBeforeValidation, testInvalidInMemoryMesh, testNoTraceOnlyDofs,
+                            testExcludedPecTrace,
                             testTranslatedTetraGradients, testTetraGradientDegeneracyThreshold}) {
         try {
             test();

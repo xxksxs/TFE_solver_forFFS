@@ -58,9 +58,22 @@ $$
 
 ### ALPS
 
-[AlpsSweep](../../src/sweep/alps/AlpsSweep.cpp) 默认采用 [pade 分支](../../src/sweep/alps/AlpsPade.cpp)，对 $\lambda=k_0^2$ 使用 $t=(\lambda-\lambda_0)/\max(\lambda_0,1)$，将端口和右端线性化为 $A_0+tA_1$ 与 $b_0+tb_1$。增广一个标量状态得到 $L_0+tL_1$。双边 Lanczos 使用 $G=-L_0^{-1}L_1$ 和 $G^T$，为两个端口投影分别建立 [Lanczos–Padé 模型](../../src/sweep/alps/LanczosPadeModel.cpp)。
+[命令行](../../src/app/CommandLineValidation.cpp)默认将 `--sweep alps` 路由至[固定块步矩阵路径](../../src/sweep/alps/AlpsMatrix.cpp)。展开点 $f_*$ 默认为实际输出频率最小、最大值的算术平均。记 $k_*=2\pi f_*/c_0$，$A_0=A(f_*)$。构基用的近似特征问题和起始块为
 
-`projected` 正交化输入通道右基的场部分。`block` 和 `ritz` 通过 [BlockLanczos](../../src/sweep/alps/BlockLanczos.cpp) 形成分块空间，前者使用全部有效方向，后者只选取满足条件的带内 Ritz 方向，限诊断。这三条路径均在[投影求解](../../src/sweep/alps/AlpsProjection.cpp)中保留原频率的导纳与激励，输出第一端口入射的 $S_{11}$、$S_{21}$。适用条件、块步数与自适应判据见 [ALPS 专题](../optimization/alps-sweep/README.md)，记录入口见[诊断](../../src/sweep/alps/AlpsDiagnostics.cpp)。 ALPS 重建前清空已有模型和计时，失败后不能继续使用旧基。
+$$
+A_1u=\lambda A_0u,\qquad X_1=A_0^{-1}[b_1(f_*),\ldots,b_N(f_*)].
+$$
+
+外积端口用 $A_1=2k_*^2 M$。[显式模态 TFE](../../src/sweep/alps/ModalAlps.cpp) 用 $A_1=2k_*^2D_*MD_*$，此处 $M$ 是紧凑系统质量矩阵，$D_*$ 在内部为单位阵，在端口为展开点的模态尺度。[BlockLanczos](../../src/sweep/alps/BlockLanczos.cpp) 对保留块施加 $A_0^{-1}A_1$，在复对称双线性型下再正交化并消去相关方向。固定块步模式保留整个有效空间，Ritz 收敛情况只用于诊断。
+
+[欧氏正交化](../../src/sweep/alps/AlpsProjection.cpp)得到共享基 $V$。各频率使用普通转置求解 $W(f)^T A(f)W(f)Z(f)=W(f)^T B(f)$。
+
+- [外积路径](../../src/fastsweep/GalerkinReducedModel.cpp)用 $W(f)=V$，恢复实际端口导纳和单位功率激励。
+- [显式模态路径](../../src/sweep/alps/ModalAlps.cpp)用 $W(f)=D(f)^{-1}D_*V$，内部行不变。这是本项目为保持物理场基 $D(f)W(f)=D_*V$ 而采用的坐标变换。体积分使用该物理基，传播模和倏逝模端接使用 $W(f)$ 的相应行，激励仅作用于传播模。紧凑解 $W(f)Z(f)$ 的信号行减去单位入射矩阵后得到 $S$。场重构与原方程残差使用同一紧凑解。详见[端口坐标推导](../optimization/alps-sweep/README.md#显式-tfe-的端口坐标)和 [ModalSystem](../../src/tfe/ModalSystem.cpp)。
+
+[AlpsSweep](../../src/sweep/alps/AlpsSweep.cpp) 保留双通道接口。显式选择 [pade 分支](../../src/sweep/alps/AlpsPade.cpp)时，对 $\lambda=k_0^2$ 使用 $t=(\lambda-\lambda_0)/\max(\lambda_0,1)$，将端口和右端线性化为 $A_0+tA_1$ 与 $b_0+tb_1$。增广一个标量状态得到 $L_0+tL_1$。双边 Lanczos 使用 $G=-L_0^{-1}L_1$ 和 $G^T$，为两个端口投影分别建立 [Lanczos–Padé 模型](../../src/sweep/alps/LanczosPadeModel.cpp)。
+
+双通道 `legacy` 下，`projected` 正交化输入通道右基的场部分。`block` 使用全部有效分块方向，`ritz` 只选满足条件的带内 Ritz 方向，限诊断。这三条路径均投影原频率的方程，输出第一端口入射的 $S_{11}$、$S_{21}$。适用条件、块步数与自适应判据见 [ALPS 专题](../optimization/alps-sweep/README.md)，记录入口见[诊断](../../src/sweep/alps/AlpsDiagnostics.cpp)。ALPS 重建前清空已有模型和计时，失败后不能继续使用旧基。
 
 ## 复用边界
 
@@ -68,7 +81,7 @@ $$
 - [solveWithProduct](../../include/bpfem/linalg/FactorizedSolveSession.hpp) 将同一算子、候选解和右端的已核验矩阵乘交给 WCAWE 递推。若没有可复用的乘积，由递推自行计算。线性收敛和矩递推残差仍分别判定。
 - WCAWE 的组合缓冲区只在同一校正右端内复用，每阶先清零。只含端口项的高阶系数可在端口迹上计算组合。相关回归见 [testWcawePortCombination](../../tests/fastsweep/WcaweRecurrence.cpp)。
 - MGAWE 自适应扩基时，通过 `releaseBasis` 取回基的存储并使上一轮投影失效。矩阵模式的 `evaluateMatrixColumn` 用同一组约化坐标完成端口投影和按需场重构，无需为每个输出点都保留全阶场。
-- MGAWE 和 WCAWE 的端口向量由 [PolynomialPortMomentBuilder](../../src/fastsweep/PolynomialPortMomentBuilder.cpp) 按有效迹存储。稀疏表示用于右端与投影，保留 AWE 和 ALPS 的稠密入口。固定稀疏图上的 K/M 可共用同一个零基槽号，槽号不能跨图使用。
+- MGAWE 和 WCAWE 的端口向量由 [PolynomialPortMomentBuilder](../../src/fastsweep/PolynomialPortMomentBuilder.cpp) 按有效迹存储。Block ALPS 外积矩阵模式也使用稀疏端口投影，保留 AWE 和 ALPS 双通道的稠密入口。固定稀疏图上的 K/M 可共用同一个零基槽号，槽号不能跨图使用。
 
 ## 核验入口
 
@@ -77,4 +90,5 @@ $$
 | 网格、梯度、端口投影、PEC 与仿射零阶 | [端口与装配测试](../testing/port-assembly-smoke.md) |
 | AWE、GAWE、MGAWE、WCAWE 和 ALPS 的递推、投影及矩匹配 | [CTest 构建](../testing/build-checks.md)与[复现说明](../optimization/awe-family/paper-reproduction.md) |
 | Direct、MGAWE、WCAWE 完整入射列、残差报告与输出身份 | [矩阵脚本](../../scripts/s_matrix_smoke.mjs)、[真实残差脚本](../../scripts/true_residual_acceptance_smoke.mjs) |
+| Block ALPS 共享基、1 至 4 路入射和显式模态 TFE | [多端口全阶对照](../../tests/fastsweep/Lanczos.cpp)、[模态投影与场重构](../../tests/fastsweep/ModalDirect.cpp) |
 | VF 极点拟合、盲测隔离、斜率与对照 | [VF 脚本](../../scripts/vector_fitting_smoke.mjs)与[数值验证](../validation/README.md) |

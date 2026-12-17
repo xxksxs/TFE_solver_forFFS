@@ -1,4 +1,15 @@
 #include "Checks.hpp"
+#include "../../src/sweep/wcawe/WcawePortCorrection.hpp"
+#include "../../src/sweep/wcawe/WcaweGroup.hpp"
+#include "../../src/sweep/wcawe/WcaweExpansion.hpp"
+#include "bpfem/fastsweep/detail/VectorOps.hpp"
+#include "WaveguideFixture.hpp"
+#include "bpfem/bc/WavePortBC.hpp"
+#include "bpfem/core/EnvironmentValue.hpp"
+#include "bpfem/core/RunProfile.hpp"
+#include "bpfem/linalg/MumpsBackend.hpp"
+#include "bpfem/linalg/PardisoBackend.hpp"
+#include "bpfem/sweep/wcawe/WcaweSweep.hpp"
 
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
 #include "bpfem/fastsweep/PolynomialMomentRecurrence.hpp"
@@ -8,9 +19,14 @@
 #include "bpfem/fastsweep/WellConditionedBasisBuilder.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -47,7 +63,37 @@ void testIncrementalWcaweGram() {
     }
 }
 
+// Two unit vectors with v^H w = 0 but v^T w = i. A nearly dependent
+// candidate exposes a missing second MGS pass and a conjugated projection.
+static void checkComplexWcaweKernels() {
+    using namespace fem::fastsweep;
+    for (const int pairs : {4, 4096}) {
+        std::vector<Complex> v(2 * pairs + 1), w(v.size()), candidate(v.size());
+        const double a = 0.5 / std::sqrt(double(pairs));
+        for (int k = 0; k < pairs; ++k) {
+            v[k] = w[k] = {a, a};
+            v[pairs + 1 + k] = {a, -a};
+            w[pairs + 1 + k] = {-a, a};
+        }
+        const Complex coefficient{0.37, -0.51};
+        for (std::size_t k = 0; k < v.size(); ++k) candidate[k] = coefficient * v[k] + 1.e-6 * w[k];
+        WellConditionedBasisBuilder builder;
+        builder.reset(3, 1.e-13, 2);
+        require(builder.appendCandidate(v).accepted, "Complex WCAWE first column rejected");
+        const auto step = builder.appendCandidate(candidate);
+        require(step.accepted && step.reorthogonalizationPasses == 2
+                && step.basisRelationResidual < 1.e-12 && step.orthogonalityError < 1.e-12
+                && orthogonalityError(builder.basis()) < 1.e-12, "Complex WCAWE MGS or reconstruction failed");
+        requireNear(builder.upperTriangularU()[1], coefficient, 1.e-12, "Expected Hermitian MGS coefficient");
+        requireNear(step.diagonalAbs, 1.e-6, 1.e-14, "Unexpected independent component");
+        require(!builder.appendCandidate(v).accepted && builder.dimension() == 2,
+                "Dependent complex WCAWE candidate accepted");
+        requireNear(vectors::project(v, w), {0., 1.}, 1.e-12, "WCAWE projection conjugated the basis");
+    }
+}
+
 void testWellConditionedBasisBuilder() {
+    checkComplexWcaweKernels();
     fem::fastsweep::WellConditionedBasisBuilder builder;
     builder.reset(2, 1.0e-14, 2);
     const auto first = builder.appendCandidate(
@@ -228,6 +274,53 @@ void testWcawePortCombination() {
         rejected = true;
     }
     require(rejected, "Mismatched basis dimensions accepted");
+
+    // Multiple overlapping contributions must be combined before applying
+    // the triangular weight, not scaled separately at each port.
+    using Model = fem::fastsweep::PolynomialWcaweModel;
+    using Recurrence = fem::fastsweep::PolynomialWcaweRecurrence;
+    series.excitation = {{0., {0.11,-0.24}, {}, {1.35,0.3}, {}},
+                         {0., {-0.23,1.2}, {}, {-2.1,0.07}, {}}};
+    series.admittance[1][4] = 1.3;
+    const std::vector<Vector> columns{basis[0], basis[1], testColumn, expectedRhs};
+    const Vector u{1.1, {0.21,0.4}, 0.1, 0.3, 0.,
+                   0., 1.31, -0.6, 0.5, 0.,
+                   0., 0., 0.83, {0.02,0.17}, 0.,
+                   0., 0., 0., 1.05, 0.,
+                   0., 0., 0., 0., 0.};
+    Model dense;
+    dense.fullDimension = 4;
+    dense.rhsDegree = dense.matrixDegree = 4;
+    dense.rhsCoefficientAt = [&](auto m) { return Builder::rhsCoefficient(series, ports, 4, m); };
+    dense.applyHigherOrder = {[](const Vector& x) { return x; }, [](const Vector& x) { return x; }};
+    for (std::size_t m : {3u, 4u}) {
+        dense.applyHigherOrder.push_back([&, m](const Vector& x) {
+            return Builder::applyMatrixCoefficient(affine, series, m, x);
+        });
+    }
+    const auto expected = Recurrence::assembleCorrectedRhs(dense, columns, u, 5, 5, 1.e-12);
+    Model sparse = dense;
+    sparse.rhsCoefficientAt = [](std::size_t) -> Vector { throw std::logic_error("Dense excitation"); };
+    sparse.applyHigherOrder[2] = sparse.applyHigherOrder[3] =
+        [](const Vector&) -> Vector { throw std::logic_error("Dense port combination"); };
+    fem::fastsweep::WcawePortCorrection correction(affine, compact, series);
+    correction.bind(sparse);
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        require(Recurrence::assembleCorrectedRhs(sparse, columns, u, 5, 5, 1.e-12) == expected,
+                "Sparse correction changed accumulation order, dropped mass, or reused stale values");
+    }
+    for (bool excitation : {true,false}) {
+        if (excitation) series.excitation[0][2] = std::numeric_limits<double>::infinity();
+        else series.admittance[0][3] = std::numeric_limits<double>::quiet_NaN();
+        rejected = false;
+        try {
+            (void)Recurrence::assembleCorrectedRhs(sparse, columns, u, 5, 5, 1.e-12);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        require(rejected, "Non-finite sparse coefficient was accepted");
+        series.excitation[0][2] = {};
+    }
 }
 
 void testPolynomialWcaweRecurrence() {
@@ -428,8 +521,278 @@ void testWcaweRejectsNaiveNormalizedRecurrence() {
             "Counterexample cannot distinguish naive normalized recurrence");
 }
 
+namespace {
+// Simulate a factorization that loses accuracy on the first basis vector
+// and on the first independent moment. Both must reuse the same factors.
+struct InexactExpansion final : fem::linalg::ISparseSolver, fem::linalg::IFactorizedSparseSolver {
+    DenseReferenceSolver dense;
+    bool neverConverge = false;
+    const fem::SparseMatrix* matrix = nullptr;
+    int preparations = 0;
+    void factorize(const fem::SparseMatrix& a, const fem::linalg::SolverConfig&) override {
+        ++preparations;
+        matrix = &a;
+    }
+    bool supportsResidualCorrection() const override { return true; }
+    fem::SolveResult solveFactorized(const std::vector<Complex>& rhs,
+                                     const fem::linalg::SolverConfig& cfg) override {
+        auto result = dense.solve(*matrix, rhs, cfg);
+        if (neverConverge || dense.solveCount == 1 || dense.solveCount == 4) {
+            for (auto& value : result.field) value *= 0.75;
+        }
+        return result;
+    }
+    fem::SolveResult solve(const fem::SparseMatrix&, const std::vector<Complex>&,
+                           const fem::linalg::SolverConfig&) override {
+        throw std::logic_error("Unexpected fresh factorization");
+    }
+    const char* name() const override { return "inexact expansion"; }
+    void clearFactorization() override { matrix = nullptr; }
+    fem::linalg::FactorizationStatistics factorizationStatistics() const override { return {}; }
+};
+} // namespace
+
+static void checkExpansionStorage() {
+    using namespace fem::sweep;
+    struct Solver final : fem::linalg::ISparseSolver {
+        DenseReferenceSolver reference;
+        std::weak_ptr<const fem::ElementData> lease;
+        void beginMatrix(const fem::SparseMatrix&) override {
+            require(lease.expired(), "WCAWE kept the element cache during expansion factorization");
+        }
+        fem::SolveResult solve(const fem::SparseMatrix& a, const std::vector<Complex>& b,
+                               const fem::linalg::SolverConfig& cfg) override {
+            return reference.solve(a, b, cfg);
+        }
+        const char* name() const override { return "dense expansion reference"; }
+    } solver;
+    const auto mesh = makeWavePortTestMesh();
+    const fem::EdgeTopology topology(mesh, 0);
+    const fem::PortModeSolver modes(mesh, topology);
+    modes.setPrecomputed(10, makePortMode(10, topology.edgeZeroDofForNodes(1, 2)));
+    modes.setPrecomputed(20, makePortMode(20, topology.edgeZeroDofForNodes(1, 3)));
+    fem::ProjectDefinition project;
+    project.ports = {{1, 10, 1, true, 1., 0.}, {2, 20, 1}};
+    fem::FEMAssembler assembler(mesh, project, topology, modes);
+    assembler.setBoundaryConditions({std::make_shared<fem::bc::WavePortBC>()});
+    {
+        const auto full = assembler.buildAffineSystem();
+        const auto massOnly = assembler.buildMassAndPorts();
+        require(massOnly.K.size() == 0 && full.K.size() == topology.edgeCount()
+                && massOnly.M.values() == full.M.values() && massOnly.M.rowOffsets() == full.M.rowOffsets()
+                && massOnly.M.columnIndices() == full.M.columnIndices() && massOnly.portCoupling == full.portCoupling,
+                "Mass-only assembly kept stiffness or changed the mass/port operator");
+        const auto second = fem::fastsweep::PolynomialPortMomentBuilder::buildUnitPortRhs(
+            modes, massOnly, 1.e9, 1);
+        require(second == assembler.buildUnitPortRhs(1.e9, 1), "WCAWE second RHS depended on stiffness");
+        auto snapshot = assembler.elementData();
+        const auto first = (*snapshot)[0];
+        const auto mass = first.massGeo[0];
+        const std::weak_ptr<const fem::ElementData> old = snapshot;
+        std::vector<Complex> rhs, rebuiltRhs;
+        const auto expansion = assembler.assembleAndReleaseElements(1.e9, rhs);
+        require(first.massGeo[0] == mass, "Expansion assembly invalidated an existing element view");
+        const auto rebuilt = assembler.assemble(1.e9, rebuiltRhs);
+        require(snapshot != assembler.elementData() && expansion.values() == rebuilt.values() && rhs == rebuiltRhs,
+                "A later assembly reused detached elements or changed the expansion system");
+        snapshot.reset();
+        require(old.expired(), "WCAWE retained a detached element snapshot");
+    }
+    fem::ResultExtractor extractor(project, modes);
+    std::ostringstream console;
+    fem::Logger log(console);
+    SweepContext ctx{project, assembler, modes, extractor, solver, log, {}};
+    const std::vector<double> grid{.98e9, 1.e9, 1.02e9};
+    {
+        InexactExpansion inexact;
+        WcaweOptions options;
+        options.order = 2;
+        options.checkMoments = true;
+        WcaweSweep sweep(project, assembler, modes, options);
+        require(sweep.buildOffline(1.e9, inexact, {}) == 2 && inexact.preparations == 1 &&
+                inexact.dense.solveCount == 6, "WCAWE did not refine both recurrence and check moments");
+        struct Scratch {
+            std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                ("bpfem-wcawe-rhs-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            Scratch() { require(std::filesystem::create_directory(dir), "Cannot create WCAWE test directory"); }
+            ~Scratch() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+        } output;
+        InexactExpansion corrected;
+        SweepContext single{project, assembler, modes, extractor, corrected, log, output.dir};
+        WcaweSweep(project, assembler, modes, options).run(grid, single);
+        std::ifstream input(output.dir / "diagnostics.json");
+        std::ostringstream contents;
+        contents << input.rdbuf();
+        const auto json = contents.str();
+        require(json.find("\"wcawe_logical_rhs_count\": 4,") != std::string::npos &&
+                json.find("\"wcawe_refinement_rhs_count\": 2,") != std::string::npos &&
+                json.find("\"initial_relative_residual\": ") != std::string::npos &&
+                json.find("\"final_relative_residual\": ") != std::string::npos &&
+                json.find("\"rhs_index\": 4,") != std::string::npos &&
+                json.find("\"moment_check\": true") != std::string::npos,
+                "WCAWE legacy diagnostics lost linear residuals or moment corrections");
+        corrected.neverConverge = true;
+        bool rejected = false;
+        try {
+            sweep.buildOffline(1.e9, corrected, {});
+        } catch (const std::runtime_error& e) {
+            const std::string error(e.what());
+            rejected = error.find("initial relative residual=") != std::string::npos &&
+                       error.find("final relative residual=") != std::string::npos &&
+                       error.find("refinement steps=2") != std::string::npos;
+        }
+        require(rejected, "WCAWE exhausted correction without a residual trace");
+    }
+    for (bool matrix : {false, true}) {
+        ctx.fullSMatrix = matrix;
+        std::vector<Complex> reference;
+        for (bool diagnostics : {false, true}) {
+            WcaweOptions options;
+            options.order = 2;
+            options.checkMoments = true;
+            if (diagnostics) options.reportedTrueResidualTolerance = 1.e-3;
+            solver.lease = assembler.elementData();
+            require(!solver.lease.expired(), "Missing initial element snapshot");
+            fem::RunProfile profile;
+            fem::ProfileScope scope(profile);
+            const auto result = WcaweSweep(project, assembler, modes, options).run(grid, ctx);
+            require(profile.elementIntegration.calls == 0 && profile.affineAssembly.calls == 1
+                    && profile.frequencyAssembly.calls == 1, "WCAWE repeated the expansion assembly");
+            require(profile.wcaweSampleResidual.calls == (diagnostics ? grid.size() * (matrix ? 2 : 1) : 0),
+                    "Missing true residuals after releasing the element cache");
+            std::vector<Complex> values;
+            for (const auto& point : result.matrixPoints) {
+                values.insert(values.end(), point.values.begin(), point.values.end());
+            }
+            for (const auto& point : result.points) values.insert(values.end(), {point.s11, point.s21});
+            if (!diagnostics) reference = values;
+            require(values.size() == grid.size() * (matrix ? 4 : 2) && reference == values,
+                    "Residual sampling changed the WCAWE scattering coefficients");
+        }
+    }
+}
+
+#if defined(BPFEM_USE_MKL) || defined(BPFEM_USE_MUMPS)
+namespace {
+struct BatchWidthScope {
+    static constexpr const char* key = "BPFEM_WCAWE_BATCH_WIDTH";
+    const std::string previous = fem::detail::environmentValue(key);
+#ifdef _MSC_VER
+    static int set(const char* value) { return _putenv_s(key, value); }
+    ~BatchWidthScope() { set(previous.c_str()); }
+#else
+    const bool present = std::getenv(key) != nullptr;
+    static int set(const char* value) { return setenv(key, value, 1); }
+    ~BatchWidthScope() { if (present) set(previous.c_str()); else unsetenv(key); }
+#endif
+};
+
+struct GroupReports final : fem::sweep::SweepOutputSink {
+    using Report = fem::fastsweep::FastSweepDiagnostics;
+    mutable std::vector<Report> columns;
+    mutable Report summary;
+    void diagnostics(const Report& report, std::optional<std::size_t> i, fem::Logger*) const override {
+        if (!i) summary = report;
+        else {
+            require(*i == columns.size(), "WCAWE column reports out of order");
+            columns.push_back(report);
+        }
+    }
+};
+
+void testThreePortGroup() {
+    using namespace fem::sweep;
+    BatchWidthScope scope;
+    const auto mesh = makeWavePortTestMesh();
+    const fem::EdgeTopology topology(mesh, 0);
+    fem::PortModeSolver modes(mesh, topology);
+    fem::ProjectDefinition project;
+    project.ports = {{2, 10, 1}, {8, 20, 1}, {13, 30, 1}};
+    for (int i = 0; i < 3; ++i) {
+        const auto face = project.ports[i].faceId;
+        auto mode = makePortMode(face, topology.edgeZeroDofForNodes(1, i + 2));
+        mode.cutoffWavenumberSquared = 50. * (i + 1);
+        modes.setPrecomputed(face, std::move(mode));
+    }
+    fem::FEMAssembler assembler(mesh, project, topology, modes);
+    assembler.setBoundaryConditions({std::make_shared<fem::bc::WavePortBC>()});
+    const fem::ResultExtractor extractor(project, modes);
+    std::ostringstream console;
+    fem::Logger log(console);
+    const std::vector<double> grid{.98e9, 1.e9, 1.02e9};
+    auto verify = [&](auto makeBackend) {
+        SweepResult serial;
+        for (bool request : {false, true}) {
+            require(scope.set(request ? "4" : "1") == 0, "Cannot set test batch width");
+            auto solver = makeBackend();
+            SweepContext ctx{project, assembler, modes, extractor, solver, log, {}};
+            auto reports = std::make_shared<GroupReports>();
+            ctx.outputSink = reports;
+            ctx.fullSMatrix = true;
+            std::size_t fields = 0;
+            ctx.wantsMatrixField = [](auto, auto) { return true; };
+            ctx.onMatrixFieldSolved = [&](auto i, auto f, const auto& x) {
+                require(i == fields / 3 && f == grid.at(fields % 3) && !x.empty(), "WCAWE field callback order");
+                ++fields;
+            };
+            WcaweOptions options;
+            options.order = 3;
+            auto result = WcaweSweep(project, assembler, modes, options).run(grid, ctx);
+            const bool paired = request && solver.supportsCheckedBatch();
+            const auto stats = solver.factorizationStatistics();
+            const bool traces = solver.supportsResidualCorrection();
+            require(reports->summary.wcaweLinearSolves.size() == (traces ? 3u : 0u),
+                    "WCAWE summary lost, duplicated or invented column diagnostics");
+            require(stats.numericFactorizationCount == 1 && stats.factorizedRhsSolveCount == 9 &&
+                    stats.factorizedSolveCallCount == (paired ? 6 : 9) && stats.batchRhsMax == (paired ? 2 : 1),
+                    "WCAWE lost its scalar tail or changed the number of RHS solves");
+            require(reports->columns.size() == 3 && fields == 9 && result.matrixPoints.size() == 3 &&
+                    reports->summary.factorizedSolveCallCount == stats.factorizedSolveCallCount &&
+                    reports->summary.batchRhsMax == stats.batchRhsMax && reports->summary.factorizedRhsSolveCount == 9,
+                    "WCAWE lost a column or double-counted shared solves");
+            for (std::size_t i = 0; i < 3; ++i) {
+                const auto& d = reports->columns[i];
+                require(d.wcaweLinearSolves.size() == (traces ? 1u : 0u), "WCAWE wrong column trace count");
+                if (traces) {
+                    const auto& column = d.wcaweLinearSolves.front();
+                    const auto& summary = reports->summary.wcaweLinearSolves[i];
+                    require(column.incidentChannel == i + 1 && summary.incidentChannel == i + 1 &&
+                            column.solves.size() == 3 && summary.solves.size() == 3,
+                            "WCAWE batch lost its channel or RHS index");
+                    for (const auto& solve : summary.solves) {
+                        require(!solve.momentCheck && solve.refinementSteps == 0 &&
+                                solve.initialResidual == solve.finalResidual && solve.finalResidual <= 1.e-10,
+                                "WCAWE accepted RHS recorded a spurious correction");
+                    }
+                }
+                require(d.romDimension == 3 && d.factorizedRhsSolveCount == 3 && d.factorizedSolveCallCount == 3 &&
+                        d.batchRhsMax == (paired && i < 2 ? 2 : 1), "Incorrect WCAWE column statistics");
+                if (request) {
+                    for (std::size_t j = 0; j < 9; ++j) {
+                        require(std::abs(result.matrixPoints[i].values.at(j) - serial.matrixPoints[i].values.at(j))
+                                < 1.e-10, "WCAWE batch changed complex scattering or incident order");
+                    }
+                }
+            }
+            if (!request) serial = std::move(result);
+        }
+    };
+#ifdef BPFEM_USE_MKL
+    verify([] { return fem::linalg::PardisoBackend{}; });
+#endif
+#ifdef BPFEM_USE_MUMPS
+    verify([] { return fem::linalg::MumpsBackend(fem::linalg::MumpsMode::InCore, 0.); });
+#endif
+}
+}  // namespace
+#endif
+
 // 验证 U 对角 breakdown 后立即停止，不允许跳过失败列继续访问下一阶 P_U。
 void testWcaweBreakdownStopsRecurrence() {
+    checkExpansionStorage();
+#if defined(BPFEM_USE_MKL) || defined(BPFEM_USE_MUMPS)
+    testThreePortGroup();
+#endif
     int solveCount = 0;
     fem::fastsweep::PolynomialWcaweModel model;
     model.fullDimension = 3;
@@ -463,6 +826,38 @@ void testWcaweBreakdownStopsRecurrence() {
             "WCAWE breakdown termination reason mismatch");
     require(solveCount == 2,
             "WCAWE continued solving after the first breakdown");
+
+    using namespace fem::fastsweep;
+    using Vector = std::vector<Complex>;
+    using fem::sweep::wcawe::batchWidth;
+    require(batchWidth(4, 504968, 16) == 4 && batchWidth(4, 800000, 16) == 2 &&
+            batchWidth(4, 2000000, 16) == 1 && batchWidth(2, 100, 12) == 2 &&
+            batchWidth(4, 100, std::numeric_limits<std::size_t>::max()) == 1,
+            "WCAWE failed to bound additional full-vector storage");
+    auto shifted = model;
+    shifted.applyHigherOrder = {[](const Vector& x) { return Vector{0., x[0], x[1]}; }};
+    const auto serial = PolynomialWcaweRecurrence::build(shifted, shifted.applyA0, options);
+    std::vector<std::vector<std::size_t>> visits;
+    const auto results = WcaweGroup::build({model, shifted}, options, [&](const auto& active, const auto& rhs) {
+        visits.push_back(active);
+        std::vector<WcaweSolvedCandidate> answers;
+        for (const auto& x : rhs) answers.push_back({x, x});
+        return answers;
+    });
+    require(visits == std::vector<std::vector<std::size_t>>{{0,1},{0,1},{1},{1}},
+            "A stopped column persisted or interrupted another independent recurrence");
+    require(results.size() == 2 && results[0].basis == result.basis && results[1].basis == serial.basis &&
+            results[0].upperTriangularU == result.upperTriangularU && results[1].upperTriangularU == serial.upperTriangularU &&
+            results[1].terminationReason == WcaweTerminationReason::HappyBreakdown,
+            "Grouped recurrence mixed independent bases or changed breakdown");
+    const auto bad = WcaweGroup::build({model, shifted}, options, [](const auto&, const auto& rhs) {
+        std::vector<WcaweSolvedCandidate> answers;
+        for (const auto& x : rhs) answers.push_back({x, x});
+        if (answers.size() == 2) answers[1].checkedProduct[0] += 1.;
+        return answers;
+    });
+    require(bad[0].basis == result.basis && bad[1].terminationReason == WcaweTerminationReason::ToleranceExceeded,
+            "A failed residual was ignored or attributed to another column");
 }
 
 }  // namespace fastsweep_tests

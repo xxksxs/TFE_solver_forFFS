@@ -30,11 +30,11 @@ void subtractScaled(Vector& target, const Vector& basis, Complex scale) {
     }
 }
 
-// 计算向量差的二范数，供三项递推残差诊断使用。
-double differenceNorm(const Vector& left, const Vector& right) {
+// Compare to the original recurrence, before reorthogonalization or look-ahead.
+double recurrenceDifferenceNorm(const Vector& original, const Vector& next, Complex lower) {
     double squared = 0.0;
-    for (std::size_t i = 0; i < left.size(); ++i) {
-        squared += std::norm(left[i] - right[i]);
+    for (std::size_t i = 0; i < original.size(); ++i) {
+        squared += std::norm(original[i] - next[i] * lower);
     }
     return std::sqrt(squared);
 }
@@ -242,6 +242,7 @@ void LanczosPadeModel::buildImpl(const Vector& rightStart,
     const double reorthogonalizationTolerance = std::max(
         breakdownTolerance, 100.0 * std::numeric_limits<double>::epsilon());
     bool usedLookAhead = false;
+    Vector rawRightCandidate;
     for (int j = 0; j < order; ++j) {
         Vector rightImage;
         Vector leftImage;
@@ -270,8 +271,10 @@ void LanczosPadeModel::buildImpl(const Vector& rightStart,
             break;
         }
 
-        Vector rightCandidate = rightImage;
-        Vector leftCandidate = leftImage;
+        const double rightImageNorm = norm2(rightImage);
+        const double leftImageNorm = norm2(leftImage);
+        Vector rightCandidate = std::move(rightImage);
+        Vector leftCandidate = std::move(leftImage);
         subtractScaled(rightCandidate, rightBasis[static_cast<std::size_t>(j)], diagonal);
         subtractScaled(leftCandidate, leftBasis[static_cast<std::size_t>(j)], diagonal);
         if (j > 0) {
@@ -280,7 +283,7 @@ void LanczosPadeModel::buildImpl(const Vector& rightStart,
             subtractScaled(leftCandidate, leftBasis[static_cast<std::size_t>(j - 1)],
                            beta[static_cast<std::size_t>(j - 1)]);
         }
-        const Vector rawRightCandidate = rightCandidate;
+        rawRightCandidate = rightCandidate;
 
         if (rightProjectionError(rightCandidate, leftBasis) > reorthogonalizationTolerance
             || leftProjectionError(leftCandidate, rightBasis) > reorthogonalizationTolerance) {
@@ -294,8 +297,8 @@ void LanczosPadeModel::buildImpl(const Vector& rightStart,
         finalCouplingMagnitude_ = std::abs(coupling);
         double couplingScale = std::max(
             rightCandidateNorm * leftCandidateNorm, std::numeric_limits<double>::min());
-        if (rightCandidateNorm <= breakdownTolerance * std::max(norm2(rightImage), 1.0)
-            || leftCandidateNorm <= breakdownTolerance * std::max(norm2(leftImage), 1.0)) {
+        if (rightCandidateNorm <= breakdownTolerance * std::max(rightImageNorm, 1.0)
+            || leftCandidateNorm <= breakdownTolerance * std::max(leftImageNorm, 1.0)) {
             happyBreakdown_ = true;
             breakdownDetected_ = true;
             break;
@@ -353,26 +356,20 @@ void LanczosPadeModel::buildImpl(const Vector& rightStart,
 
         const Complex lower = std::sqrt(coupling);
         const Complex upper = coupling / lower;
-        Vector nextRight = rightCandidate;
-        Vector nextLeft = leftCandidate;
-        for (auto& value : nextRight) {
+        for (auto& value : rightCandidate) {
             value /= lower;
         }
-        for (auto& value : nextLeft) {
+        for (auto& value : leftCandidate) {
             value /= upper;
-        }
-        Vector represented = nextRight;
-        for (auto& value : represented) {
-            value *= lower;
         }
         recurrenceResidual_ = std::max(
             recurrenceResidual_,
-            differenceNorm(rawRightCandidate, represented)
-                / std::max(norm2(rightImage), 1.0e-300));
+            recurrenceDifferenceNorm(rawRightCandidate, rightCandidate, lower)
+                / std::max(rightImageNorm, 1.0e-300));
         beta.push_back(lower);
         gamma.push_back(upper);
-        rightBasis.push_back(std::move(nextRight));
-        leftBasis.push_back(std::move(nextLeft));
+        rightBasis.push_back(std::move(rightCandidate));
+        leftBasis.push_back(std::move(leftCandidate));
     }
 
     const std::size_t dimension = rightBasis.size();
@@ -427,8 +424,8 @@ void LanczosPadeModel::buildImpl(const Vector& rightStart,
 
     if (retainLeftBasisForDiagnostics) {
         // 单元测试需要同时观察左右基，因此在小系统中保留两份。
-        rightBasis_ = rightBasis;
-        leftBasis_ = leftBasis;
+        rightBasis_ = std::move(rightBasis);
+        leftBasis_ = std::move(leftBasis);
     } else if (retainReconstructionBasis) {
         // 大网格只保留场重构所需右基，移动可避免 q 个全尺寸向量的峰值复制。
         rightBasis_ = std::move(rightBasis);

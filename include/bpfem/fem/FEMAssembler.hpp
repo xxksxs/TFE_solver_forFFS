@@ -32,6 +32,10 @@ public:
 
     SparseMatrix assemble(double frequencyHz, std::vector<std::complex<double>>& rhs,
                           std::optional<std::size_t> incidentPort = std::nullopt) const;
+    // Last assembly in a single-expansion sweep. Existing snapshots stay
+    // valid; a later assembly on this model can integrate a fresh generation.
+    SparseMatrix assembleAndReleaseElements(double frequencyHz, std::vector<std::complex<double>>& rhs,
+                                           std::optional<std::size_t> incidentPort = std::nullopt) const;
     std::vector<std::complex<double>> buildUnitPortRhs(double frequencyHz,
                                                        std::size_t incidentPort) const;
     void validateWavePortFrequencyDerivative() const;
@@ -64,6 +68,10 @@ public:
 
     AffineSystem buildAffineSystem() const;
 
+    // Partial operator for positive-order polynomial coefficients when A0 is
+    // assembled separately. K is empty. Never use this for a full residual.
+    AffineSystem buildMassAndPorts() const;
+
 private:
     const Mesh& mesh_;
     const ProjectDefinition& project_;
@@ -77,8 +85,12 @@ private:
     std::unordered_set<int> collectPecConstrainedDofs() const;
     std::shared_ptr<const SparsePattern> sparsityPattern(const std::unordered_set<int>& constrainedDofs) const;
     std::shared_ptr<const ElementData> validatedModalElements() const;
+    void detachElements(std::shared_ptr<const ElementData> expected) const;
+    SparseMatrix assembleFrequency(double frequencyHz, std::vector<std::complex<double>>& rhs,
+                                   std::optional<std::size_t> incidentPort, bool releaseElements) const;
     const std::unordered_set<int>& cachedConstrainedDofs() const;
 
+    AffineSystem assembleAffine(bool includeStiffness) const;
     SparseMatrix assembleVolumePiece(const ElementData& elements,
                                      const std::shared_ptr<const SparsePattern>& pattern,
                                      const std::unordered_set<int>& constrainedDofs,

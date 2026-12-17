@@ -52,6 +52,16 @@ struct FastSweepDiagnostics : PadeDiagnostics, WcaweDiagnostics, LanczosDiagnost
     std::optional<double> maxPowerDeviation;
     void observeTwoPortPower(const std::vector<SParameterPoint>& points);
     int lanczosBlockSteps = 0;
+    int initialBlockWidth = 0;
+    std::vector<int> retainedBlockWidths;
+    std::size_t reducedFactorizationCount = 0;
+    std::size_t reducedRhsSolveCount = 0;
+    // Entrywise maxima of S - S^T and S^H S - I over the reported grid.
+    std::optional<double> maxReciprocityError, maxReciprocityErrorHz;
+    std::optional<double> maxUnitarityError, maxUnitarityErrorHz;
+    std::optional<double> maxSingularValue, maxSingularValueHz;
+    bool singularValueFailed = false;
+    void observeFullMatrix(const SParameterMatrixPoint& point, std::size_t n);
     int convergedRitzCount = 0;
     std::vector<double> ritzFrequenciesHz;
     std::vector<double> ritzResiduals;

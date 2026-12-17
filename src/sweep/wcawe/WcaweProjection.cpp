@@ -1,4 +1,5 @@
 #include "bpfem/sweep/wcawe/WcaweSweep.hpp"
+#include "bpfem/fastsweep/detail/VectorOps.hpp"
 
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
@@ -27,11 +28,11 @@ void WcaweSweep::projectPolynomial(
     auto project = [&](const SparseMatrix& matrix, std::vector<Complex>& reduced, std::size_t j) {
         matrix.multiply(basis[j], image);
         for (std::size_t i = 0; i <= j; ++i) {
-            reduced[i * q + j] = reduced[j * q + i] = fastsweep::bilinear(basis[i], image);
+            reduced[i * q + j] = reduced[j * q + i] = fastsweep::vectors::project(basis[i], image);
         }
     };
     for (std::size_t j = 0; j < q; ++j) {
-        reducedRhs_[0][j] = fastsweep::bilinear(basis[j], rhsAtExpansion);
+        reducedRhs_[0][j] = fastsweep::vectors::project(basis[j], rhsAtExpansion);
         project(matrixAtExpansion, reducedMatrices_[0], j);
         project(affine.M, reducedMass, j);
     }

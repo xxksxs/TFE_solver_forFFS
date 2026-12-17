@@ -4,9 +4,29 @@
 #include <cmath>
 #include <stdexcept>
 
+#ifdef BPFEM_USE_MKL
+#include <mkl_lapacke.h>
+#endif
+
 namespace fem::fastsweep {
 
 namespace {
+#ifdef BPFEM_USE_MKL
+std::optional<double> largestSingularValue(const SParameterMatrixPoint& point, std::size_t n) {
+    const auto dim = static_cast<lapack_int>(n);
+    // LAPACK overwrites the matrix. Keep the reported S parameters untouched.
+    std::vector<MKL_Complex16> a;
+    a.reserve(point.values.size());
+    for (const auto z : point.values) a.push_back({z.real(), z.imag()});
+    std::vector<double> singular(n), superb(n);
+    MKL_Complex16 unused{};
+    const auto status = LAPACKE_zgesvd(LAPACK_COL_MAJOR, 'N', 'N', dim, dim, a.data(), dim,
+                                       singular.data(), &unused, 1, &unused, 1, superb.data());
+    if (status != 0 || !std::isfinite(singular.front())) return std::nullopt;
+    return singular.front();
+}
+#endif
+
 void mergeWorstResiduals(std::vector<SweepResidualSample>& summary,
                           const std::vector<SweepResidualSample>& column) {
     if (summary.empty()) {
@@ -47,6 +67,43 @@ void FastSweepDiagnostics::mergeColumn(const FastSweepDiagnostics& column) {
     maxPassivityError = std::max(maxPassivityError, column.maxPassivityError);
     maxPowerDeviation = std::max(maxPowerDeviation, column.maxPowerDeviation);
     maximumRelativeResidual = std::max(maximumRelativeResidual, column.maximumRelativeResidual);
+}
+
+void FastSweepDiagnostics::observeFullMatrix(const SParameterMatrixPoint& point, std::size_t n) {
+    const auto& s = point.values;
+    if (n == 0 || s.size() / n != n || s.size() % n != 0) {
+        throw std::invalid_argument("Expected a complete square S matrix for diagnostics");
+    }
+    double reciprocity = 0., unitarity = 0.;
+    for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = i; j < n; ++j) {
+            reciprocity = std::max(reciprocity, std::abs(s[i * n + j] - s[j * n + i]));
+            std::complex<double> gram{};
+            for (std::size_t k = 0; k < n; ++k) gram += std::conj(s[i * n + k]) * s[j * n + k];
+            if (i == j) gram -= 1.;
+            unitarity = std::max(unitarity, std::abs(gram));
+        }
+    }
+    const auto record = [&](std::optional<double>& peak, std::optional<double>& hz, double value) {
+        if (!peak || value > *peak) {
+            peak = value;
+            hz = point.frequencyHz;
+        }
+    };
+    record(maxReciprocityError, maxReciprocityErrorHz, reciprocity);
+    record(maxUnitarityError, maxUnitarityErrorHz, unitarity);
+#ifdef BPFEM_USE_MKL
+    if (!singularValueFailed) {
+        if (const auto gain = largestSingularValue(point, n)) {
+            record(maxSingularValue, maxSingularValueHz, *gain);
+        } else {
+            // No full-band maximum if SVD failed at any sample.
+            singularValueFailed = true;
+            maxSingularValue.reset();
+            maxSingularValueHz.reset();
+        }
+    }
+#endif
 }
 
 void FastSweepDiagnostics::observeColumnPower(const std::vector<std::complex<double>>& values,

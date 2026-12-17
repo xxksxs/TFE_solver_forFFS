@@ -1,4 +1,5 @@
 #include "bpfem/io/AEDTParser.hpp"
+#include "bpfem/core/RunProfile.hpp"
 
 #include "bpfem/core/Utilities.hpp"
 
@@ -258,6 +259,7 @@ SweepDefinition selectedSweepDefinition(const std::string& text, const std::vect
 
 ProjectDefinition AEDTParser::parse(const std::filesystem::path& path, std::string_view design,
                                     std::string_view setup, std::string_view sweep) const {
+    const StageTimer timer(&RunProfile::projectImport);
     const std::string text = readTextFile(path);
     const auto sections = indexSections(text);
     const auto scope = selectDesign(text, sections, design);
@@ -355,6 +357,10 @@ void AEDTParser::parseMaterials(const std::string& text, const std::string& desi
         const auto name = captureValue(attributes, R"((?:^|\s)Name='([^']+)')");
         const auto material = captureValue(attributes, R"mat((?:^|\s)MaterialValue='"?([^'"]+)"?')mat");
         if (name && material) {
+            static const std::regex excluded(R"((?:^|\s)SolveInside\s*=\s*false(?:\s|$))");
+            if (*material == "pec" && std::regex_search(attributes, excluded)) {
+                project.excludedPecObjects.push_back(*name);
+            }
             const auto [entry, inserted] = project.bodyMaterials.emplace(*name, *material);
             if (!inserted && entry->second != *material) {
                 throw std::runtime_error("Conflicting AEDT material assignments for object '" + *name + "'");

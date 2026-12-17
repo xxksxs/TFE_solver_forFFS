@@ -140,7 +140,50 @@ std::string optionValue(const RunReport& report, const std::string& key) {
     return {};
 }
 
+void writeProfile(JsonWriter& w, const RunProfile& p) {
+    const auto stage = [&](const char* name, const RunProfile::Stage& metric) {
+        w.key(name);
+        if (!metric.calls) {
+            w.valueRaw("null");
+            return;
+        }
+        w.beginObject();
+        w.key("calls"); w.valueRaw(std::to_string(metric.calls));
+        w.key("elapsed_s"); w.value(metric.seconds);
+        w.endObject();
+    };
+    w.key("profile");
+    w.beginObject();
+    w.key("scope");
+    w.value("Inclusive wall seconds on the run thread, summed across calls and columns. "
+            "Null means unobserved. Do not add to phase or offline/online totals. "
+            "Assembly can include element integration. Corrected RHS includes triangular actions. "
+            "SparseMatrix::multiply overlaps linear residual checks, RHS construction, projection "
+            "and diagnostics. Recurrence residual may reuse the linear check's product. "
+            "Sample residual excludes field lifting. Copy bytes count only MGS candidate-to-work copies.");
+    stage("project_import", p.projectImport);
+    stage("mesh_import", p.meshImport);
+    stage("edge_topology", p.edgeTopology);
+    stage("port_eigensolve", p.portEigensolve);
+    stage("element_integration", p.elementIntegration);
+    stage("affine_assembly", p.affineAssembly);
+    stage("frequency_assembly", p.frequencyAssembly);
+    stage("modal_element_assembly", p.modalElementAssembly);
+    stage("modal_matrix", p.modalMatrix);
+    stage("linear_residual", p.linearResidual);
+    stage("sparse_multiply", p.sparseMultiply);
+    stage("wcawe_taylor", p.wcaweTaylor);
+    stage("wcawe_corrected_rhs", p.wcaweCorrectedRhs);
+    stage("wcawe_triangular_action", p.wcaweTriangularAction);
+    stage("wcawe_recurrence_residual", p.wcaweRecurrenceResidual);
+    stage("wcawe_sample_residual", p.wcaweSampleResidual);
+    w.key("wcawe_mgs_candidate_copy_bytes");
+    w.valueRaw(p.wcaweCorrectedRhs.calls ? std::to_string(p.wcaweMgsCandidateCopyBytes) : "null");
+    w.endObject();
+}
+
 void writeSweepMetrics(JsonWriter& w, const RunReport& report) {
+    writeProfile(w, report.profile);
     w.key("offline_build_s"); w.value(report.offlineBuildSec);
     w.key("port_linearization_s"); w.value(report.portLinearizationSec);
     w.key("lanczos_operator_s"); w.value(report.lanczosOperatorSec);

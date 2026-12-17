@@ -70,6 +70,24 @@ std::vector<SolveResult> PardisoBackend::solveFactorizedBatch(
 #endif
 }
 
+bool PardisoBackend::supportsCheckedBatch() const {
+#ifdef BPFEM_USE_MKL
+    return solver_.supportsCheckedBatch();
+#else
+    return false;
+#endif
+}
+
+std::vector<SolveResult> PardisoBackend::solveFactorizedCheckedBatch(
+    const std::vector<std::vector<std::complex<double>>>& rhsList, const SolverConfig&) {
+#ifdef BPFEM_USE_MKL
+    return solver_.solveFactorizedBatch(rhsList, true);
+#else
+    (void)rhsList;
+    throw std::runtime_error("Checked PARDISO batch requires Intel oneMKL");
+#endif
+}
+
 // 清除当前 PARDISO 分解状态。
 void PardisoBackend::clearFactorization() {
 #ifdef BPFEM_USE_MKL

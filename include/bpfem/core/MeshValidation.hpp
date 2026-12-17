@@ -2,12 +2,49 @@
 
 #include "bpfem/core/Math.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 
 namespace fem {
+
+using TriangleKey = std::array<int, 3>;
+
+inline TriangleKey triangleKey(TriangleKey nodes) {
+    std::sort(nodes.begin(), nodes.end());
+    return nodes;
+}
+
+struct TriangleKeyHash {
+    std::size_t operator()(const TriangleKey& key) const noexcept {
+        std::size_t hash = 0;
+        for (int node : key) hash = hash * 1000003 + static_cast<unsigned>(node);
+        return hash;
+    }
+};
+
+// Index only requested surface keys. A triangle needs one common volume
+// element, even when its three edges happen to occur in different cells.
+template<class IncludeCell>
+std::unordered_set<TriangleKey, TriangleKeyHash> unsupportedTraces(const Mesh& mesh, IncludeCell include) {
+    std::unordered_set<TriangleKey, TriangleKeyHash> pending;
+    pending.reserve(mesh.surfaceTriangles.size());
+    for (const auto& tri : mesh.surfaceTriangles) pending.insert(triangleKey(tri.vertexIds));
+    for (const auto& tet : mesh.tetrahedra) {
+        if (pending.empty()) break;
+        if (!include(tet)) continue;
+        auto v = tet.vertexIds;
+        std::sort(v.begin(), v.end());
+        pending.erase({v[0], v[1], v[2]});
+        pending.erase({v[0], v[1], v[3]});
+        pending.erase({v[0], v[2], v[3]});
+        pending.erase({v[1], v[2], v[3]});
+    }
+    return pending;
+}
 
 // File imports and in-memory models must reject the same invalid volume cells.
 template<std::size_t N>
