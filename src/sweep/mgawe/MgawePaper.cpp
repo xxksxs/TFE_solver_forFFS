@@ -65,9 +65,17 @@ std::vector<double> shiftPowers(const std::vector<double>& powers, double xi, in
 
 Series interpolateBand(const ProjectDefinition& project, const PortModeSolver& modes,
                        const Affine& affine, const std::vector<double>& grid,
-                       const std::vector<double>& expansions, const MgaweOptions& options) {
-    if (project.ports.size() != 2 || affine.portCoupling.size() != 2 ||
-        !project.ports[0].excited || !(project.ports[0].magnitudeW > 0) || project.ports[1].excited) {
+                       const std::vector<double>& expansions, const MgaweOptions& options,
+                       std::optional<std::size_t> unitIncident) {
+    int unitMode = -1;
+    if (unitIncident) {
+        unitMode = fastsweep::dominantVirtualPortsByProject(
+            modes, affine, static_cast<int>(project.ports.size())).at(*unitIncident);
+        if (unitMode < 0 || affine.portCoupling.size() != project.ports.size()) {
+            throw std::invalid_argument("MGAWE paper matrix requires one signal mode per wave port");
+        }
+    } else if (project.ports.size() != 2 || affine.portCoupling.size() != 2 ||
+               !project.ports[0].excited || !(project.ports[0].magnitudeW > 0) || project.ports[1].excited) {
         throw std::invalid_argument("MGAWE Chebyshev requires two single-mode wave ports with port 1 driven");
     }
     const auto& band = grid.empty() ? expansions : grid;
@@ -91,13 +99,13 @@ Series interpolateBand(const ProjectDefinition& project, const PortModeSolver& m
     // The degree-two volume law is reproduced exactly for any p >= 2.
     result.lambda = {result.lambda0, 2.0 * k * dk, dk * dk};
     const int n = std::max(options.matrixDegree, options.rhsDegree);
-    for (int v = 0; v < 2; ++v) {
+    for (int v = 0; v < static_cast<int>(affine.portCoupling.size()); ++v) {
         const auto& mode = fastsweep::virtualPortMode(modes, affine, v);
         if (mode.lumpedResistanceOhm || !(*left > mode.cutoffFrequencyHz())) {
             throw std::invalid_argument("MGAWE Chebyshev requires propagating wave ports throughout the band");
         }
         const auto& port = project.ports.at(affine.projectPortIndex[v]);
-        const Complex drive = affine.isExcitationMode[v]
+        const Complex drive = unitIncident ? Complex(v == unitMode ? 1. : 0.) : affine.isExcitationMode[v]
             ? std::polar(std::sqrt(port.magnitudeW), port.phaseDeg * pi / 180.0) : Complex{};
         std::vector<double> y(n+1);
         Vector b(n+1);

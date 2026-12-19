@@ -174,6 +174,89 @@ void checkEvanescentModalMgawe() {
     }
 }
 
+void checkThreePortFemPaper() {
+    const auto mesh = makeWavePortTestMesh();
+    const fem::EdgeTopology topology(mesh, 0);
+    fem::PortModeSolver modes(mesh, topology);
+    fem::ProjectDefinition project;
+    for (int i = 0; i < 3; ++i) {
+        auto mode = makePortMode(10 + i, i);
+        mode.cutoffWavenumberSquared = std::pow(2 * fem::pi * (0.5e9 + i * 0.15e9) / fem::c0, 2);
+        modes.setPrecomputed(10 + i, mode);
+        // Matrix columns must ignore the configured single-source amplitude and phase.
+        project.ports.push_back({3-i, 10+i, 1, i == 1, i == 1 ? 2. : 0., 31.});
+    }
+    fem::FEMAssembler assembler(mesh, project, topology, modes);
+    assembler.setBoundaryConditions({std::make_shared<fem::bc::WavePortBC>()});
+    fem::ResultExtractor extractor(project, modes);
+    std::ostringstream console;
+    fem::Logger log(console);
+    TracingSolver trace;
+    fem::sweep::SweepContext ctx{project, assembler, modes, extractor, trace, log, {}};
+    ctx.fullSMatrix = true;
+    struct Reports final : fem::sweep::SweepOutputSink {
+        mutable fem::fastsweep::FastSweepDiagnostics columns[3];
+        void diagnostics(const fem::fastsweep::FastSweepDiagnostics& d,
+                         std::optional<std::size_t> incident, fem::Logger*) const override {
+            if (incident) columns[*incident] = d;
+        }
+    };
+    auto reports = std::make_shared<Reports>();
+    ctx.outputSink = reports;
+    const std::vector<double> frequencies{1.e9, 1.13e9, 1.3e9, 1.6e9};
+    std::vector<Vector> fields[3];
+    ctx.wantsMatrixField = [](std::size_t, double) { return true; };
+    ctx.onMatrixFieldSolved = [&](std::size_t p, double f, const Vector& x) {
+        require(frequencies.at(fields[p].size()) == f, "FEM MGAWE field frequency");
+        fields[p].push_back(x);
+    };
+    fem::sweep::MgaweOptions options;
+    options.chebyshev = options.residualMoments = options.hermitianProjection = true;
+    options.matrixDegree = options.rhsDegree = 2;
+    options.expansions = {{1.13e9, 6}, {1.6e9, 5}};
+    options.reportedTrueResidualTolerance = 1.e-8;
+    fem::sweep::MgaweSweep sweep(project, assembler, modes, options);
+    const auto result = sweep.run(frequencies, ctx);
+    require(trace.sessions == 2 && trace.inputs.size() == 33, "FEM paper must share A0 across incidents");
+    require(result.matrixPoints.size() == frequencies.size(), "FEM paper matrix frequency count");
+    for (std::size_t p = 0; p < 3; ++p) {
+        const auto& diag = reports->columns[p];
+        require(diag.model == "chebyshev_lobatto_residual_hermitian" && diag.romDimension > 0
+                && diag.retainedColumns == diag.romDimension && diag.deflatedColumns + diag.romDimension == 11,
+                "FEM paper column diagnostics must include deflated local directions");
+        for (std::size_t k = 0; k < frequencies.size(); ++k) {
+            const double f = frequencies[k];
+            const auto& x = fields[p].at(k);
+            // Test the interpolated full system at nodes and a shifted expansion.
+            const double t = (f - 1.3e9) / 0.3e9;
+            const double w[] = {0.5*t*(t-1), 1-t*t, 0.5*t*(t+1)};
+            Vector ax(x.size()), b(x.size());
+            for (int j = 0; j < 3; ++j) {
+                Vector rhs;
+                const auto image = assembler.assemble(1.e9 + j*0.3e9, rhs, p).multiply(x);
+                for (std::size_t i = 0; i < x.size(); ++i) {
+                    ax[i] += w[j]*image[i];
+                    b[i] += w[j]*rhs[i];
+                }
+            }
+            requireRelative(ax, b, 1.e-9, "FEM paper column does not satisfy interpolated A and unit RHS");
+            const auto expected = extractor.extractMatrixColumn(f, p, x);
+            const auto& values = result.matrixPoints[k].values;
+            require(values.size() == 9, "Incomplete FEM paper matrix");
+            for (std::size_t i = 0; i < 3; ++i) {
+                requireNear(values[3*p+i], expected[i], 1.e-10, "FEM paper channel or normalization");
+            }
+            Vector rhs;
+            auto residual = assembler.assemble(f, rhs, p).multiply(x);
+            for (std::size_t i = 0; i < x.size(); ++i) residual[i] -= rhs[i];
+            const auto& sample = diag.residualSamples.at(k);
+            require(!sample.taylorRelative && sample.trueRelative &&
+                    std::abs(*sample.trueRelative - fem::fastsweep::norm2(residual)/fem::fastsweep::norm2(rhs)) < 1.e-9,
+                    "FEM paper must report the original system residual per incident");
+        }
+    }
+}
+
 void checkThreePortModalMgawe() {
     // A small algebraic fixture with three distinct single-DOF traces, unequal
     // cutoffs and a nonzero PP cross-block. Compare all nine complex entries.
@@ -343,6 +426,7 @@ void testMgawePaper() {
     checkEvanescentModalMgawe();
     checkModalMgawe();
     checkThreePortModalMgawe();
+    checkThreePortFemPaper();
     const auto mesh = makeWavePortTestMesh();
     fem::EdgeTopology topology(mesh, 0);
     fem::PortModeSolver modes(mesh, topology);
@@ -432,6 +516,30 @@ void testMgawePaper() {
     recurrence.run({1.0e9, 1.6e9}, context);
     require(trace.inputs.size() == 2, "Missing MGAWE residual solve");
     requireRelative(trace.inputs[1], defect, 1.e-9, "MGAWE residual direction does not match (3-6)");
+
+    // A deliberately small ROM and unequal port cutoffs make the two independent
+    // columns distinguishable. Reverse port order for the second legacy solve.
+    {
+        auto matrixContext = context;
+        matrixContext.fullSMatrix = true;
+        const std::vector<double> grid{1.0e9, 1.14e9, 1.6e9};
+        const auto full = recurrence.run(grid, matrixContext);
+        for (std::size_t p = 0; p < 2; ++p) {
+            auto source = project;
+            if (p) std::swap(source.ports[0].faceId, source.ports[1].faceId);
+            fem::FEMAssembler single(mesh, source, topology, modes);
+            single.setBoundaryConditions({std::make_shared<fem::bc::WavePortBC>()});
+            fem::ResultExtractor receive(source, modes);
+            fem::sweep::SweepContext legacyContext{source, single, modes, receive, solver, log, {}};
+            fem::sweep::MgaweSweep legacy(source, single, modes, options);
+            const auto reference = legacy.run(grid, legacyContext);
+            for (std::size_t i = 0; i < grid.size(); ++i) {
+                const auto& s = full.matrixPoints.at(i).values;
+                requireNear(s.at(2*p + p), reference.points.at(i).s11, 1.e-9, "FEM paper reflection vs legacy");
+                requireNear(s.at(2*p + 1-p), reference.points.at(i).s21, 1.e-9, "FEM paper transmission vs legacy");
+            }
+        }
+    }
 
     // When d=1 and p=2 the drive at xi=0 equals the DCT-I mean, while
     // the matrix retains its exact center value.

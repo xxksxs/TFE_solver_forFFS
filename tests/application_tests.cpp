@@ -96,8 +96,19 @@ void checkCommandLine() {
                     "Missing ALPS block configuration");
         }
     }
+    const auto paper = parse({"--sweep","mgawe","--mgawe-model","paper","--s-output","matrix"});
+    require(paper.fullSMatrix && !paper.modalTfe && !paper.preferFullSMatrix,
+            "Numerical FEM paper MGAWE must run as an explicit full matrix");
+    const auto modalWcawe = parse({"--sweep","wcawe","--port-method","tfe",
+                                   "--tfe-formulation","modal","--s-output","matrix"});
+    require(modalWcawe.modalTfe && modalWcawe.fullSMatrix && !modalWcawe.preferFullSMatrix,
+            "Modal WCAWE must preserve explicit full matrix selection");
     for (const auto& args : std::vector<std::vector<std::string>>{
-             {"--sweep","mgawe","--mgawe-model","paper","--s-output","matrix"},
+             {"--sweep","mgawe","--mgawe-model","residual","--s-output","matrix"},
+             {"--sweep","mgawe","--mgawe-model","paper","--s-output","matrix","--mgawe-adaptive"},
+             {"--sweep","mgawe","--mgawe-model","paper","--s-output","matrix","--port-method","analytic"},
+             {"--sweep","wcawe","--port-method","tfe","--tfe-formulation","modal","--s-output","legacy"},
+             {"--sweep","wcawe","--port-method","tfe","--tfe-formulation","modal","--s-output","matrix","--tfe-modes-per-port","2"},
              {"--tfe-formulation","modal"},
              {"--port-method","tfe","--tfe-formulation","typo"},
              {"--port-method","tfe","--tfe-formulation","legacy","--tfe-modes-per-port","2","--s-output","matrix"},

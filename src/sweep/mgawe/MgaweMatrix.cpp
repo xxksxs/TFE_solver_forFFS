@@ -51,23 +51,35 @@ struct MatrixReduction {
         const linalg::SolverConfig config{ctx.linearMaxIterations, ctx.linearTolerance};
         const int coefficientCount = options.polynomialProjection ? std::max(3, order) : order;
         auto buildSeries = [&](std::size_t incident) {
+            if (options.chebyshev) {
+                return mgawe::localPolynomial(columns[incident].polynomials.front(), frequency, order);
+            }
             return Builder::buildTaylorSeries(project, modes, affine, frequency,
                                                coefficientCount, variable, incident);
         };
         const auto firstIncident = incidents.front();
         auto firstSeries = buildSeries(firstIncident);
         Vector firstRhs;
-        const auto a0 = assembler.assemble(frequency, firstRhs, firstIncident);
+        auto a0 = assembler.assemble(frequency, firstRhs, firstIncident);
+        if (options.chebyshev) {
+            // A0 is common even off the Lobatto nodes. Correct it before factorization.
+            mgawe::correctConstant(a0, firstRhs, firstSeries, affine, modes, portVectors);
+        }
         linalg::FactorizedSolveSession session(ctx.solver, a0, config);
         int totalMoments = 0;
         for (const auto incident : incidents) {
             auto& column = columns[incident];
             auto series = incident == firstIncident ? std::move(firstSeries) : buildSeries(incident);
             const auto rhs = incident == firstIncident ? std::move(firstRhs)
+                : options.chebyshev ? Builder::rhsCoefficient(series, portVectors, 0)
                 : Builder::buildUnitPortRhs(modes, affine, frequency, incident);
-            auto moments = mgawe::generateLocalMoments(affine, series, portVectors, rhs, order,
-                                                        session, ctx.solver.name(), incident);
-            const auto solved = static_cast<int>(moments.size());
+            auto moments = options.residualMoments
+                ? mgawe::residualBasis(affine, series, portVectors, a0, rhs, order,
+                                       session, options.dropTolerance, column.diagnostics.orthogonalizationSec)
+                : mgawe::generateLocalMoments(affine, series, portVectors, rhs, order,
+                                               session, ctx.solver.name(), incident);
+            // Local residual deflation removes directions, never requested solves.
+            const auto solved = options.residualMoments ? order : static_cast<int>(moments.size());
             mgawe::mergeDirections(std::move(moments), column.basis, options.dropTolerance,
                                    column.diagnostics.orthogonalizationSec);
             totalMoments += solved;
@@ -79,7 +91,7 @@ struct MatrixReduction {
                 diag.factorizedSolveCallCount += solved;
                 diag.batchRhsMax = 1;
             }
-            if (options.polynomialProjection) column.polynomials.push_back(std::move(series));
+            if (options.polynomialProjection && !options.chebyshev) column.polynomials.push_back(std::move(series));
         }
         aggregate.expansionFrequenciesHz.push_back(frequency);
         aggregate.localOrders.push_back(totalMoments);
@@ -160,6 +172,12 @@ struct MatrixReduction {
         double residualSec = 0.0;
         for (auto& point : out.matrixPoints) {
             const auto* series = options.adaptiveTrueResidual ? nullptr : polynomial(column, point.frequencyHz);
+            // The band uses (f - center) / halfBandwidth, not Taylor coordinates.
+            std::optional<Series> translated;
+            if (options.chebyshev && series) {
+                translated = mgawe::localPolynomial(*series, point.frequencyHz, 1);
+                series = &*translated;
+            }
             const bool emitField = ctx.onMatrixFieldSolved && ctx.wantsMatrixField
                 && ctx.wantsMatrixField(incident, point.frequencyHz);
             Vector field;
@@ -191,7 +209,7 @@ struct MatrixReduction {
             if (reportResidual) {
                 const auto start = Clock::now();
                 diag.residualSamples.push_back(fastsweep::losslessResiduals(project, modes, affine,
-                    point.frequencyHz, field, series, incident));
+                    point.frequencyHz, field, options.chebyshev ? nullptr : series, incident));
                 residualSec += elapsed(start);
             }
         }
@@ -240,15 +258,24 @@ SweepResult MgaweSweep::runMatrix(const std::vector<double>& frequencies,
     const fastsweep::SparsePortVectors portVectors(affine, affine.K.size());
     const MatrixReduction reduction{project_, assembler_, portModeSolver_, options_, affine,
                                     portVectors, ctx, frequencies};
-    const auto projection = options_.useLastPolynomial ? Projection::Hermitian : Projection::Transpose;
+    const auto projection = (options_.hermitianProjection || options_.useLastPolynomial)
+        ? Projection::Hermitian : Projection::Transpose;
     std::vector<MatrixColumn> columns(portCount);
+    if (options_.chebyshev) {
+        assembler_.validateWavePortFrequencyDerivative();
+        for (std::size_t incident = 0; incident < portCount; ++incident) {
+            columns[incident].polynomials.push_back(mgawe::interpolateBand(
+                project_, portModeSolver_, affine, frequencies, initialExpansions, options_, incident));
+        }
+    }
     SweepResult out;
     out.matrixPoints.reserve(frequencies.size());
     for (double frequency : frequencies) {
         out.matrixPoints.push_back({frequency, Vector(portCount * portCount)});
     }
     out.lastFrequencyHz = frequencies.back();
-    const std::string modelName = options_.adaptiveTrueResidual ? "exact_port_frequency_law_taylor_basis"
+    const std::string modelName = options_.chebyshev ? "chebyshev_lobatto_residual_hermitian"
+        : options_.adaptiveTrueResidual ? "exact_port_frequency_law_taylor_basis"
         : options_.useLastPolynomial ? "wavenumber_taylor_last_expansion_2001"
         : options_.polynomialProjection ? "wavenumber_taylor_polynomial" : "exact_port_frequency_law";
     fastsweep::FastSweepDiagnostics aggregate;

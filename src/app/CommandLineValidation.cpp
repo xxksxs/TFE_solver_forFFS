@@ -28,10 +28,14 @@ void Parser::validate() {
     if (tfeFormulationSpecified && options.portMethod != PortMethod::Transfinite) {
         throw std::runtime_error("--tfe-formulation requires --port-method tfe");
     }
-    if (options.modalTfe && options.sweepStrategy != SweepStrategy::Direct &&
+    const bool modalWcawe = options.modalTfe && options.sweepStrategy == SweepStrategy::Wcawe;
+    if (modalWcawe && (!options.fullSMatrix || options.tfeModesPerPort != 1)) {
+        throw std::runtime_error("Modal TFE WCAWE requires --s-output matrix and one mode per port");
+    }
+    if (options.modalTfe && !modalWcawe && options.sweepStrategy != SweepStrategy::Direct &&
         !(options.sweepStrategy == SweepStrategy::Mgawe && options.mgaweModel == "paper") &&
         !(fixedBlock && options.fullSMatrix)) {
-        throw std::runtime_error("Modal TFE requires Direct, fixed MGAWE paper or fixed Block ALPS matrix output");
+        throw std::runtime_error("Modal TFE requires Direct, fixed MGAWE paper, WCAWE matrix or fixed Block ALPS matrix output");
     }
     if ((mgaweModelSpecified || degreeSpecified) && options.sweepStrategy != SweepStrategy::Mgawe) {
         throw std::runtime_error("MGAWE model and interpolation options require --sweep mgawe");
@@ -39,10 +43,12 @@ void Parser::validate() {
     if (degreeSpecified && options.mgaweModel == "taylor") {
         throw std::runtime_error("Interpolation degrees require a Chebyshev MGAWE model");
     }
+    const bool numericalPaperMatrix = options.mgaweModel == "paper" && options.fullSMatrix
+        && options.portMethod == PortMethod::Numerical;
     if (options.mgaweModel != "taylor"
-        && ((!options.modalTfe && (!sOutputSpecified || options.fullSMatrix)) || options.mgaweAdaptive
+        && ((!options.modalTfe && !numericalPaperMatrix && (!sOutputSpecified || options.fullSMatrix)) || options.mgaweAdaptive
             || options.mgaweAdaptiveTrueResidual || options.mgawe2001)) {
-        throw std::runtime_error("Chebyshev MGAWE requires fixed expansions and, outside modal TFE, explicit --s-output legacy");
+        throw std::runtime_error("Chebyshev MGAWE requires fixed expansions and explicit --s-output legacy except paper with modal TFE or numerical --s-output matrix");
     }
     if (options.mgaweAdaptiveTrueResidual && options.sweepStrategy != SweepStrategy::Mgawe) {
         throw std::runtime_error("--mgawe-adaptive-true-residual requires --sweep mgawe");

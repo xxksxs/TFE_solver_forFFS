@@ -80,7 +80,7 @@ bp_fem_solver.exe `
 | `--sweep-points` | 在所选频段均匀取指定点数。设为 1 时取频段算术中点 |
 | `--max-sweep-points` | 兼容旧工作流，限制所选 Setup 和 Sweep 的点数。希望明确指定输出点数时使用 `--sweep-points` |
 | `--port-method` | 数值端口、解析 TE10 或多模 TFE |
-| `--tfe-formulation` | 仅适用于 `--port-method tfe`。默认 `legacy` 保留全部端口迹，`modal` 显式替换，支持 Direct、固定 MGAWE paper 和固定 Block ALPS 矩阵 |
+| `--tfe-formulation` | 仅适用于 `--port-method tfe`。默认 `legacy` 保留全部端口迹，`modal` 显式替换，支持 Direct、固定 MGAWE paper、固定 Block ALPS 矩阵及 WCAWE 显式矩阵（只保留每端口一个主模） |
 | `--tfe-modes-per-port` | 每端口保留的 TE 模态总数，默认 1。显式替换时额外模式须全带倏逝 |
 | `--wave-port-extra-modes N` | 数值 Direct 或 VF 每个波端口附加的无激励 TE 端接数。默认 0 |
 | `--linear-solver` | 自动路由、PARDISO 直接法或迭代法 |
@@ -108,6 +108,10 @@ bp_fem_solver.exe `
 当前 AWE 逐场 Padé（`--awe-field-pade`）、MGAWE 固定点与自适应（`--mgawe-expansion`、`--mgawe-adaptive`、`--mgawe-2001`）以及 WCAWE 独立矩检查（`--wcawe-check-moments`）的参数和限制见[公式复现](optimization/awe-family/paper-reproduction.md)。
 
 七种策略的数学过程、实际实现符号和共用步骤汇总在[数学过程与源码](architecture/algorithm-map.md)。
+
+### 原生多端口基准
+
+[单次全矩阵验收脚本](../scripts/run_native_matrix.py) 显式指定 `--s-output matrix`。每个频点须有全部接收行和入射列。数值端口的固定 MGAWE 论文模式可用 `--port-method numerical --sweep mgawe --mgawe-model paper --s-output matrix`。显式 TFE-WCAWE 要求 `--port-method tfe --tfe-formulation modal --tfe-modes-per-port 1 --sweep wcawe --s-output matrix`。两者都应写出 `s_matrix.csv` 和 `s_matrix_ports.json`。兼容文件 `s_parameters.csv` 只含第一列的 S11 和 S21，不能用于判断矩阵是否齐全。参见[验证条件和测量记录](changes/2026-12-19-native-matrix.md)。
 
 ### Direct
 

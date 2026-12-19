@@ -81,7 +81,8 @@ int WcaweSweep::buildOffline(double expansionFrequencyHz,
 void WcaweSweep::buildColumns(const FEMAssembler::AffineSystem& affine,
                               const fastsweep::SparsePortVectors& portVectors, const SparseMatrix& a0,
                               std::vector<wcawe::Column>& columns, std::size_t firstIncident,
-                              linalg::FactorizedSolveSession& solveSession, const char* solverName) {
+                              linalg::FactorizedSolveSession& solveSession, const char* solverName,
+                              bool recordAllSolves) {
     using Builder = fastsweep::PolynomialPortMomentBuilder;
     // All referenced columns and models have their final addresses before
     // binding. The correction workspace must not move while callbacks borrow it.
@@ -118,9 +119,9 @@ void WcaweSweep::buildColumns(const FEMAssembler::AffineSystem& affine,
     const bool canRefine = solveSession.supportsResidualCorrection();
     auto accept = [&](wcawe::Column& column, const auto& rhs,
                       linalg::FactorizedSolveSession::CheckedSolve& checked, bool momentCheck) {
-        if (canRefine) {
+        if (canRefine || recordAllSolves) {
             const double initial = checked.solution.residual;
-            const int steps = solveSession.refineResidual(rhs, checked);
+            const int steps = canRefine ? solveSession.refineResidual(rhs, checked) : 0;
             column.build.linearSolves.push_back({initial, checked.solution.residual, steps, momentCheck});
             // Each correction is a scalar backsolve even in a shared batch.
             column.stats.factorizedRhsSolveCount += steps;

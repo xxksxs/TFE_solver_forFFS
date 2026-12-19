@@ -53,7 +53,14 @@ inline void checkMumpsWorkspace() {
     matrix.add(2, 2, {6., -2.});
     const Column expected{{1., -.3}, {-.4, 2.}, {3., 1.}};
     const auto rhs = matrix.multiply(expected);
+    const auto original = matrix.values();
     backend.factorize(matrix);
+    if (matrix.values() != original || matrix.multiply(expected) != rhs) {
+        throw std::runtime_error("MUMPS changed the original system used for residuals");
+    }
+    // The factorized API also supports a shorter-lived caller matrix. Neither
+    // the solve nor finalization may borrow its coordinates or values.
+    matrix = SparseMatrix{};
     for (int count : {1, 3, 4, 2, 1}) {
         std::vector<Column> batch(count, Column(3));
         batch.back() = rhs;
@@ -67,4 +74,18 @@ inline void checkMumpsWorkspace() {
             }
         }
     }
+    SparseMatrix singular(2);
+    singular.add(0, 0, 1.);
+    try {
+        backend.factorize(singular);
+        throw std::logic_error("MUMPS accepted a singular replacement system");
+    } catch (const std::runtime_error&) {
+        // A failed replacement must not leave the old factors accessible.
+    }
+    try {
+        backend.solveFactorized(rhs);
+    } catch (const std::logic_error&) {
+        return;
+    }
+    throw std::runtime_error("MUMPS retained stale factors after a failed replacement");
 }

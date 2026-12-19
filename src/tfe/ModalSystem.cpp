@@ -9,6 +9,7 @@
 #include <limits>
 #include <stdexcept>
 #include <unordered_set>
+#include <utility>
 
 namespace fem::tfe {
 
@@ -37,6 +38,44 @@ ModalSystem::ModalSystem(const FEMAssembler& assembler, const ProjectDefinition&
     const auto view = assembler.takeModalElements();
     prepareTrace(view.topology.edgeCount(), view.constrainedDofs, project, modes);
     assembleElements(view);
+}
+
+ModalSystem::ElectricTrace ModalSystem::assembleElectricTrace(
+    const FEMAssembler& assembler, const ProjectDefinition& project,
+    const PortModeSolver& modes, bool retainLift) {
+    ModalSystem system(assembler, project, modes);
+    check(system.modeCount() == system.portCount(),
+          "Electric trace requires exactly one propagating TE mode per port");
+    ElectricTrace trace;
+    auto& affine = trace.affine;
+    affine.K = std::move(system.stiffness_);
+    affine.M = std::move(system.mass_);
+    for (std::size_t p = 0; p < system.portCount(); ++p) {
+        const auto& port = project.ports[p];
+        // U^T M_gamma U = I was checked during trace preparation.
+        affine.portCoupling.push_back({{static_cast<int>(system.interior_ + p), 1.}});
+        affine.portCutoffSquared.push_back(system.scaling_.ports_[p].cutoffSquared);
+        affine.portFaceIds.push_back(port.faceId);
+        affine.projectPortIndex.push_back(static_cast<int>(p));
+        affine.isExcitationMode.push_back(port.excited);
+    }
+    trace.scaling = std::move(system.scaling_);
+    if (retainLift) {
+        trace.compactIndex = std::move(system.compactIndex_);
+        trace.weight = std::move(system.weight_);
+    }
+    return trace;
+}
+
+ModalSystem::Vector ModalSystem::ElectricTrace::lift(const Vector& electric) const {
+    if (compactIndex.empty()) throw std::logic_error("Electric trace field map was not retained");
+    check(electric.size() == affine.M.size(), "Wrong compact electric trace coordinate count");
+    Vector field(compactIndex.size());
+    for (std::size_t i = 0; i < field.size(); ++i) {
+        const int j = compactIndex[i];
+        if (j >= 0) field[i] = weight[i] * electric[j];
+    }
+    return field;
 }
 
 void ModalSystem::prepareTrace(std::size_t n, const std::unordered_set<int>& constrained,

@@ -9,7 +9,9 @@
 #include "bpfem/core/RunProfile.hpp"
 #include "bpfem/linalg/MumpsBackend.hpp"
 #include "bpfem/linalg/PardisoBackend.hpp"
+#include "bpfem/sweep/direct/DirectSweep.hpp"
 #include "bpfem/sweep/wcawe/WcaweSweep.hpp"
+#include "bpfem/tfe/TransfiniteElementBuilder.hpp"
 
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
 #include "bpfem/fastsweep/PolynomialMomentRecurrence.hpp"
@@ -672,8 +674,8 @@ static void checkExpansionStorage() {
     }
 }
 
-#if defined(BPFEM_USE_MKL) || defined(BPFEM_USE_MUMPS)
 namespace {
+#if defined(BPFEM_USE_MKL) || defined(BPFEM_USE_MUMPS)
 struct BatchWidthScope {
     static constexpr const char* key = "BPFEM_WCAWE_BATCH_WIDTH";
     const std::string previous = fem::detail::environmentValue(key);
@@ -686,6 +688,7 @@ struct BatchWidthScope {
     ~BatchWidthScope() { if (present) set(previous.c_str()); else unsetenv(key); }
 #endif
 };
+#endif
 
 struct GroupReports final : fem::sweep::SweepOutputSink {
     using Report = fem::fastsweep::FastSweepDiagnostics;
@@ -700,6 +703,107 @@ struct GroupReports final : fem::sweep::SweepOutputSink {
     }
 };
 
+void checkModalWcawe() {
+    using namespace fem::sweep;
+    const auto mesh = makeTfeGuide();
+    const fem::EdgeTopology topology(mesh, 0);
+    const fem::PortModeSolver modes(mesh, topology);
+    const fem::tfe::TransfiniteElementBuilder builder(mesh, topology, modes, {1});
+    fem::ProjectDefinition project;
+    // Unit columns must not inherit this non-unit, phased project excitation.
+    project.ports = {{2, 20, 1, true, 2.5, 47.}, {8, 10, 1}};
+    for (const auto& port : project.ports) modes.setMultiMode(port.faceId, builder.build(port.faceId));
+    fem::FEMAssembler assembler(mesh, project, topology, modes);
+    assembler.setBoundaryConditions({std::make_shared<fem::bc::WavePortBC>()});
+    fem::ResultExtractor extractor(project, modes);
+    DenseReferenceSolver reference;
+    std::ostringstream console;
+    fem::Logger log(console);
+    SweepContext direct{project, assembler, modes, extractor, reference, log, {}};
+    direct.fullSMatrix = direct.modalTfe = true;
+    const std::vector<double> grid{9.999e9, 10.e9, 10.001e9};
+    const auto expected = DirectSweep{}.run(grid, direct);
+
+    InexactExpansion solver;
+    SweepContext ctx{project, assembler, modes, extractor, solver, log, {}};
+    ctx.fullSMatrix = ctx.modalTfe = true;
+    const auto reports = std::make_shared<GroupReports>();
+    ctx.outputSink = reports;
+    ctx.wantsMatrixField = [](auto, auto) { return true; };
+    std::vector<std::vector<Complex>> lifted;
+    ctx.onMatrixFieldSolved = [&](auto incident, auto f, const auto& x) {
+        require(x.size() == topology.edgeCount(), "Modal WCAWE exported compact coordinates as a field");
+        lifted.push_back(extractor.extractMatrixColumn(f, incident, x));
+    };
+    WcaweOptions options;
+    options.order = 4;
+    options.residualDiagnostics = true;
+    const auto result = WcaweSweep(project, assembler, modes, options).run(grid, ctx);
+    require(solver.preparations == 1 && lifted.size() == 6 && result.matrixPoints.size() == grid.size(),
+            "Modal WCAWE must share one factorization and solve both columns");
+    require(reports->columns.size() == 2 && reports->summary.wcaweLinearSolves.size() == 2,
+            "Modal WCAWE missing per-column diagnostics");
+    for (std::size_t j = 0; j < 2; ++j) {
+        const auto& solves = reports->summary.wcaweLinearSolves[j].solves;
+        require(solves.size() == 4 && reports->columns[j].residualSamples.size() == grid.size(),
+                "Modal WCAWE did not check every RHS and frequency");
+        for (const auto& solve : solves)
+            require(solve.finalResidual <= 1.e-10, "Modal WCAWE accepted an inaccurate RHS");
+        for (std::size_t k = 0; k < grid.size(); ++k) {
+            const auto& s = result.matrixPoints[k].values;
+            for (std::size_t i = 0; i < 2; ++i) {
+                requireNear(s.at(2*j+i), expected.matrixPoints[k].values.at(2*j+i), 1.e-9,
+                            "Modal WCAWE did not reproduce the restricted-trace direct solution");
+                requireNear(lifted[j*grid.size()+k].at(i), s.at(2*j+i), 1.e-10,
+                            "Modal WCAWE field scaling or ordering disagrees with scattering");
+            }
+        }
+        const auto& middle = reports->columns[j].residualSamples[1];
+        require(middle.trueRelative && *middle.trueRelative < 1.e-10 &&
+                middle.taylorRelative && *middle.taylorRelative < 1.e-10,
+                "Modal WCAWE sampled the wrong equation at the expansion point");
+    }
+    // No retained K or global field map. This is the production S-only path.
+    options.residualDiagnostics = false;
+    auto checkPortsOnly = [&](auto& backend) {
+        SweepContext ports{project, assembler, modes, extractor, backend, log, {}};
+        ports.fullSMatrix = ports.modalTfe = true;
+        const auto stats = std::make_shared<GroupReports>();
+        ports.outputSink = stats;
+        const auto scattering = WcaweSweep(project, assembler, modes, options).run(grid, ports);
+        require(stats->summary.wcaweLinearSolves.size() == 2 && stats->summary.residualSamples.empty(),
+                "Modal WCAWE lost expansion solve diagnostics without sampled residuals");
+        for (const auto& column : stats->summary.wcaweLinearSolves) {
+            require(column.solves.size() == 4, "Missing modal WCAWE expansion RHS");
+            for (const auto& rhs : column.solves)
+                require(rhs.finalResidual <= 1.e-10, "Inaccurate modal WCAWE backsolve");
+        }
+        for (std::size_t k = 0; k < grid.size(); ++k)
+            for (std::size_t i = 0; i < 4; ++i)
+                requireNear(scattering.matrixPoints.at(k).values.at(i), result.matrixPoints[k].values[i],
+                            1.e-10, "Modal WCAWE storage release changed scattering");
+    };
+    checkPortsOnly(reference);
+#ifdef BPFEM_USE_MKL
+    fem::linalg::PardisoBackend pardiso;
+    checkPortsOnly(pardiso);
+    require(pardiso.factorizationStatistics().numericFactorizationCount == 1,
+            "Modal WCAWE repeated the PARDISO factorization");
+#endif
+#ifdef BPFEM_USE_MUMPS
+    fem::linalg::MumpsBackend mumps(fem::linalg::MumpsMode::InCore, 0.);
+    checkPortsOnly(mumps);
+    require(mumps.factorizationStatistics().numericFactorizationCount == 1,
+            "Modal WCAWE repeated the MUMPS factorization");
+#endif
+    ctx.fullSMatrix = false;
+    bool rejected = false;
+    try { WcaweSweep(project, assembler, modes, options).run(grid, ctx); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "Modal WCAWE silently switched to ordinary legacy port loading");
+}
+
+#if defined(BPFEM_USE_MKL) || defined(BPFEM_USE_MUMPS)
 void testThreePortGroup() {
     using namespace fem::sweep;
     BatchWidthScope scope;
@@ -784,12 +888,13 @@ void testThreePortGroup() {
     verify([] { return fem::linalg::MumpsBackend(fem::linalg::MumpsMode::InCore, 0.); });
 #endif
 }
-}  // namespace
 #endif
+}  // namespace
 
 // 验证 U 对角 breakdown 后立即停止，不允许跳过失败列继续访问下一阶 P_U。
 void testWcaweBreakdownStopsRecurrence() {
     checkExpansionStorage();
+    checkModalWcawe();
 #if defined(BPFEM_USE_MKL) || defined(BPFEM_USE_MUMPS)
     testThreePortGroup();
 #endif

@@ -4,7 +4,7 @@
 
 本节下表描述原外积方程。选择 [显式模态替换](../transfinite-element/README.md) 时，仅支持固定 `--mgawe-model paper`。可输出完整矩阵。矩阵的端口交叉块和端口自块按频率更新并一起插值，激励在配对归一化下对频率为一次函数。真实残差按式 (6.139) 的紧凑坐标计算。
 
-沿用 `--sweep mgawe --mgawe-points 3 --mgawe-order 12`，通过 `--mgawe-model` 选择路径。新增三种路径使用 `--s-output legacy`，要求双端口各留一个传播模，仅端口 1 激励、无损、带宽大于零。原 N 端口矩阵入口保持原实现。
+沿用 `--sweep mgawe --mgawe-points 3 --mgawe-order 12`，通过 `--mgawe-model` 选择路径。历史单列复现使用 `--s-output legacy`，要求双端口各留一个传播模，仅端口 1 激励、无损、带宽大于零。传统 FEM 的固定 `paper` 模式另支持 `--port-method numerical --s-output matrix`。每个物理端口保留一个全带传播模。以各列的单位入射分别插值激励，在每个展开点修正公共矩阵零阶项后只分解一次。各列独立进行残差矩递推、正交化和 Hermitian 投影，逐频读出全部接收端并扣除本列入射波。矩阵诊断的 `local_orders` 是各列请求阶数之和，逐列保留维数见 `incident_*/diagnostics.json`。其他非 Taylor 外积模式只支持旧单列输出。
 
 | 模式 | 系数 | 局部递推 | 最终检验 |
 |---|---|---|---|

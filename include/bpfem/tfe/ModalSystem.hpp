@@ -35,6 +35,22 @@ public:
         std::vector<Port> ports_;
     };
 
+    // One physical E coefficient per port. Unlike the power-wave formulation
+    // below, the frequency-dependent conversion belongs in the load and
+    // observations, not in K or M. Keep the volume lift only for field output.
+    struct ElectricTrace {
+        FEMAssembler::AffineSystem affine;
+        PortScaling scaling;
+        Vector lift(const Vector& electric) const;
+    private:
+        friend class ModalSystem;
+        std::vector<int> compactIndex;
+        std::vector<double> weight;
+    };
+    static ElectricTrace assembleElectricTrace(const FEMAssembler& assembler,
+                                               const ProjectDefinition& project,
+                                               const PortModeSolver& modes, bool retainLift);
+
     ModalSystem(const FEMAssembler& assembler, const ProjectDefinition& project,
                 const PortModeSolver& modes);
     // Full-volume reference path for independent verification.

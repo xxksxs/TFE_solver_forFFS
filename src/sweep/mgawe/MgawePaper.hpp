@@ -15,7 +15,8 @@ std::vector<double> shiftPowers(const std::vector<double>& powers, double xi, in
 
 Series interpolateBand(const ProjectDefinition& project, const PortModeSolver& modes,
                        const Affine& affine, const std::vector<double>& grid,
-                       const std::vector<double>& expansions, const MgaweOptions& options);
+                       const std::vector<double>& expansions, const MgaweOptions& options,
+                       std::optional<std::size_t> unitIncident = std::nullopt);
 
 Series localPolynomial(const Series& band, double expansionHz, int order);
 

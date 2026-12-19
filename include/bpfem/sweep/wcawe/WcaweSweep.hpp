@@ -85,7 +85,8 @@ private:
     void buildColumns(const FEMAssembler::AffineSystem& affine,
                       const fastsweep::SparsePortVectors& portVectors, const SparseMatrix& matrixAtExpansion,
                       std::vector<wcawe::Column>& columns, std::size_t firstIncident,
-                      linalg::FactorizedSolveSession& solveSession, const char* solverName);
+                      linalg::FactorizedSolveSession& solveSession, const char* solverName,
+                      bool recordAllSolves = false);
     void activateColumn(const FEMAssembler::AffineSystem& affine, const SparseMatrix& matrixAtExpansion,
                         wcawe::Column& column, std::size_t observationCount);
     void projectPolynomial(

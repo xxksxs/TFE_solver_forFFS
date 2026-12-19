@@ -35,6 +35,9 @@ WcaweSweep::WcaweSweep(const ProjectDefinition& project,
 // 执行论文一致的 WCAWE 扫频，并写出递推、U、正交性和 ROM 诊断。
 SweepResult WcaweSweep::run(const std::vector<double>& frequencies,
                             const SweepContext& ctx) {
+    if (ctx.modalTfe && !ctx.fullSMatrix) {
+        throw std::invalid_argument("Modal TFE WCAWE requires an S matrix");
+    }
     const double expansionHz = frequencies.empty()
         ? 0.5 * (project_.sweep.startHz + project_.sweep.endHz)
         : 0.5 * (frequencies.front() + frequencies.back());

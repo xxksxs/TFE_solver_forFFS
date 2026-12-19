@@ -4,10 +4,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #ifdef BPFEM_USE_MUMPS
@@ -30,6 +33,37 @@ MUMPS_INT toMumpsInt(std::size_t value) {
     }
     return static_cast<MUMPS_INT>(value);
 }
+
+// Only the verified MSVC x64 + ILP64 ZMUMPS interface passes the contiguous
+// real/imaginary pairs through mumps_c.c to Fortran without accessing them as
+// C structs. Keep a typed copy for all other ABIs and solve policies.
+bool canBorrowInput(const ZMUMPS_STRUC_C& mumps) {
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__) && defined(MUMPS_INTSIZE64)
+    using Value = std::complex<double>;
+    constexpr bool compatible = std::is_trivially_copyable_v<Value>
+        && sizeof(Value) == 2 * sizeof(double) && sizeof(Value) == sizeof(mumps_double_complex)
+        && alignof(Value) == alignof(mumps_double_complex)
+        && offsetof(mumps_double_complex, r) == 0 && offsetof(mumps_double_complex, i) == sizeof(double);
+    constexpr char version[] = "5.9.2";
+    return compatible && std::strcmp(MUMPS_VERSION, version) == 0
+        && std::strncmp(mumps.version_number, version, sizeof(version)) == 0
+        && mumps.sym == 2 && mumps.par == 1 && mumps.icntl[4] == 0 && mumps.icntl[17] == 0
+        && mumps.icntl[21] == 0 && mumps.icntl[34] == 0
+        && mumps.icntl[9] == 0 && mumps.icntl[10] == 0;
+#else
+    (void)mumps;
+    return false;
+#endif
+}
+
+std::uint64_t inputFingerprint(const std::vector<std::complex<double>>& values) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(values.data());
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (std::size_t i = 0; i < values.size() * sizeof(values[0]); ++i) {
+        hash = (hash ^ bytes[i]) * 1099511628211ULL;
+    }
+    return hash;
+}
 #endif
 
 }  // namespace
@@ -37,7 +71,7 @@ MUMPS_INT toMumpsInt(std::size_t value) {
 struct MumpsBackend::State {
 #ifdef BPFEM_USE_MUMPS
     ZMUMPS_STRUC_C handle{};
-    // Keep the original triplets through job -2, including unrefined solves.
+    // The portable path owns all three arrays through job -2.
     std::unique_ptr<MUMPS_INT[]> rows;
     std::unique_ptr<MUMPS_INT[]> columns;
     std::unique_ptr<mumps_double_complex[]> values;
@@ -135,7 +169,8 @@ void MumpsBackend::factorize(const SparseMatrix& matrix, const SolverConfig&) {
     // redundant zero-fill of the three trivial arrays, unlike resize().
     state->rows.reset(new MUMPS_INT[values.size()]);
     state->columns.reset(new MUMPS_INT[values.size()]);
-    state->values.reset(new mumps_double_complex[values.size()]);
+    const bool borrow = canBorrowInput(mumps);
+    if (!borrow) state->values.reset(new mumps_double_complex[values.size()]);
     for (std::size_t row = 0; row < n; ++row) {
         const int begin = offsets[row], end = offsets[row + 1];
         if (end < begin || static_cast<std::size_t>(end) > values.size()) {
@@ -152,12 +187,17 @@ void MumpsBackend::factorize(const SparseMatrix& matrix, const SolverConfig&) {
             state->rows[i] = static_cast<MUMPS_INT>(index + 1);
             state->columns[i] = column;
             // Complex symmetric transpose, without conjugation.
-            state->values[i] = {values[i].real(), values[i].imag()};
+            if (!borrow) state->values[i] = {values[i].real(), values[i].imag()};
         }
     }
     mumps.irn = state->rows.get();
     mumps.jcn = state->columns.get();
-    mumps.a = state->values.get();
+    // ZMUMPS 5.9.2, section 5.4.2.1: centralized assembled A is input only.
+    // The C interface has no const qualifier. Never dereference this view in C++.
+    const auto before = borrow ? inputFingerprint(values) : 0;
+    mumps.a = borrow
+        ? reinterpret_cast<mumps_double_complex*>(const_cast<std::complex<double>*>(values.data()))
+        : state->values.get();
     auto started = Clock::now();
     state->run(1);
     statistics_.symbolicAnalysisSec += elapsedSince(started);
@@ -166,6 +206,19 @@ void MumpsBackend::factorize(const SparseMatrix& matrix, const SolverConfig&) {
     state->run(2);
     statistics_.numericFactorizationSec += elapsedSince(started);
     ++statistics_.numericFactorizationCount;
+    if (borrow) {
+        // The 5.9.2 solve driver needs the original COO for postprocessing
+        // (ICNTL(10/11), see section 5.21.3). WCAWE checks the original CSR
+        // outside MUMPS. End the borrow before the caller can destroy it.
+        if (!canBorrowInput(mumps) || inputFingerprint(values) != before) {
+            throw std::runtime_error("MUMPS changed the input matrix or its solve policy");
+        }
+        mumps.a = nullptr;
+        mumps.irn = nullptr;
+        mumps.jcn = nullptr;
+        state->rows.reset();
+        state->columns.reset();
+    }
     state_ = std::move(state);
 #else
     (void)matrix;
@@ -211,6 +264,9 @@ void MumpsBackend::solveColumns(const std::vector<std::complex<double>>* rhsList
     }
     if (count == 0) return;
     auto& mumps = state_->handle;
+    if (!mumps.a && !canBorrowInput(mumps)) {
+        throw std::logic_error("MUMPS solve policy requires the original COO matrix");
+    }
     const auto n = static_cast<std::size_t>(mumps.n);
     const auto nrhs = toMumpsInt(count);
     auto& values = state_->rhsValues;

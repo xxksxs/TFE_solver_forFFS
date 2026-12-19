@@ -127,7 +127,9 @@ SweepResult MgaweSweep::run(const std::vector<double>& frequencies, const SweepC
         expansionFrequencies = {frequencies[frequencies.size() / 2]};
     }
     if (options_.chebyshev) {
-        if (ctx.fullSMatrix) throw std::invalid_argument("MGAWE Chebyshev requires --s-output legacy");
+        if (ctx.fullSMatrix && !(options_.residualMoments && options_.hermitianProjection)) {
+            throw std::invalid_argument("MGAWE Chebyshev matrix output requires the paper model");
+        }
         ctx.log.info("MGAWE Chebyshev-Lobatto matrix/RHS degrees: " +
             std::to_string(options_.matrixDegree) + "/" + std::to_string(options_.rhsDegree)
             + (options_.residualMoments ? ", residual moments" : ", raw moments")

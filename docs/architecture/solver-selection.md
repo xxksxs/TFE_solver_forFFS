@@ -2,6 +2,10 @@
 
 `--sweep` 决定在哪些频率建立全阶系统以及如何求响应。`--linear-solver` 决定如何解每个线性系统。因此 `--sweep direct` 也可以配合迭代后端，`--linear-solver direct` 则明确要求 PARDISO。
 
+## MUMPS 输入内存的生命周期
+
+[复对称 MUMPS 后端](../../src/linalg/MumpsBackend.cpp) 在已核实的 MSVC x64、64 位整数 ZMUMPS 5.9.2 集中装配、内存内非 BLR、关闭库内精化与误差分析等条件同时满足时，分析和分解借用输入矩阵的复数值区。分解前后复核控制条件与数值指纹，成功后解绑输入并释放坐标索引。其他配置保留独立值副本及坐标。WCAWE 的原矩阵残差校验和必要的外部回代精化仍然执行。此优化不承诺所有网格的进程峰值均下降。
+
 ## 后端路由
 
 [makeSparseSolver](../../src/factory/SparseSolverFactory.cpp) 读取 [Options](../../include/bpfem/core/SimulationConfig.hpp)。使用实际构建特性和 `run.json` 中的后端信息核对一次运行。
