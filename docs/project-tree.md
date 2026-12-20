@@ -4,7 +4,7 @@
 
 ## 项目总目录和正式仓库
 
-本机目录以 `TFE-FEM-solver/` 为起点。只检出求解器时，下表中只有正式仓库的受控文件随源码提供。
+本机目录以 `TFE-FEM-solver/` 为起点。只检出求解器时，下表中只有正式仓库的受控文件随源码提供。新工作区可另选项目总根，目录约定、通用工具与私有包见[工作区初始化与迁移](development-workflow/workspace-migration.md)。
 
 | 相对项目总目录的位置 | 用途和边界 |
 |---|---|
@@ -33,7 +33,9 @@ bp_filter/
 │   │   └── direct/ awe/ gawe/ mgawe/ wcawe/ alps/ vf/
 │   └── post/                      端口提取、校准、诊断和文件输出
 ├── tests/                         CTest 源码与小型夹具
-├── scripts/                       回归、比较和归档
+├── scripts/                       回归、比较、归档和工作区命令
+├── tools/workspace/               本地工作区管理工具
+├── .agents/skills/                变更、公式、证据和扫频四项流程
 ├── docs/                          使用、实现、验证与变更记录
 ├── AGENTS.md                      维护入口和约束
 └── README.md                      项目入口

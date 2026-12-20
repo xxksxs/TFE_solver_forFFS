@@ -8,6 +8,52 @@
 /out/
 /tmp/
 
+# Keep new research inputs, local registries, results and transfer packages
+# outside the checkout. Existing tracked files stay tracked. Test fixtures
+# are reviewed with the code. Ignore rules do not authorize deleting data.
+/TFE-Direct/
+/benchmark/
+/example/
+/exp*/
+/cases/
+/runs/
+/data/
+/workspace/
+/private/
+/backups/
+/项目管理/
+/算例/
+/实验/
+/论文/
+/归档/
+*.aedt
+*.aedt.*
+*.aedtz
+*.aedtresults/
+*.ngmesh
+*.s[0-9]*p
+*.opj
+*.opju
+*.vtu
+*.csv
+*.xlsx
+*.docx
+*.zip
+*.7z
+*.bundle
+workspace.json
+catalog.json
+experiment.json
+run.json
+run.json.pending
+timing.json
+diagnostics.json
+s_matrix_ports.json
+!/tests/fixtures/**/*.aedt
+!/tests/fixtures/**/*.ngmesh
+!/tests/fixtures/**/*.csv
+!/tests/fixtures/**/*.s[0-9]*p
+
 # CMake generated artefacts that may leak outside build/ on some setups.
 CMakeCache.txt
 CMakeFiles/
@@ -30,9 +76,6 @@ install_manifest.txt
 # Loose output files written next to the binary on smoke runs.
 *.crash.log
 /run.log
-/run.json
-/field_last.vtu
-/s_parameters.csv
 
 # =====================================================================
 # IDE / editor metadata.
@@ -123,8 +166,6 @@ Thumbs.db
 *_stdout.log
 /*_stdout.txt
 
-# Generated HFSS comparison reports. Keep the raw HFSS reference CSV files.
-/hfss_*_comparison.csv
+# Other generated HFSS comparison reports.
 /hfss_*_comparison.svg
-/hfss_*_summary.csv
 /hfss_*_notes.txt

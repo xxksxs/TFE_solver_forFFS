@@ -7,6 +7,9 @@
 - 修改物理或降阶算法先查[不变量](docs/primitives/invariants.md)和[公式映射](docs/architecture/algorithm-map.md)。区分端口外积与显式替换、普通转置与共轭转置、首列与全矩阵。
 - 按[检查入口](docs/development-workflow/after-editing.md)复核受影响分支。发布成功只说明已产生结果，精度还要核对原系统残差、停止原因和独立参照。
 
-按任务选读随仓的[变更复核](.agents/skills/bpfem-change-review/SKILL.md)或[论文公式与实现核查](.agents/skills/bpfem-formula-audit/SKILL.md)。仅检出仓库时可直接按[开发与维护](docs/development-workflow/README.md)查证，无需额外安装。
+四项流程随仓库检出，可直接按需打开，无需安装个人工具。
 
-若仓库同级有配套管理区，查旧资料可另读 `../.agents/skills/bpfem-evidence-lookup/SKILL.md`，比较扫频数据可另读 `../.agents/skills/bpfem-sweep-compare/SKILL.md`。
+- [变更复核](.agents/skills/bpfem-change-review/SKILL.md)和[论文公式与实现核查](.agents/skills/bpfem-formula-audit/SKILL.md)用于源码与验证审查。
+- [算例与证据查询](.agents/skills/bpfem-evidence-lookup/SKILL.md)和[扫频结果对照](.agents/skills/bpfem-sweep-compare/SKILL.md)用于追溯和比较。只读工作不建档、刷新、还原或重算。缺外部原件时列明未核项。
+
+换机、建空工作区或转移资料先读[工作区迁移](docs/development-workflow/workspace-migration.md)。通用工具随仓维护。新增算例、参考解、登记、实验、论文、图源和私有包留在仓外，不随代码上传。

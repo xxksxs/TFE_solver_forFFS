@@ -4,6 +4,7 @@
 
 | 阶段 | 要确定的事 | 入口 |
 |---|---|---|
+| 更换环境 | 只取代码、新建空管理区，还是按既有版本带回私有资料 | [工作区初始化与迁移](workspace-migration.md) · [构建环境](../testing/build-checks.md) |
 | 接手任务 | 哪个仓库、哪个版本、哪些文件和证据可用 | [接手指南](agent-handoff.md) · [变更记录](../changes/README.md) · [文档迁移记录](document-migration-plan.md) |
 | 编辑前 | 固定基线与输入，约定验收方法、文件负责人和复核人 | [编辑前准备](before-editing.md) · [按模块分工](../task-splitting/README.md) · [Git 变更建议](git-workflow.md) |
 | 修改实现 | 追踪调用方、接口、公式、输出与相应测试 | [实现与接口检查](during-editing.md) · [扩展点](../overview/extension-points.md) · [公式变更](change-policy.md#公式变更) · [算法映射](../architecture/algorithm-map.md) |

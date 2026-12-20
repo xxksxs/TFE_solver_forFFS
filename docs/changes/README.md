@@ -2,6 +2,7 @@
 
 每条记录对应一项可独立审查的变更。文件名为 `YYYY-MM-DD-主题.md`，同一任务的复测直接更新原记录。旧记录中的命令、测试数和结果对应当时的版本。当前可用测试见[测试入口](../testing/README.md)和[构建注册](../../cmake/Tests.cmake)，查旧文件见[历史证据索引](../validation/historical-evidence.md)。
 
+- [2026-12-20 工作区工具与跨机迁移](2026-12-20-workspace-migration.md)
 - [2026-12-20 文档入口与历史证据核验](2026-12-20-document-governance.md)
 - [2026-12-20 工程整合、数值复验与质量提升](2026-12-20-engineering-integration.md)
 - [2026-12-19 显式 TFE Block ALPS 端口拟合与带内选模](2026-12-19-alps-adaptive.md)

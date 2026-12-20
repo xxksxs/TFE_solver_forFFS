@@ -12,6 +12,7 @@
 
 | 任务 | 维护入口 |
 |---|---|
+| 换机、建立本地工作区、迁移私有资料 | [工作区初始化与迁移](development-workflow/workspace-migration.md) · [项目流程](../AGENTS.md) |
 | 安装、构建、启用 PARDISO 或 MUMPS | [本地构建](testing/build-checks.md) · [后端选择](architecture/solver-selection.md) |
 | 读入已有工程、选择参数、取回结果 | [使用手册](engineering-reference.md) · [命令行选项](cli-reference.md) · [最小运行](validation/minimum-run.md) |
 | 核实物理条件、离散和相位 | [物理与离散](primitives/README.md) · [端口](validation/port-validation.md) · [散射参数](validation/s-parameters.md) |

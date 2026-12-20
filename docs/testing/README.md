@@ -35,6 +35,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Quick tests failed or unavailable' }
 | [vector_fitting_tests](../../tests/vector_fitting_tests.cpp) · [vf_probe_sampling_tests](../../tests/vf_probe_sampling_tests.cpp) | 拟合、留出、探点、预算与盲检。区分 `fit-onemkl` 和 `fit-unavailable` |
 | [s_matrix_calibration_tests](../../tests/s_matrix_calibration_tests.cpp) | 完整矩阵的参考面与阻抗变换 |
 | [Python 工具与命令行](cli-smoke-tests.md) | 模块依赖、文档链接、帮助、发布、文件身份、Touchstone、对照指标与故障复现 |
+| [workspace_manager](../../tools/workspace/test_manager.py) · [workspace_transfer](../../tests/workspace_transfer_tests.py) | [工作区初始化与迁移](../development-workflow/workspace-migration.md)的隔离回归。需启用 Python 工具测试，缺 Git 时迁移测试跳过 |
 
 ### 快速扫频测试定位
 

@@ -56,6 +56,34 @@ set(BPFEM_MUMPS_RUNTIME_DLLS "D:/oneAPI/compiler/bin/libifcoremd.dll;D:/oneAPI/c
 
 Windows 构建时由[运行库预检](../../cmake/StageRuntime.cmake)先解析当前配置的实际文件。缺失、同名不同内容、切换来源时与现有文件冲突、停用后仍有先前暂存的库，都会中止并保留原文件。已管理的同一路径可正常更新。记录放在构建目录 `generated/bpfem-runtime`。早期构建未生成此清单，无法确认全部既有 DLL 的来源，首次迁移宜选用新目录。该检查不追踪 Windows 搜索路径中的所有间接依赖。
 
+### 可选的 Windows 顺序 ZMUMPS 配置
+
+换机后可显式选用[预载缓存](../../cmake/presets/WindowsSerialMumps.cmake)，对应 Windows x64、顺序双精度复数 ZMUMPS、动态 oneMKL 2025 的 ILP64 接口和 Intel 线程库。已核对的安装布局来自 MUMPS 5.9.2 和 oneMKL 2025.3。`mpiseq` 表示顺序 MPI 替代库，不能据此推定 BLAS 线程数。其他版本、整数宽度、并行 MUMPS 或独立 BLAS 布局另按上节设置。
+
+先安装相匹配的 oneMKL 与 Intel 编译器开发组件及运行库，准备来源可信且版本相符的外置顺序 MUMPS SDK。仓库不分发这些第三方二进制文件。三个变量均填写所选版本的绝对安装根目录，保留路径中的空格，无需额外引号。
+
+| 变量 | 根目录下应有的内容 |
+|---|---|
+| `BPFEM_MUMPS_ROOT` | `include/zmumps_c.h` 及配套头文件，`mumps_int_def.h` 定义 `MUMPS_INTSIZE64`，`lib/` 内有 `zmumps`、`mumps_common`、`pord`、`mpiseq` 四个静态库 |
+| `BPFEM_ONEMKL_ROOT` | `include/`、`lib/cmake/mkl/MKLConfig.cmake`、`lib/` 下的 ILP64 和线程等导入库、`bin/` 下对应的动态库及运行时选取的内核 |
+| `BPFEM_COMPILER_ROOT` | `lib/` 下的 Intel Fortran、数学和 OpenMP 链接库以及 `bin/` 下对应的运行库。静态归档会按库名请求部分依赖，预载缓存为此设置两个 SDK 的库搜索目录 |
+
+在已初始化 MSVC x64 的 Developer PowerShell 中执行。先检查路径，再用新的构建目录运行组合配置。不要同时指定指向另一套 SDK 的 `-MklDir`。
+
+```powershell
+$env:BPFEM_MUMPS_ROOT = Read-Host '顺序 ZMUMPS 安装根'
+$env:BPFEM_ONEMKL_ROOT = Read-Host 'oneMKL 2025 安装根'
+$env:BPFEM_COMPILER_ROOT = Read-Host '匹配的 Intel 编译器安装根'
+$cache = 'cmake/presets/WindowsSerialMumps.cmake'
+cmake -P $cache
+if ($LASTEXITCODE) { throw '请按报错核对 SDK 和目标架构' }
+$buildRoot = Join-Path 'build' ('serial-' + [guid]::NewGuid().ToString('N'))
+.\scripts\run-local-regression.ps1 -Profile mkl-mumps -Configuration Release -Suite all `
+    -DependencyCache $cache -BuildRoot $buildRoot
+```
+
+`cmake -P` 仅读取环境、头文件标识和所需文件路径。它不检验库内部 ABI，也不构建程序。正式配置后核对 `CMakeCache.txt` 中的 `MKL_DIR`、`OMP_LIBRARY`、`BPFEM_MUMPS_*` 和实际链接、暂存路径，再看 `cli_direct` 与 `cli_mumps` 是否注册并实际通过。未显式传入本预载文件时，原有构建方式和后端默认值保持不变。
+
 ## 检查头文件增量依赖
 
 此前受影响的中文 MSVC＋Ninja 构建曾生成乱码的 `msvc_deps_prefix`，导致 Ninja 漏记头文件，混用新旧对象。项目配置现在按编译器输出的原始字节识别前缀。如果旧目录已经丢失依赖记录，首次切换到修复后的配置时用新目录完成一次基线构建，此后可增量复用。

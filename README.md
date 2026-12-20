@@ -4,6 +4,8 @@ BP-FEM 读取同一设计的 AEDT 工程与 NGMesh 四面体网格，用 C++17 �
 
 [用户手册](docs/engineering-reference.md) · [命令行](docs/cli-reference.md) · [算法与源码](docs/architecture/algorithm-map.md) · [工程整合与实测](docs/engineering/README.md) · [文档索引](docs/README.md)
 
+**换电脑**可先检出仓库，直接使用下方夹具和[四项项目流程](AGENTS.md)。需要空白登记、实验目录或原有私有资料时，按[工作区初始化与迁移](docs/development-workflow/workspace-migration.md)选择对应步骤。外部算例和实验独立保管。
+
 ## 第一次运行
 
 在仓库根目录打开 PowerShell。需要 CMake 3.20 以上和带 C++ 桌面开发工具的 Visual Studio。以下命令使用原生 GMRES，不需商业数值库。单配置和可选后端见[构建说明](docs/testing/build-checks.md)。

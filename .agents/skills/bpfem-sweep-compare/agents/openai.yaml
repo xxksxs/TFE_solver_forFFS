@@ -1,0 +1,4 @@
+interface:
+  display_name: "BP-FEM 扫频对照"
+  short_description: "核对扫频精度、端口矩阵、参考解和配对耗时与内存的可比范围"
+  default_prompt: "用 $bpfem-sweep-compare 只读复核现有扫频结果的参考、逐频误差和计时口径，列明不可比项。"

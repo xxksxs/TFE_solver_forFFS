@@ -4,6 +4,7 @@
 
 | 任务 | 首选入口 | 最先核对 |
 |---|---|---|
+| 换机或管理本地资料 | [工作区初始化与迁移](development-workflow/workspace-migration.md) | 区分正式检出、私有备份和另行安装的依赖 |
 | 安装、构建与运行 | [构建检查](testing/build-checks.md) · [命令行](cli-reference.md) | 实际编入的后端与运行库 |
 | 复现一组小算例 | [最小配对算例](algorithms/README.md#最小配对算例) · [命令行验证](testing/cli-smoke-tests.md) | 原夹具声明两个模式，矩阵例用单模副本 |
 | 检查工程与网格 | [配对清单](cli-reference.md#配对清单) · [网格约定](primitives/mesh.md) · [端口校验](validation/port-validation.md) | 设计、设置、材料、端口 ID、方向、频率和输入哈希 |

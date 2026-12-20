@@ -10,7 +10,7 @@
 | 旧原型与实验副本 | `example/` 与 `TFE-Direct/` 同级，其中的 `example/bp_filter/` 是独立仓库。实验目录也可能有同名源码或程序。按原批次的提交、工作树和可执行文件摘要辨认，避免混用 |
 | 本机管理与证据 | `TFE-Direct/项目管理/` 存放本机索引和查询说明，正式算例库 `benchmark/` 与 `TFE-Direct/` 同级。按[历史证据索引](../validation/historical-evidence.md)查旧结果。只有仓库副本时注明缺少的外部证据 |
 
-进入正式仓库后按下表选读。对照[工程整合记录](../engineering/README.md)和[最近变更](../changes/README.md)确定哪些分支还需复验。
+进入正式仓库后可按[维护入口](../../AGENTS.md)选读随仓的四项流程。更换电脑或恢复私有资料见[工作区初始化与迁移](workspace-migration.md)。对照[工程整合记录](../engineering/README.md)和[最近变更](../changes/README.md)确定哪些分支还需复验。
 
 ## 按问题定位
 

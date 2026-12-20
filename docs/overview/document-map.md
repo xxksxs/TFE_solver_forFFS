@@ -17,6 +17,7 @@
 | 实现 | [架构](../architecture/README.md)管理模块、接口、生命周期、公式映射和决策。`overview/` 记录跨模块流程、边界和扩展入口 |
 | 验收 | [测试](../testing/README.md)管理执行方法和环境。[验证](../validation/README.md)管理方法口径、算例、证据和适用域。[整合实测](../engineering/README.md)记录带版本的横向结果 |
 | 维护 | [开发流程](../development-workflow/README.md)、[任务分工](../task-splitting/README.md)、[变更记录](../changes/README.md)分别管理修改规则、写入边界和已完成事项 |
+| 换机 | [工作区初始化与迁移](../development-workflow/workspace-migration.md)说明仓库、私有资料和本机依赖的边界，维护管理、备份和还原命令 |
 | 资料 | [文献入口](../references/README.md)、[历史档案](../history/README.md)保存出处。`superpowers/plans/` 是执行时的工作计划，完成状态回看对应变更记录 |
 
 ## 兼容入口

@@ -1,0 +1,4 @@
+interface:
+  display_name: "BP-FEM 算例与历史证据"
+  short_description: "只读追溯网格、运行与 HFSS 参考，区分原件、归档及未核项"
+  default_prompt: "用 $bpfem-evidence-lookup 只读核对已有扫频的参考与归档来源，列明相符、冲突和缺失项。"
