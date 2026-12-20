@@ -2,6 +2,17 @@
 
 先确定方程、坐标、频率、入射列和范数，再看残差阈值。求解器的 `status=ok` 说明已发布结果。求解线性系统、近似频率律和复数 S 精度各有独立证据。
 
+## 版本与停止条件
+
+| 版本与检查位置 | 阈值作用 | 如何判读 |
+|---|---|---|
+| [2026-11-24 审查版](../changes/2026-11-24-p1-run-correctness.md#论文扫频的显式真实残差验收) | 当时显式传入 `--require-true-residual` 可要求最终重构场达标 | 旧记录中的超差样例在暂存诊断标记 `unmet`，程序非零退出 |
+| [2026-11-25 调整](../changes/2026-11-25-wcawe-project-summary.md#已定策略与实现)后的[现行报告](../cli-reference.md#wcawe-与真实残差报告) | `--report-true-residual` 与旧别名写入[同一可选阈值](../../src/app/CommandLineSweep.cpp#L24-L30)。旧名另有[兼容告警](../../src/app/SimulationRunner.cpp#L205-L210) | 超差仍发布并标记 `unmet`。报告阈值不触发加阶、重选点或失败退出。跨截止被拒另查模型适用条件 |
+| 现行 WCAWE 展开点的[原系统回代](../../src/sweep/wcawe/WcaweOffline.cpp) | 每个右端使用[线性容差与递推上限中较严者](../../src/sweep/wcawe/WcaweExpansion.hpp#L36-L42)。支持修正的后端遇到残差过大时可[追加回代并复查原方程](../../include/bpfem/linalg/FactorizedSolveSession.hpp) | 仍未达标时停止求解，不能按上一行的报告选项继续发布 |
+| 现行 [MGAWE 真实残差自适应](../cli-reference.md#mgawe) | `--mgawe-adaptive-true-residual` 用独立选点阈值，和两个报告选项[互斥](../../src/app/CommandLineValidation.cpp#L76-L84) | 查 `stopping_reason`。达到阈值、耗尽展开点预算、没有可用的超差频点都可停止。后两种仍需核对未达标频率，见[单列](../../src/sweep/mgawe/MgaweAdaptive.cpp)和[矩阵逐列](../../src/sweep/mgawe/MgaweMatrix.cpp) |
+
+核对版本时，先查[默认配置](../../include/bpfem/core/SimulationConfig.hpp#L115-L133)和[解析与兼容测试](../../tests/application_tests.cpp)确认参数进入哪个字段，再看[波导回归脚本](../../scripts/true_residual_acceptance_smoke.mjs)怎样核对报告状态、发布的 S 表及受控拒绝。检查 WCAWE 校正次序请从[现行递推核对入口](../optimization/awe-family/wcawe-implementation-skill.md#现行递推核对入口)进入。
+
 ## 同一次扫频中的五种检查
 
 令 $A(f)x=b(f)$ 为所选端口模型在频率 $f$ 的全阶离散方程，$\widetilde A,\widetilde b$ 为实际用于投影的算子和右端。记 $V$ 为试探基，$L$ 为算法选用的左投影，$y$ 为约化解，$\hat x=Vy$ 为相应坐标下的重构场。若基随频率变化，各量均在当前频率评价。

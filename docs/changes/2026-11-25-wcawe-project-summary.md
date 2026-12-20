@@ -49,7 +49,7 @@ AWE 审查区分了先投影端口矩的默认 Padé 与按自由度建模的逐
 | Setup2 | 290,856 | 12／12 | 1／12 | 29.143 s | 0.0169 s | 33.564 s | 57 s |
 | RefinedB | 406,035 | 16／16 | 1／16 | 50.680 s | 0.0111 s | 56.382 s | 77 s |
 
-WCAWE 全流程从已有网格出发，包含工程读入和结果导出。HFSS 使用 4 核，表中只取归档的频率扫频阶段。线程资源和计时范围不同，本报告按各自阶段记录耗时。 [Setup2 WCAWE 运行记录](../../../../benchmark/IOStructure/results/2026-11-25-wcawe-hfss-fast-sweep/run.json) · [RefinedB WCAWE 运行记录](../../../../benchmark/IOStructure_406035/results/2026-11-25-wcawe-hfss-fast-sweep/run.json)
+WCAWE 全流程从已有网格出发，包含工程读入和结果导出。HFSS 使用 4 核，表中只取归档的频率扫频阶段。线程资源和计时范围不同，本报告按各自阶段记录耗时。 [Setup2 WCAWE 运行记录](../validation/historical-evidence.md#setup2-wcawe-20261125) · [RefinedB WCAWE 运行记录](../validation/historical-evidence.md#refinedb-wcawe-20261125)
 
 整理本报告时，运行归档的 `replay.py` 复算了 202 个配对频点，逐点 CSV 字节及汇总 JSON 与归档一致。按三个清单逐项复核了比较目录 19 个文件、Setup2 与 RefinedB 两个运行目录各 7 个文件的 SHA-256。原始 Touchstone、工程、网格、输出及可执行文件的对应指纹可在汇总 JSON 和运行记录中追溯。 [复算脚本](../../../../benchmark/comparisons/2026-11-25-wcawe-hfss-fast-sweep/replay.py) · [比较清单](../../../../benchmark/comparisons/2026-11-25-wcawe-hfss-fast-sweep/SHA256SUMS.txt) · [Setup2 清单](../../../../benchmark/IOStructure/results/2026-11-25-wcawe-hfss-fast-sweep/SHA256SUMS.txt) · [RefinedB 清单](../../../../benchmark/IOStructure_406035/results/2026-11-25-wcawe-hfss-fast-sweep/SHA256SUMS.txt)
 
@@ -59,3 +59,7 @@ WCAWE 全流程从已有网格出发，包含工程读入和结果导出。HFSS 
 - 原生 TFE 与广义 S 矩阵单列。现有 `--port-method tfe` 路径用数值波端口模装配多模算子，已做的烟测覆盖这一实现。模态自由度替换、倏逝支路、多激励和广义散射矩阵仍需各自的公式与基准。 [TFE 实施记录](../optimization/transfinite-element/tfe-plan.md)
 - ALPS 后续处理完整块 look-ahead、矩匹配和奇点策略。Radiation 的物理边界装配、APM 对剪切端口的识别及有损快扫另做验证。 [ALPS 方案](../optimization/alps-sweep/README.md) · [项目边界记录](2026-11-24-bpfem-project-audit.md#需决策的范围)
 - 已核验范围为列出的调用路径、夹具和 Windows MSVC 构建。原文算例的全面复现、Linux／macOS 运行验证和大型模型上的 OOC、BLR、Schwarz 性能仍无本批验证。 [构建与测试入口](../testing/README.md) · [审查覆盖表](2026-11-24-bpfem-project-audit.md#模块覆盖)
+
+## 2026-11-25 同批附件
+
+[报告 PDF](2026-11-25-wcawe-project-summary/WCAWE-project-summary.pdf) · [幅值图](2026-11-25-wcawe-project-summary/figures/s_parameter_magnitudes.pdf) · [逐点相对偏差图](2026-11-25-wcawe-project-summary/figures/s_parameter_relative_deviation.pdf) · [LaTeX 源稿](2026-11-25-wcawe-project-summary/report.tex) · [源稿与两幅图的压缩包](2026-11-25-wcawe-project-summary/WCAWE-project-summary-LaTeX.zip)

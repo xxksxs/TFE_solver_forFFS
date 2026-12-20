@@ -19,4 +19,8 @@
 
 ## 证据位置
 
+> **2026-12-20 归档后的查证方式**。下段保留整合时的存放位置。`integrate20/ledger/index.csv` 的 8,518 条记录中，6,978 项留在原位，另 1,540 项在本机归档 `20261220-old-runs/02-integration.zip`。
+>
+> 查单项时在清单的 `path` 前补 `TFE-Direct/integrate20/`，按[查证示例](../validation/historical-evidence.md#如何核对原件)用原路径与完整 SHA-256 核对。复核整份清单时，在配套工作区的 `TFE-Direct/` 下运行 `python -B -X utf8 项目管理/维护/lookup_evidence.py --ledger`。该工具和原始资料仅在本机提供。
+
 额外实验保存在本地 `TFE-Direct/integrate20/`，与仓库、论文和历史实验分开。`PROGRESS.md` 逐阶段记录实际改动、失败和复测。`base` 保存整合前源码、构建和实跑，`dev` 为修复期间复测。`merges` 保存按文件审阅的独立增量。各实验子目录保留实际命令和结果，不能将不同目录中的时间或峰值拼成同一组。仓库外输入和历史证据不会随源码分发。

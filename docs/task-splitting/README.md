@@ -1,6 +1,19 @@
 # 按模块分工与验证
 
-先读[修改规范](../development-workflow/change-policy.md)，明确任务目标、允许写入的目录、输入版本、数学或接口不变量和可验收的输出。各模块可独立调查。配置、公共头、构建清单和结果格式若被多项任务同时涉及，每个共享文件指定一位负责人合并。交接时按[模板](../development-workflow/handoff-template.md)列明已执行命令、结果、失败与缺口。角色分工可参考[协作建议](model-routing.md)。
+先按[修改规范](../development-workflow/change-policy.md)确定目标、允许改动的文件、输入版本、关键不变量与验收条件。各模块可独立调查。配置、公共头、构建清单和结果格式涉及多人时，每个共享文件指定一位负责人合并。复核者从调用方或输出端独立验证，按[交接模板](../development-workflow/handoff-template.md)留下命令、实测、失败与缺口。
+
+## 按风险分配职责
+
+分工看任务所需能力和可验证的证据。旧分类可从[原分工页](model-routing.md)定位。
+
+| 任务 | 负责范围和交付证据 | 复核重点 |
+|---|---|---|
+| 文档和路径核查 | 核对指定说明页、命令摘要、路径与解析器中的简单正则表达式。保留出处、链接检查和未核项 | 由专题维护者核对来源。涉及 FEM 推导、模态归一化或数值稳定性时，请数值模块负责人复核 |
+| 局部代码与接口 | 列明 C++ 文件和接口消费者，同步 CLI 或输出字段。提供正常例、反例和验证命令 | 由调用方核对参数传递、兼容行为与实际输出 |
+| 数值与物理 | 按[关键不变量](../primitives/invariants.md)和[验证索引](../validation/README.md)核对装配、端口模态、残差、稳定性及 S 参数。交付对应公式、配置和误差证据 | 由复核者使用独立判据检查方向、归一化、适用域和最坏点 |
+| 跨模块审查 | 从一条具体不变量追到输入、实现、测试与输出，列出冲突、风险及受影响文件 | 由负责合并的人核对链接、[相关回归](../testing/regression-checklist.md#按风险选择对应回归)、未覆盖项及处置依据 |
+
+## 按模块定位文件与验证
 
 | 任务 | 首先核对 |
 |---|---|
@@ -10,9 +23,9 @@
 | [稀疏求解和预条件](solver-tasks.md) | 实际后端、原系统残差、分解和会话复用 |
 | [扫频算法](../overview/extension-points.md#新增扫频策略) | [数学映射](../architecture/algorithm-map.md)、输出网格、实际全阶工作、保留秩与判停 |
 | [后处理与发布](post-processing-tasks.md) | 复 S 列序、场重建、校准及结果身份 |
-| [文档与引用](documentation-tasks.md) | 实现、设计、实测和历史命令的界限 |
+| [文档与引用](../development-workflow/after-editing.md#文字链接和参数) | 实现、设计、实测和历史命令的界限。[旧任务页](documentation-tasks.md)保留原址 |
 
-以下任务页的 CTest 命令均从仓库根目录执行。先按[构建检查](../testing/build-checks.md)完成对应构建，将 `$build` 设为实际目录。用 `ctest --test-dir $build -C Release -N` 对照[注册表](../../cmake/Tests.cmake)，核对执行结果中有没有漏项、跳过或仅检验缺依赖的分支。改动数值路径后，再用[配对夹具](../validation/minimum-run.md)和[完整矩阵对照](../algorithms/README.md#最小配对算例)验证有关的配置。根目录的 `current.ngmesh` 配套 `IOStructure.aedt`，不可直接套用默认工程名。
+上表各任务页的 CTest 命令均从仓库根目录执行。先按[构建检查](../testing/build-checks.md)完成对应构建，将 `$build` 设为实际目录。用 `ctest --test-dir $build -C Release -N` 对照[注册表](../../cmake/Tests.cmake)，核对执行结果中有没有漏项、跳过或仅检验缺依赖的分支。改动数值路径后，再用[配对夹具](../validation/minimum-run.md)和[完整矩阵对照](../algorithms/README.md#最小配对算例)验证有关的配置。根目录的 `current.ngmesh` 配套 `IOStructure.aedt`，不可直接套用默认工程名。
 
 ## 早期接口迁移记录
 

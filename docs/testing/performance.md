@@ -56,6 +56,18 @@ VF 拟合运行要看 `fit_accuracy` 与非空校验频率。`adaptive-probe` �
 | `offline_build_s`、`online_sweep_s` | 各策略定义的离线建模与在线求值。对照[算法](../algorithms/README.md)与日志确认所含内容 |
 | `peak_working_set_gb` | `peak_memory_mb` 是 MiB。按 $2^{20}/10^9$ 转为十进制 GB。Windows 记本进程工作集高水位，阶段结束时读到的累计峰值不能定位瞬时分配点 |
 
+## 与 HFSS 对照时的计量边界
+
+上面的脚本适用于同后端程序配对。[比较器](../../scripts/compare_runs.py)发现后端不同或未记录时会列出 `timing_exclusions`。跨软件请单列如下信息，先按[逐频散射参数验证](../validation/s-parameters.md#先确认可以比较的样本)核对参考面、归一化、频率、全部入射列与输出范围，再按[HFSS 比较](../engineering-reference.md#hfss-比较)选幅值或可校准的通道。精度对照与等工作量计时分别判定。
+
+| 指标 | BP-FEM | HFSS |
+|---|---|---|
+| 扫频耗时（s） | 取 `Frequency-domain solve`，记录该阶段内的场回调和诊断。若分进程逐列求解，所有实际入射的时长相加 | 记录设计、Setup 和 Discrete、Fast 或 Interpolating 类型。若 Profile 单列 `Frequency Sweep`，只取该段，制网、自适应和数据导出另计。缺分段时标为未分离 |
+| 全程耗时（s） | 分列程序内总时间和外部墙钟，见[时间与内存](../primitives/output.md#时间与内存) | 明确启动、读工程、求解、保存和退出哪些阶段在计时内。只取到扫频记录时不填全程耗时 |
+| 峰值与进程范围 | Windows 取本求解进程采样时的累计工作集峰值。多次串行入射取各进程峰值中的较大者，保留每列原值 | `hf3d` 求解进程、整棵进程树和 Profile 报告值分别记录。注明监测起止、采样间隔、子进程范围与原单位。进程树取各采样时刻同时在用的工作集之和的峰值，不能相加各进程历次峰值 |
+
+十进制 GB 按字节数除以 `10^9`。保留原始 MiB、KiB 或库内估算标签。若计时阶段、峰值定义、实际求解列数、网格或精度预算无法对齐，保留原始观测和差异说明，避免据此给出同条件加速比或节省率。
+
 ## 判读降阶和场输出
 
 `compare_runs.py` 的每一方及 `benchmark_pair.py` 的每一轮均保留 `stopping_reason`。对 ALPS 同时检查 `alps_port_degree`、`lanczos_block_steps`、`alps_selection_status`、`alps_selection_accepted`、`alps_selected_count`、`alps_background_count` 和实际 `rom_dimension`。选模不通过的有效输出可以使用完整基。候选数和背景数描述选择过程，只有确认接受的情形才用于解释压缩结果。未记录字段保持为空。

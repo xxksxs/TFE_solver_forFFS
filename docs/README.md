@@ -2,6 +2,12 @@
 
 [首次构建与五点波导](../README.md#第一次运行)从纯 C++ 配置开始。已具备 oneMKL 时可用[单模配对算例](algorithms/README.md#最小配对算例)核对全矩阵扫频。两条路径对端口模式数的要求不同。
 
+在本地打开本页即可沿相对链接查阅仓库文档，外部工程和历史归档另行保存。
+
+- **查现行规则**。参数、默认值和适用组合见[命令行参考](cli-reference.md)，结果身份与字段见[输出约定](primitives/output.md)，修改和兼容要求见[修改规范](development-workflow/change-policy.md)。
+- **复核旧证据**。先按日期查[变更记录](changes/README.md)，再从[历史证据索引](validation/historical-evidence.md)核对原路径、版本和摘要。仅有仓库副本时，注明未能核验的本机资料。
+- **按流程操作**。要运行或复算，按[使用手册](engineering-reference.md)和[验证流程](validation/validation-workflow.md)选取输入与判据。维护代码从[接手指南](development-workflow/agent-handoff.md)进入。
+
 ## 按任务查阅
 
 | 任务 | 维护入口 |
@@ -13,7 +19,7 @@
 | 查公式、复杂度、命令和实现 | [算法选择](algorithms/README.md) · [数学过程与源码](architecture/algorithm-map.md) · [参考资料](references/README.md) |
 | 跟踪数据流或扩展模块 | [架构与决策](architecture/README.md) · [工程目录](project-tree.md) · [运行流程](overview/runtime-flow.md) · [扩展点](overview/extension-points.md) |
 | 复现、诊断和定位误差 | [测试入口](testing/README.md) · [验证路径](validation/README.md) · [稳定性](validation/numerical-stability.md) · [排错](validation/failure-signatures.md) |
-| 研究精度、时间和内存 | [资产清单](validation/asset-inventory.md) · [测量方法](testing/performance.md) · [本次整合与证据](engineering/README.md) |
+| 研究精度、时间和内存 | [资产清单](validation/asset-inventory.md) · [测量方法](testing/performance.md) · [2026-12-20 整合实测](engineering/README.md) |
 | 接手项目和安排修改 | [接手指南](development-workflow/agent-handoff.md) · [开发流程](development-workflow/README.md) · [技术债](engineering/technical-debt.md) · [变更记录](changes/README.md) |
 | 查找历史结果及方案沿革 | [优化专题](optimization/README.md) · [历史入口](history/README.md) · [迁移记录](development-workflow/document-migration-plan.md) |
 

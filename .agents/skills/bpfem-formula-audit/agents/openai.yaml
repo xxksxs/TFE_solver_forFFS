@@ -1,0 +1,4 @@
+interface:
+  display_name: "BP-FEM 公式与实现核查"
+  short_description: "沿实际调用链核对论文公式、数学约定和降阶分支，区分等价变换与实现偏差"
+  default_prompt: "用 $bpfem-formula-audit 只读核对 MGAWE 与 WCAWE 曲线接近的原因，说明哪些证据能区分合理共享与误用。"

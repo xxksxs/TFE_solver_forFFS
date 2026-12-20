@@ -2,6 +2,31 @@
 
 [配对命令和基线复算](../../algorithms/README.md)适用于当前 CLI。[公共展开与报告](paper-reproduction.md)说明不同误差量。[WCAWE 专题](wcawe-skill.md)给出实际保护阈值。以下数学单测中的精度目标面向可控小矩阵，与大网格上的运行时保护分开。历史 HFSS 测量和当时目标保留在原算例下。
 
+## 按检查目的选阈值
+
+以下三表区分测试源码中的具体断言、运行时生效的判据与原项目预算。下文保留完整的数学用例、原命令和历史条件。测试源码只表明覆盖意图，执行结果要看相应构建与运行记录。
+
+### 小矩阵断言
+
+| 检查 | 具体测试与判读 |
+|---|---|
+| 矩、Padé 与投影 | [矩及 Padé 测试](../../../tests/fastsweep/MomentsAndPade.cpp)对指定标量矩和若干系数、函数值用 `1e-14` 检查。[复基投影测试](../../../tests/fastsweep/GalerkinProjection.cpp)分别检验普通与共轭转置。[第 1 节](#1-数学单测)列的是构造用例与目标，逐项覆盖须回查具体断言 |
+| WCAWE 校正递推 | [testPolynomialWcaweRecurrence](../../../tests/fastsweep/WcaweRecurrence.cpp)要求式 (7) 残差与正交误差各小于 `1e-11`，式 (8) 基关系及单位 U 恢复误差各小于 `1e-12`，传统矩的子空间投影误差小于 `1e-10`。另有非交换三角块反例，见[校正次序](wcawe-implementation-skill.md#现行递推核对入口) |
+
+### 现行运行保护和诊断
+
+| 阶段 | 生效范围与后果 |
+|---|---|
+| WCAWE 展开点与递推 | [展开点回代](../../../src/sweep/wcawe/WcaweExpansion.hpp#L36-L42)取用户线性容差与 `1e-10` 中较严者。[递推](../../../src/sweep/wcawe/PolynomialWcaweRecurrence.cpp)的相对残差和正交误差上限均为 `1e-10`。启用 `--wcawe-check-moments` 后[独立矩投影](../../../src/sweep/wcawe/WcaweOffline.cpp)上限为 `1e-8`。这些超限会导致求解失败。相关列停止另看[实际保留维数](wcawe-skill.md#端口坐标与求解统计) |
+| 重构场与选点 | 在支持的分支中，`--report-true-residual` 超差可发布并记 `unmet`。MGAWE 的 `--mgawe-adaptive-true-residual` 使用独立选点阈值。按[版本与停止条件](../../validation/residual-expectations.md#版本与停止条件)和[逐频样本](../../validation/residual-expectations.md#从报告追到具体频点)区分模型误差和原系统残差 |
+
+### 历史精度预算
+
+| 原算例 | 原目标和对应条件 |
+|---|---|
+| BP filter | [第 0 节](#0-bp-filter-外部基准)列出 Direct 与 HFSS 幅值差 `2e-2`、通带 `0.2 dB` 的目标。[第 3 节](#3-原算例的历史验收要求)的 `0.01 dB` 和 `0.05 dB` 分别限于 AWE 窄带与 GAWE/MGAWE 原宽带用例 |
+| IOStructure | 第 3.3 节为 290,856 个四面体、首列 Q12 的历史预算。S11、S21 幅值相对 L2 分别不高于 1.0%、1.2%，95 GHz 对 Direct 的复数误差另验。四端口矩阵按[实际通道和配对键](../../validation/s-parameters.md#先确认可以比较的样本)复核 |
+
 ## 0. BP Filter 外部基准
 
 历史 BP filter 的 `wg_bp_filter_S_parameters.csv` 是 HFSS 幅值参考。当前项目总目录下见 `benchmark/wg_bp_filter/results/hfss_s_parameters.csv`。与其配套的 `project`、网格和实际来源须另行核对。列名如下。

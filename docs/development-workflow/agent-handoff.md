@@ -2,7 +2,15 @@
 
 ## 确认正在维护的版本
 
-在含 `CMakeLists.txt`、`cmake/`、`include/bpfem/` 和 `src/` 的仓库根目录操作。按[编辑前准备](before-editing.md)核对分支、HEAD、暂存、未暂存及新增文件。对照[工程整合记录](../engineering/README.md)和[最近变更](../changes/README.md)找出其后还需验证的分支。实验副本、历史构建和主工作树的文件名可能相同。
+先确认任务是查证、复算还是修改，并核对涉及的目录。跨目录接手时，本机有三类位置容易混淆。
+
+| 位置 | 如何辨认与使用 |
+|---|---|
+| 正式仓库 | 本机为 `TFE-Direct/bp_filter/`，根目录含 `CMakeLists.txt`、`cmake/`、`include/bpfem/` 和 `src/`。在实际检出目录用 `git rev-parse --show-toplevel` 和 `git rev-parse HEAD` 确认根目录与版本，再按[编辑前准备](before-editing.md)核对暂存、未暂存和新增文件 |
+| 旧原型与实验副本 | `example/` 与 `TFE-Direct/` 同级，其中的 `example/bp_filter/` 是独立仓库。实验目录也可能有同名源码或程序。按原批次的提交、工作树和可执行文件摘要辨认，避免混用 |
+| 本机管理与证据 | `TFE-Direct/项目管理/` 存放本机索引和查询说明，正式算例库 `benchmark/` 与 `TFE-Direct/` 同级。按[历史证据索引](../validation/historical-evidence.md)查旧结果。只有仓库副本时注明缺少的外部证据 |
+
+进入正式仓库后按下表选读。对照[工程整合记录](../engineering/README.md)和[最近变更](../changes/README.md)确定哪些分支还需复验。
 
 ## 按问题定位
 

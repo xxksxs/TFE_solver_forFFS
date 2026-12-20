@@ -1,5 +1,7 @@
 # 端口与出参校验整改
 
+> **版本提示**。下文显式指定 `--require-true-residual` 后超差退出的记录对应 2026-11-24 审查版。自 2026-11-25 起，该参数是 `--report-true-residual` 的兼容别名，超差本身只标记 `unmet`，仍发布已算出的结果。见[现行 CLI 的两个报告选项](../cli-reference.md#wcawe-与真实残差报告)与[残差判读表](../validation/residual-expectations.md#版本与停止条件)。
+
 基线为 `72318cb139f9d27e96d135f485a1092709ae8fde`。整改在 `agent/human-readable-readme` 的 BP-FEM 工作树中集成。数值对照使用现有小波导与 IOStructure 夹具。运行产物写入独立临时目录。
 
 ## 端口和激励

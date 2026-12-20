@@ -1,0 +1,4 @@
+interface:
+  display_name: "BP-FEM 变更复核"
+  short_description: "沿变更追踪行为契约和负例，按实际影响选择回归并核实交付证据"
+  default_prompt: "用 $bpfem-change-review 只读审查输出绑定，说明现有检查能否识别被替换的 CSV。"

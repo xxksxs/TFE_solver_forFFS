@@ -40,10 +40,12 @@ python -B scripts/compare_s_matrix.py --solver-run $run --hfss $reference `
 
 主通道是 $S_{31}$。Setup2 上 WCAWE 最大幅值偏差发生在 100 GHz，完整矩阵的最大奇异值也略高于 1。比较器保留这些观测。HFSS 两档扫频日志分别为 57 s 与 77 s，和 BP-FEM 全流程的计时边界各自保留。复数相位的跨软件判定仍需独立对齐端口模极性、参考面和参考阻抗。 [Setup2 WCAWE](../../tmp/nport-20261125/ios-matrix/setup2-wcawe-metrics/s_matrix_comparison.json) · [Setup2 MGAWE](../../tmp/nport-20261125/ios-matrix/setup2-mgawe-metrics/s_matrix_comparison.json) · [RefinedB WCAWE](../../tmp/nport-20261125/ios-matrix/refinedb-wcawe-metrics/s_matrix_comparison.json) · [RefinedB MGAWE](../../tmp/nport-20261125/ios-matrix/refinedb-mgawe-metrics/s_matrix_comparison.json)
 
-内部核对在 Setup2 网格上另取 100 GHz 单点。该点 $|S_{31}|$ 为 WCAWE 0.938525、MGAWE 0.983642、同网格 Direct 0.983642、HFSS 快扫 0.983620。该观测把 Setup2 频带边缘的主要幅值差定位到 WCAWE 快扫路径。分离 Taylor 近似和降阶基带来的误差需再做针对性验证。 [内部单点结果](../../tmp/nport-20261125/setup2-direct-single/result_DIRECT_MATRIX/s_matrix.csv)
+内部核对在 Setup2 网格上另取 100 GHz 单点。该点 $|S_{31}|$ 为 WCAWE 0.938525、MGAWE 0.983642、同网格 Direct 0.983642、HFSS 快扫 0.983620。该观测把 Setup2 频带边缘的主要幅值差定位到 WCAWE 快扫路径。分离 Taylor 近似和降阶基带来的误差需再做针对性验证。 [内部单点结果](../validation/historical-evidence.md#setup2-direct-20261125)
 
 原生复数数据使用 CSV 加端口和归一化元数据。标准 Touchstone 结果导出、多模或倏逝通道、场文件入射列选择，以及 AWE、GAWE、ALPS 的矩阵迁移属于后续批次。完整矩阵对比和回归产物保存在本次本地工作目录。
 
 ## 2026-11-26 正式算例库归档
 
 完整矩阵、端口映射、逐频比较、校验清单和重绘说明见[四端口快扫对照](../../../../benchmark/comparisons/2026-11-26-ios-four-port-fast-sweep/README.md)。
+
+本页记录 2026 年 11 月的实现范围。后续的矩阵路径和输出限制见[原生全矩阵快速扫频与三例复测](2026-12-19-native-matrix.md)。

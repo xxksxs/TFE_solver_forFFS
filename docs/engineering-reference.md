@@ -9,6 +9,7 @@
 | 检查工程与网格 | [配对清单](cli-reference.md#配对清单) · [网格约定](primitives/mesh.md) · [端口校验](validation/port-validation.md) | 设计、设置、材料、端口 ID、方向、频率和输入哈希 |
 | 选全阶或降阶方法 | [算法专题](algorithms/README.md) · [公式和代码](architecture/algorithm-map.md) · [后端选择](architecture/solver-selection.md) | 端口方程、有效入射列、实际维数、停止原因 |
 | 读取和比较结果 | [输出约定](primitives/output.md) · [同网格复核](#同网格复核) · [HFSS 比较](#hfss-比较) | 最终目录、输出哈希、单位、参考面、通道映射、误差口径 |
+| 新建归档或查旧记录 | [归档](#归档) · [历史原件与回放](#历史原件与回放) | 区分本次成功发布的目录、历史原路径和可独立回放的输入 |
 
 ## 输入、求解与输出数据流
 
@@ -163,6 +164,18 @@ python -B scripts/archive_run.py $runDir $caseDir --label $label --aedt $aedtNam
 ```
 
 工具检查输入与算例的字节身份、相关输出和已有的运行摘要绑定，再逐文件核对并写出 `SHA256SUMS.txt`。归档时补记参考数据来源、端口映射、线程与精度目标。历史资料中未记录的指标保留为空。
+
+### 历史原件与回放
+
+[输出完整性](primitives/output.md#完整性检查)规定当前报告绑定哪些文件。上面的 [archive_run.py](../scripts/archive_run.py) 为已发布的运行新建算例归档。查询历史原件时，从[证据索引](validation/historical-evidence.md#如何核对原件)取相对 `TFE-FEM-solver/` 的原路径与摘要。配套工作区可在 `TFE-Direct/` 下使用本机只读工具。
+
+| 要查的范围 | 操作和判读 |
+|---|---|
+| 一份历史文件 | 按索引示例传原路径与 `--sha256`。`in_place` 表示原件仍在，`archived` 表示查到包内成员。核对返回的字节数、摘要和批次 |
+| 整合账本 | `python -B -X utf8 项目管理/维护/lookup_evidence.py --ledger` 核对[整合清单](engineering/README.md#证据位置)。单项路径须加 `TFE-Direct/integrate20/` 前缀 |
+| 三例原生矩阵批次 | `python -B -X utf8 项目管理/维护/lookup_evidence.py --native` 使用 `exp7Native/manifest.csv` 与 `native-matrix-data.zip`。该包按清单的 `member` 定位，有独立于旧运行包的目录结构 |
+
+仅检出源码时没有本机工具或实验包。缺项记为未核，遇到摘要冲突保留冲突记录。核对单个归档成员只能确认该文件身份。回放旧批次还需原工程与配套网格、实际命令、程序与依赖、线程环境和所用参考数据。先核对[旧批次资料](validation/asset-inventory.md#复验与整理操作)和[参数兼容性](cli-reference.md)，改用独立输出目录。改用新程序时单列版本差异，旧报告缺少的启动参数或摘要不回填。
 
 ## 模块边界
 

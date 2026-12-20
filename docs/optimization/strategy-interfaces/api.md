@@ -1,13 +1,6 @@
 # 策略接口的早期契约与现行入口
 
-本页保留[第一阶段设计](plan.md)的接口约定和当时的兼容目标。查当前实现时，先按下表定位头文件与调用处。下方原稿的异常表、默认参数和字节一致性要求仅适用于当时的设计讨论。
-
-| 接口 | 当前代码中容易混淆的变化 |
-|---|---|
-| [IBoundaryCondition](../../../include/bpfem/bc/IBoundaryCondition.hpp) | [端口准备](../../../src/app/PortSetup.cpp)注册附加项，[PEC 约束](../../../src/fem/PecConstraints.cpp)单独收集。写入固定图之外的位置时，[SparsePattern::slot](../../../src/linalg/SparseMatrix.cpp)会报错。默认空仿射贡献不能证明相应近似方程已经包含新边界。 |
-| [ISparseSolver](../../../include/bpfem/linalg/ISparseSolver.hpp) | 直接法也受线性残差容差约束。[原系统验收](../../../include/bpfem/linalg/SolveResidual.hpp)用非零右端的实际范数作分母，零右端取绝对残差。逐列检查 `SolveStatus`，[分解复用和批量能力](../../../include/bpfem/linalg/IFactorizedSparseSolver.hpp)另有接口。 |
-| [IPreconditioner](../../../include/bpfem/linalg/IPreconditioner.hpp) | 可按[固定矩阵会话](../../architecture/ADR-001-solver-lifetime.md)复用准备状态。[Jacobi](../../../src/linalg/PreconJacobi.cpp)将缺失或模不超过 `1e-30` 的对角元对应逆系数保留为零，输入长度不符会抛错。 |
-| [ISweepStrategy](../../../include/bpfem/sweep/ISweepStrategy.hpp) | [工厂](../../../src/factory/SweepStrategyFactory.cpp)从配置构造策略。按传入频率顺序返回 `points` 或 `matrixPoints`，内部抽样不改变输出网格。矩阵场回调与双通道回调分开，实际可用组合见[端口与输出](../../cli-reference.md#端口与输出)。 |
+本页保留[第一阶段设计](plan.md)的接口约定和当时的兼容目标。查当前实现时，从[现行策略接口表](../../overview/extension-points.md#现行策略接口)定位四类头文件、调用处和后续变化。下方原稿的异常表、默认参数和字节一致性要求仅适用于当时的设计讨论。
 
 ## 以下为第一阶段原稿
 

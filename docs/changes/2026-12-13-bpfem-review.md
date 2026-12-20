@@ -1,6 +1,6 @@
 # BP-FEM 分批整改与验证
 
-对应[整改清单](../superpowers/plans/2026-12-13-bpfem-refactoring.md)。本页区分原版复现、候选实现和独立复核。以下证据链接指向本机工作区，临时产物不纳入发行包。
+对应[整改清单](../superpowers/plans/2026-12-13-bpfem-refactoring.md)。本页区分原版复现、候选实现和独立复核。本批临时产物不纳入发行包。已转存的三份 RefinedB 运行记录可按[历史证据索引](../validation/historical-evidence.md)查找，其余本地证据仍按原工作区路径定位。后续问题分类见[已处理问题与回归入口](../engineering/repairs.md)。
 
 ## 01–02　基线
 
@@ -157,9 +157,9 @@ node scripts/port_assembly_smoke.mjs --solver $E --probe "$R/final-mkl/Release/i
 
 | 最终版 | 全阶点 / 分解 / RHS | 对 ref0 最大复数差 | 对 HFSS 幅值相对 Frobenius 偏差 | 秒 | 峰值工作集 MiB |
 |---|---:|---:|---:|---:|---:|
-| [WCAWE Q16](../../tmp/review-1213/refFinal-wcawe/result_WCAWE_MATRIX/run.json) | 1 / 1 / 64 | 1.01e−12 | 0.09248538% | 75.36 | 4036 |
-| [固定 MGAWE 3×12](../../tmp/review-1213/refFinal-mgawe/result_MGAWE_MATRIX/run.json) | 3 / 3 / 144 | 7.15e−9 | 0.09261841% | 136.16 | 4950 |
-| [VF 自适应](../../tmp/review-1213/refFinal-vf/result_VF_MATRIX/run.json) | 26 / 26 / 104 | 4.25e−13 | 0.09260392% | 170.76 | 3270 |
+| [WCAWE Q16](../validation/historical-evidence.md#refinedb-wcawe-20261213) | 1 / 1 / 64 | 1.01e−12 | 0.09248538% | 75.36 | 4036 |
+| [固定 MGAWE 3×12](../validation/historical-evidence.md#refinedb-mgawe-20261213) | 3 / 3 / 144 | 7.15e−9 | 0.09261841% | 136.16 | 4950 |
+| [VF 自适应](../validation/historical-evidence.md#refinedb-vf-20261213) | 26 / 26 / 104 | 4.25e−13 | 0.09260392% | 170.76 | 3270 |
 
 WCAWE 四列维数均为 16，MGAWE 为 30、31、30、31。VF 初始 16 个种子，1 个覆盖探点、3 个分歧探点，2 个控制点晋升，得到 18 个训练点。冻结后再计算 6 个盲点，全阶求解 26 次。与 ref0 的训练、控制、盲测频率数组完全一致，评估 met。复核命令为 `python -B tmp/review-1213/review.py refFinal` 和 `python -B tmp/review-1213/compare-ref.py refFinal`。[频率、端口、哈希、HFSS 和计时](../../tmp/review-1213/refFinal-audit.json) · [按接收行和入射列的复数差异](../../tmp/review-1213/refFinal-channels.json)。未做额外全带 Direct，也没有改动已发布的历史算例。
 

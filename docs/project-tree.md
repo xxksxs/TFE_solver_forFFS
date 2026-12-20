@@ -2,6 +2,20 @@
 
 本页从仓库根目录 `bp_filter/` 说明维护入口。完整文件归属由 [CMake 配置](../CMakeLists.txt)及 [模块清单](architecture/module-layout.md)给出。
 
+## 项目总目录和正式仓库
+
+本机目录以 `TFE-FEM-solver/` 为起点。只检出求解器时，下表中只有正式仓库的受控文件随源码提供。
+
+| 相对项目总目录的位置 | 用途和边界 |
+|---|---|
+| `TFE-Direct/bp_filter/` | 正式开发仓库。按[编辑前准备](development-workflow/before-editing.md)核对 Git 顶层、提交、工作树与实际构建，再进入下方项目树 |
+| `example/bp_filter/` | 另一个 Git 仓库，保留旧原型、构建和算例。文件同名也要核对来源，不能代替正式工作树 |
+| `benchmark/` | 正式算例库。按[算例配对](validation/asset-inventory.md#算例库与工程配对)选择同一档工程、网格与参考解 |
+| `TFE-Direct/exp*/`、`TFE-Direct/bench17/`、`TFE-Direct/integrate20/` | 本机试验与整合副本。按原批次核对程序、输入和输出，见[实验记录](validation/asset-inventory.md#外层实验论文及脚本) |
+| `TFE-Direct/项目管理/` | 本机总览、查档工具和压缩包。按[原路径与摘要](validation/historical-evidence.md#如何核对原件)查证，缺包时保留未核状态 |
+
+## 仓库内的源码与构建
+
 ```text
 bp_filter/
 ├── CMakeLists.txt                 顶层目标、编译选项与 CTest
@@ -41,7 +55,7 @@ bp_filter/
 
 [文档地图](overview/document-map.md)按使用目的给出各主题的权威入口。[整合报告](engineering/README.md)将历史基准、当前复跑和未验证范围分开记录。
 
-`docs/` 采用“兼容入口 + 专题目录”的组织方式。根级 Markdown 文件保留为稳定入口，详细内容拆入同名子目录。
+`docs/` 采用“兼容入口 + 专题目录”的组织方式。[兼容入口表](overview/document-map.md#兼容入口)维护旧路径与现行专题的对应关系。
 
 - `docs/overview.md` 与 `docs/overview/`：工程阅读入口、运行流、扩展点和安全规则。
 - `docs/architecture.md` 与 `docs/architecture/`：模块布局、依赖方向、求解器选择和风险点。

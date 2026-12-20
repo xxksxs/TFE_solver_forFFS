@@ -4,12 +4,34 @@
 
 ## 文字、链接和参数
 
+从[文档地图](../overview/document-map.md#主要维护位置)确定主题的主说明页，按[修改规范](change-policy.md#文档同步与决策)保留设计草稿、假设、旧命令和实测各自的适用范围。只改文档时可在仓库根目录离线复查。
+
 ```powershell
 python -B scripts/check_doc_links.py
+if ($LASTEXITCODE -ne 0) { throw 'Document link check failed' }
 python -B scripts/check_cli_reference.py
+if ($LASTEXITCODE -ne 0) { throw 'CLI reference check failed' }
 ```
 
-第一项检查根 `README.md`、存在的 `AGENTS.md` 和 `docs/` 中的本地行内链接。核实本地原归档时加 `--with-archives`。代码块内的路径和命令另核。第二项核对选项名，改 CLI 时再按[维护与复核](../cli-reference.md#维护与复核)对实际程序检查帮助与行为。
+[链接检查](../../scripts/check_doc_links.py)覆盖根 `README.md`、存在的 `AGENTS.md` 和 `docs/` 中的本地行内链接。外部网页、纯文本路径和代码块内的命令另核。新增或移动专题后，从[文档首页](../README.md)沿实际链接查到新页，再核对旧路径与标题锚点、中文编码及相对路径。把核验结果和未覆盖项写入[变更记录](../changes/README.md)。
+
+| 查证范围 | 如何核对 | 结果边界 |
+|---|---|---|
+| 仓库内链接 | 使用上面的链接命令，核对文件、大小写、标题和行号 | 跳过的 `tmp/` 与外部算例库链接不计入已检查数。只改文字和链接时无需构建求解器 |
+| 历史原路径 | 在配有本机资料的仓库根目录运行 `python -B -X utf8 scripts/check_doc_links.py --with-archives` | 对仍写成链接的本机资料检查原址是否存在及指定行号。该选项不读压缩包、不验内容摘要。保留缺失报告 |
+| 已归档或版本存疑的原件 | 按[历史证据索引](../validation/historical-evidence.md)核对原路径、清单、实际文件或包内成员的字节数与 SHA-256 | 另列原位、归档、版本不符和未核项。归档匹配不能消除原址缺失，也不能证明历史数值达标 |
+
+### 参数行为抽查
+
+[参数检查](../../scripts/check_cli_reference.py)默认比对解析器、帮助源码与参数表中的选项名。加 `--exe` 时取实际程序的帮助文本。两种方式都只核对名称。复核默认值、别名或互斥关系时，从[参数表与解析入口](../cli-reference.md#维护与复核)追到[默认配置](../../include/bpfem/core/SimulationConfig.hpp#L104-L133)、[组合校验](../../src/app/CommandLineValidation.cpp)和现有断言。以下是按改动选用的例子。
+
+| 需区分的行为 | 可复查的正反例 |
+|---|---|
+| [WCAWE](../cli-reference.md#wcawe-与真实残差报告) 的目标阶数与实际展开点 | [应用测试](../../tests/application_tests.cpp#L170-L185)检查省略阶数时目标为 12、显式传 16 时记录为 16。[波导脚本](../../scripts/true_residual_acceptance_smoke.mjs#L270-L286)对照旧 `--wcawe-expansion` 传入与省略两组，核对实际中点、告警和相同的 S 表摘要 |
+| 真实残差报告与 [MGAWE](../cli-reference.md#mgawe) 选点 | [旧别名解析](../../tests/application_tests.cpp#L279-L285)保留兼容标记。[波导脚本](../../scripts/true_residual_acceptance_smoke.mjs#L235-L245)核对超差仍发布，[组合反例](../../scripts/true_residual_acceptance_smoke.mjs#L287-L296)检查报告与真实残差自适应不能并用。另核 Taylor 默认路径与显式 `paper` 的[插值参数](../../tests/application_tests.cpp#L212-L252) |
+| [ALPS](../cli-reference.md#alps) 的新旧自适应 | [应用测试](../../tests/application_tests.cpp#L310-L345)在 oneMKL 配置核对默认固定块矩阵、两个新开关分别启用和错误输出形式。两个新开关可以合用，旧 `--alps-adaptive` 与任一新开关[互斥](../../src/app/CommandLineValidation.cpp#L9-L22)。未编入 oneMKL 时，另看[缺依赖拒绝](../../tests/application_tests.cpp#L351-L354) |
+
+上述链接说明测试意图。报告程序实测时，另按[命令行回归](../testing/cli-smoke-tests.md)记录实际构建、运行命令、退出状态和所验证的分支。
 
 ## 构建和回归
 
