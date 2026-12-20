@@ -88,8 +88,10 @@ WcaweAppendResult WellConditionedBasisBuilder::appendWithWorkspace(
     result.column = oldDim + 1;
     result.reorthogonalizationPasses = reorthogonalizationPasses_;
     result.candidateNormBeforeMgs = norm2(candidate);
-    if (!std::isfinite(result.candidateNormBeforeMgs)
-        || result.candidateNormBeforeMgs <= breakdownTolerance_) {
+    if (!std::isfinite(result.candidateNormBeforeMgs)) {
+        throw std::runtime_error("WellConditionedBasisBuilder: non-finite candidate norm");
+    }
+    if (result.candidateNormBeforeMgs <= breakdownTolerance_) {
         return result;
     }
 
@@ -110,42 +112,48 @@ WcaweAppendResult WellConditionedBasisBuilder::appendWithWorkspace(
 
     const double diagonal = norm2(work);
     result.diagonalAbs = diagonal;
-    if (!std::isfinite(diagonal)
-        || diagonal
-            <= breakdownTolerance_ * std::max(result.candidateNormBeforeMgs, 1.0)) {
+    if (!std::isfinite(diagonal)) {
+        throw std::runtime_error("WellConditionedBasisBuilder: non-finite orthogonalized norm");
+    }
+    if (diagonal <= breakdownTolerance_ * std::max(result.candidateNormBeforeMgs, 1.0)) {
         return result;
     }
 
     for (Complex& value : work) {
         value /= diagonal;
     }
-    basis_.push_back(std::move(work));
-    for (int row = 0; row < oldDim; ++row) {
-        upperTriangularU_[matrixIndex(row, oldDim, requestedOrder_)] =
-            coefficients[static_cast<std::size_t>(row)];
-    }
-    upperTriangularU_[matrixIndex(oldDim, oldDim, requestedOrder_)] =
-        Complex(diagonal, 0.0);
-
+    // Check the prospective column before publishing either V or U.
     reconstructed.assign(candidate.size(), Complex{});
-    for (int column = 0; column <= oldDim; ++column) {
-        const Complex coefficient =
-            upperTriangularU_[matrixIndex(column, oldDim, requestedOrder_)];
-        const auto& basisVector = basis_[static_cast<std::size_t>(column)];
-        vectors::accumulate<false>(reconstructed, coefficient, basisVector);
+    for (std::size_t column = 0; column < basis_.size(); ++column) {
+        vectors::accumulate<false>(reconstructed, coefficients[column], basis_[column]);
     }
+    vectors::accumulate<false>(reconstructed, Complex(diagonal, 0.0), work);
     for (std::size_t row = 0; row < reconstructed.size(); ++row) {
         reconstructed[row] -= candidate[row];
     }
 
     result.basisRelationResidual =
         norm2(reconstructed) / std::max(result.candidateNormBeforeMgs, 1.0e-300);
-    // Existing columns do not change. Hermitian symmetry leaves just one new Gram column.
-    const auto& newest = basis_.back();
-    for (std::size_t i = 0; i < basis_.size(); ++i) {
-        const double target = i + 1 == basis_.size() ? 1.0 : 0.0;
-        maxGramError_ = std::max(maxGramError_, std::abs(vectors::hermitian(basis_[i], newest) - target));
+    if (!std::isfinite(result.basisRelationResidual)) {
+        throw std::runtime_error("WellConditionedBasisBuilder: non-finite basis reconstruction residual");
     }
+    // Existing columns do not change. Hermitian symmetry leaves just one new Gram column.
+    double gramError = maxGramError_;
+    for (std::size_t i = 0; i <= basis_.size(); ++i) {
+        const bool self = i == basis_.size();
+        const double error = std::abs(vectors::hermitian(self ? work : basis_[i], work) - (self ? 1.0 : 0.0));
+        if (!std::isfinite(error)) {
+            throw std::runtime_error("WellConditionedBasisBuilder: non-finite Gram entry");
+        }
+        gramError = std::max(gramError, error);
+    }
+    basis_.push_back(std::move(work));
+    for (int row = 0; row < oldDim; ++row) {
+        upperTriangularU_[matrixIndex(row, oldDim, requestedOrder_)] =
+            coefficients[static_cast<std::size_t>(row)];
+    }
+    upperTriangularU_[matrixIndex(oldDim, oldDim, requestedOrder_)] = Complex(diagonal, 0.0);
+    maxGramError_ = gramError;
     result.orthogonalityError = maxGramError_;
     result.accepted = true;
     return result;

@@ -23,11 +23,19 @@ template<class ValueAt>
 void addPortTerms(std::vector<Complex>& out, const FEMAssembler::AffineSystem& affine,
                   const PolynomialPortMomentBuilder::PortTaylorSeries& series,
                   std::size_t portCount, std::size_t order, const ValueAt& valueAt) {
+    if (portCount != affine.portCoupling.size() || portCount != series.admittance.size()) {
+        throw std::invalid_argument("Port matrix coefficient count does not match the port map");
+    }
     for (std::size_t v = 0; v < portCount; ++v) {
         const auto& entries = affine.portCoupling.at(v);
         const Complex coefficient(0.0, series.admittance.at(v).at(order));
         Complex projection = 0.0;
-        for (const auto& [dof, weight] : entries) projection += weight * valueAt(static_cast<std::size_t>(dof));
+        for (const auto& [dof, weight] : entries) {
+            if (dof < 0 || static_cast<std::size_t>(dof) >= out.size()) {
+                throw std::out_of_range("Port matrix DOF outside the field");
+            }
+            projection += weight * valueAt(static_cast<std::size_t>(dof));
+        }
         for (const auto& [dof, weight] : entries) out[static_cast<std::size_t>(dof)] += coefficient * projection * weight;
     }
 }
@@ -74,6 +82,9 @@ SparsePortVectors::Complex SparsePortVectors::project(
 
 std::vector<PolynomialPortMomentBuilder::Complex> PolynomialPortMomentBuilder::rhsCoefficient(
     const PortTaylorSeries& series, const SparsePortVectors& ports, std::size_t order) {
+    if (ports.size() != series.excitation.size()) {
+        throw std::invalid_argument("Port excitation count does not match the sparse port map");
+    }
     std::vector<Complex> rhs(ports.dimension_);
     for (std::size_t v = 0; v < ports.size(); ++v) {
         const auto coefficient = series.excitation.at(v).at(order);
@@ -105,8 +116,11 @@ PolynomialPortMomentBuilder::buildLosslessLinearization(
     const FEMAssembler::AffineSystem& affine,
     double expansionFrequencyHz,
     const std::vector<std::vector<Complex>>& portVectors) {
+    if (affine.portCoupling.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        throw std::overflow_error("Port count exceeds the linearization index range");
+    }
     const int virtualPortCount = static_cast<int>(affine.portCoupling.size());
-    if (static_cast<int>(portVectors.size()) != virtualPortCount) {
+    if (portVectors.size() != affine.portCoupling.size()) {
         throw std::runtime_error(
             "PolynomialPortMomentBuilder: port vector count mismatch in linearization");
     }
@@ -121,8 +135,12 @@ PolynomialPortMomentBuilder::buildLosslessLinearization(
         static_cast<std::size_t>(virtualPortCount), 0.0);
 
     for (int v = 0; v < virtualPortCount; ++v) {
+        const auto& portVector = portVectors[static_cast<std::size_t>(v)];
+        if (portVector.size() != out.rhs1.size()) {
+            throw std::invalid_argument("Port vector dimension mismatch in linearization");
+        }
         const double cutoffSquared =
-            affine.portCutoffSquared[static_cast<std::size_t>(v)];
+            affine.portCutoffSquared.at(static_cast<std::size_t>(v));
         const double betaSquared = out.lambda0 - cutoffSquared;
         if (betaSquared <= 0.0) {
             throw std::runtime_error(
@@ -134,10 +152,10 @@ PolynomialPortMomentBuilder::buildLosslessLinearization(
         out.portAdmittanceFirstCoefficients[static_cast<std::size_t>(v)] =
             admittanceScale * out.lambdaScale / (2.0 * beta0);
 
-        if (!affine.isExcitationMode[static_cast<std::size_t>(v)]) {
+        if (!affine.isExcitationMode.at(static_cast<std::size_t>(v))) {
             continue;
         }
-        const int projectPort = affine.projectPortIndex[static_cast<std::size_t>(v)];
+        const int projectPort = affine.projectPortIndex.at(static_cast<std::size_t>(v));
         if (projectPort < 0 || static_cast<std::size_t>(projectPort) >= project.ports.size()) {
             throw std::runtime_error(
                 "PolynomialPortMomentBuilder: invalid project port in linearization");
@@ -154,7 +172,6 @@ PolynomialPortMomentBuilder::buildLosslessLinearization(
         const double rhsFirstRatio = 0.25 * out.lambdaScale
             * (1.0 / betaSquared + 1.0 / out.lambda0);
         const Complex rhsFirstFactor = rhs0Factor * rhsFirstRatio;
-        const auto& portVector = portVectors[static_cast<std::size_t>(v)];
         for (std::size_t i = 0; i < out.rhs1.size(); ++i) {
             out.rhs1[i] += rhsFirstFactor * portVector[i];
         }
@@ -218,6 +235,10 @@ PolynomialPortMomentBuilder::PortTaylorSeries PolynomialPortMomentBuilder::build
     const auto lambdaQuarter = powerSeries(out.lambda0, linear, quadratic, 0.25, count);
 
     const auto portCount = affine.portCoupling.size();
+    const auto maxIndex = static_cast<std::size_t>((std::numeric_limits<int>::max)());
+    if (portCount > maxIndex || project.ports.size() > maxIndex) {
+        throw std::overflow_error("Port count exceeds the Taylor expansion index range");
+    }
     const int unitVirtualPort = incidentPort
         ? dominantVirtualPortsByProject(modes, affine, static_cast<int>(project.ports.size())).at(*incidentPort)
         : -1;
@@ -227,7 +248,7 @@ PolynomialPortMomentBuilder::PortTaylorSeries PolynomialPortMomentBuilder::build
     out.admittance.reserve(portCount);
     out.excitation.resize(portCount, std::vector<Complex>(static_cast<std::size_t>(count)));
     for (std::size_t v = 0; v < portCount; ++v) {
-        const double cutoffSquared = affine.portCutoffSquared[v];
+        const double cutoffSquared = affine.portCutoffSquared.at(v);
         const double betaSquared = out.lambda0 - cutoffSquared;
         if (std::abs(betaSquared) <= 8.0 * std::numeric_limits<double>::epsilon() * out.lambda0) {
             throw std::runtime_error("Cannot Taylor expand a port at its mode cutoff");
@@ -240,13 +261,13 @@ PolynomialPortMomentBuilder::PortTaylorSeries PolynomialPortMomentBuilder::build
         for (auto& coefficient : out.admittance.back()) {
             coefficient *= mode.boundaryAdmittanceScale();
         }
-        const bool excited = incidentPort ? static_cast<int>(v) == unitVirtualPort : affine.isExcitationMode[v];
+        const bool excited = incidentPort ? static_cast<int>(v) == unitVirtualPort : affine.isExcitationMode.at(v);
         if (!propagating || !excited) continue;
         Complex rhs0;
         if (incidentPort) {
             rhs0 = bc::unitPowerWavePortCoefficient(mode, expansionHz);
         } else {
-            const auto& port = project.ports.at(static_cast<std::size_t>(affine.projectPortIndex[v]));
+            const auto& port = project.ports.at(static_cast<std::size_t>(affine.projectPortIndex.at(v)));
             const double norm = powerNormalizationFactor(mode, expansionHz);
             rhs0 = Complex(0.0, 2.0 * admittance0) *
                 std::polar(std::sqrt(std::max(port.magnitudeW, 0.0)) * norm, port.phaseDeg * pi / 180.0);
@@ -267,6 +288,9 @@ std::vector<PolynomialPortMomentBuilder::Complex> PolynomialPortMomentBuilder::b
     const PortModeSolver& modes, const FEMAssembler::AffineSystem& affine,
     double frequencyHz, std::size_t incidentPort) {
     // The matrix contract supplies exactly one retained mode per physical port.
+    if (incidentPort >= static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        throw std::overflow_error("Incident port exceeds the project port index range");
+    }
     const int virtualPort = dominantVirtualPortsByProject(
         modes, affine, static_cast<int>(incidentPort + 1)).at(incidentPort);
     if (virtualPort < 0) {
@@ -276,7 +300,7 @@ std::vector<PolynomialPortMomentBuilder::Complex> PolynomialPortMomentBuilder::b
     const auto coefficient = bc::unitPowerWavePortCoefficient(mode, frequencyHz);
     // Positive-order WCAWE operators need only the mass and port data.
     std::vector<Complex> rhs(affine.M.size());
-    for (const auto& [dof, weight] : affine.portCoupling[static_cast<std::size_t>(virtualPort)]) {
+    for (const auto& [dof, weight] : affine.portCoupling.at(static_cast<std::size_t>(virtualPort))) {
         rhs.at(static_cast<std::size_t>(dof)) += coefficient * weight;
     }
     return rhs;
@@ -297,7 +321,7 @@ std::vector<Complex> applyCoefficient(
     if (order == 0) {
         const auto kx = affine.K.multiply(x);
         for (std::size_t i = 0; i < x.size(); ++i) out[i] += kx[i];
-        for (int dof : affine.constrainedDofs) out[static_cast<std::size_t>(dof)] = x[static_cast<std::size_t>(dof)];
+        for (int dof : affine.constrainedDofs) out.at(static_cast<std::size_t>(dof)) = x.at(static_cast<std::size_t>(dof));
     }
     addPortTerms(out, affine, series, portCount, order, [&](std::size_t dof) { return x[dof]; });
     return out;
@@ -350,8 +374,14 @@ std::vector<PolynomialPortMomentBuilder::Complex>
 PolynomialPortMomentBuilder::rhsCoefficient(
     const PortTaylorSeries& series, const std::vector<std::vector<Complex>>& ports,
     std::size_t dimension, std::size_t order) {
+    if (ports.size() != series.excitation.size()) {
+        throw std::invalid_argument("Port excitation count does not match the dense port map");
+    }
     std::vector<Complex> out(dimension);
     for (std::size_t v = 0; v < ports.size(); ++v) {
+        if (ports[v].size() != dimension) {
+            throw std::invalid_argument("Port RHS vector dimension mismatch");
+        }
         const auto coefficient = series.excitation[v].at(order);
         if (coefficient == Complex{}) continue;
         for (std::size_t i = 0; i < dimension; ++i) out[i] += coefficient * ports[v][i];

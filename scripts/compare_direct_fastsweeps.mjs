@@ -58,6 +58,60 @@ export function readRunSParameters(directory, report, parseCsv) {
   return { rows: parseCsv(bytes.toString("utf8")), outputVerification };
 }
 
+// Mirror captureRunSidecars. Generate filenames from the task, never from JSON keys.
+// Older Direct comparisons used only the CSV and the ROM diagnostics.
+export function readRunSidecars(directory, report, forIos = false) {
+  const hashes = report.sidecars_sha256;
+  const bound = hashes !== undefined;
+  const algorithm = report.sweep_strategy;
+  const wcawe = algorithm === "wcawe";
+  const basisFile = bound && report.schema === 4 ? "incident_1/basis_condition.csv" : "basis_condition.csv";
+  const required = [];
+  if (bound) {
+    const ports = report.schema === 4 ? report.s_matrix_port_count : 0;
+    if (!hashes || typeof hashes !== "object" || Array.isArray(hashes)
+        || !Number.isSafeInteger(ports) || (report.schema === 4 && ports <= 0)
+        || Object.keys(hashes).length !== 2 + ports + (wcawe ? Math.max(1, ports) : 0)) {
+      throw new Error(directory + ": invalid or incomplete sidecar SHA-256 table");
+    }
+    required.push("diagnostics.json", "timing.json");
+    if (wcawe && !ports) required.push(basisFile);
+    for (let i = 1; i <= ports; ++i) {
+      required.push("incident_" + i + "/diagnostics.json");
+      if (wcawe) required.push("incident_" + i + "/basis_condition.csv");
+    }
+  } else {
+    if ("argv" in report || "problem" in report) {
+      throw new Error(directory + ": missing sidecar SHA-256 table");
+    }
+    if (algorithm !== "direct") required.push("diagnostics.json");
+    if (forIos) required.push("timing.json");
+    if (forIos && wcawe) required.push(basisFile);
+  }
+  const result = { sidecarVerification: bound ? "sha256" : "legacy-unverified" };
+  for (const name of required) {
+    const filename = path.join(directory, name);
+    const bytes = fs.readFileSync(filename);
+    if (!bytes.length || (bound && (!validHash(hashes[name])
+        || createHash("sha256").update(bytes).digest("hex") !== hashes[name].toLowerCase()))) {
+      throw new Error(filename + ": missing or mismatched sidecar SHA-256");
+    }
+    if (name.endsWith(".csv")) {
+      if (name === basisFile) result.basis = bytes.toString("utf8");
+      continue;
+    }
+    const record = JSON.parse(bytes.toString("utf8"));
+    const success = name === "timing.json" ? record.status === "ok" : record.reduced_solve_succeeded === true;
+    if ((bound && (!success || record.algorithm !== algorithm))
+        || record.reduced_solve_succeeded === false) {
+      throw new Error(filename + ": sidecar disagrees with successful solver run");
+    }
+    if (name === "diagnostics.json") result.diagnostics = record;
+    if (name === "timing.json") result.timing = record;
+  }
+  return result;
+}
+
 export function validateReportedGrid(report, frequencies, directory) {
   if ((report.schema ?? 1) < 2 && !Array.isArray(report.sweep)) return;
   if (!Array.isArray(report.sweep) || report.sweep.length !== frequencies.length
@@ -89,13 +143,9 @@ function readRun(directory, name, parseCsv, allowLegacy) {
     frequencyHz <= 0 || (index > 0 && frequencyHz <= samples[index - 1].frequencyHz))) {
     throw new Error(`${file}: frequencies must be positive and strictly increasing`);
   }
-  const diagnostics = name === "DIRECT" ? null
-    : JSON.parse(fs.readFileSync(path.join(directory, "diagnostics.json"), "utf8"));
-  if (diagnostics?.reduced_solve_succeeded === false) {
-    throw new Error(`${directory}: a reduced solve failed`);
-  }
+  const { diagnostics, sidecarVerification } = readRunSidecars(directory, report);
   validateReportedGrid(report, samples.map(({ frequencyHz }) => frequencyHz), directory);
-  return { name, directory, report, diagnostics, samples, outputVerification };
+  return { name, directory, report, diagnostics, samples, outputVerification, sidecarVerification };
 }
 
 export function modelSettings({ report }) {
@@ -289,6 +339,7 @@ export function compareAgainstDirect(resultsRoot, parseCsv, writeCsv, runDirecto
     inputs: direct.report.inputs ?? null,
     inputVerification: verification,
     outputVerification: Object.fromEntries([direct, ...models].map((run) => [run.name, run.outputVerification])),
+    sidecarVerification: Object.fromEntries([direct, ...models].map((run) => [run.name, run.sidecarVerification])),
     directDirectory: direct.directory,
     sampleCount: rows.length,
     frequencyRangeHz: [frequencies[0], frequencies.at(-1)],

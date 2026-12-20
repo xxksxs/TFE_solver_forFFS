@@ -1,4 +1,6 @@
-# Step 5：架构文档与 plugin 示例
+# 第五步的原始任务书 · 接口文档与示例
+
+原稿的插件编译要求是当时的交付目标。[阻抗示例](../optimization/strategy-interfaces/example.md)缺少实际装配与 CLI 接线，不应照抄覆盖源码。现行文档检查见[文档任务](documentation-tasks.md)，构建目标见[模块布局](../architecture/module-layout.md)。
 
 > Phase 1 / Step 5 of `docs/optimization/strategy-interfaces/plan.md`。可在 Step 1 完成后开始（用占位接口；Step 2/4 完成后再补充示例代码）。
 

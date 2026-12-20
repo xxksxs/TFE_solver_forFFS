@@ -51,11 +51,11 @@ double Parser::requireReal(const std::string& name) {
 
 bool Parser::readInput(const std::string& arg) {
     if (arg == "--aedt") {
-        options.aedt = requireValue(arg);
+        options.aedt = std::filesystem::u8path(requireValue(arg));
     } else if (arg == "--mesh") {
-        options.mesh = requireValue(arg);
+        options.mesh = std::filesystem::u8path(requireValue(arg));
     } else if (arg == "--input-pairing") {
-        options.inputPairing = requireValue(arg);
+        options.inputPairing = std::filesystem::u8path(requireValue(arg));
     } else if (arg == "--basis-order") {
         options.basisOrder = requireInteger(arg);
         if (options.basisOrder < 0 || options.basisOrder > 1) {
@@ -97,7 +97,7 @@ bool Parser::readInput(const std::string& arg) {
 
 bool Parser::readOutput(const std::string& arg) {
     if (arg == "--out") {
-        options.outDir = requireValue(arg);
+        options.outDir = std::filesystem::u8path(requireValue(arg));
     } else if (arg == "--field-output-order") {
         options.fieldOutputOrder = requireInteger(arg);
         if (options.fieldOutputOrder < 1 || options.fieldOutputOrder > 3) {
@@ -130,8 +130,10 @@ bool Parser::readOutput(const std::string& arg) {
 bool Parser::readSolver(const std::string& arg) {
     if (arg == "--max-iterations") {
         options.maxIterations = requireInteger(arg);
+        if (options.maxIterations < 1) throw std::runtime_error("--max-iterations must be positive");
     } else if (arg == "--tolerance") {
         options.tolerance = requireReal(arg);
+        if (!(options.tolerance > 0.)) throw std::runtime_error("--tolerance must be positive");
     } else if (arg == "--linear-solver") {
         const std::string m = requireValue(arg);
         if (m == "auto") {

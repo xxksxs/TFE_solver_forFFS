@@ -1,6 +1,7 @@
 #include "bpfem/fastsweep/PortModeUtilities.hpp"
 
 #include <cstddef>
+#include <stdexcept>
 
 namespace fem::fastsweep {
 
@@ -8,7 +9,7 @@ namespace fem::fastsweep {
 const PortMode& virtualPortMode(const PortModeSolver& portModeSolver,
                                 const FEMAssembler::AffineSystem& affine,
                                 int virtualPortIndex) {
-    const int faceId = affine.portFaceIds[static_cast<std::size_t>(virtualPortIndex)];
+    const int faceId = affine.portFaceIds.at(static_cast<std::size_t>(virtualPortIndex));
     if (const auto* multi = portModeSolver.multiMode(faceId); multi != nullptr) {
         int modeIndex = 0;
         for (int i = 0; i < virtualPortIndex; ++i) {
@@ -16,7 +17,7 @@ const PortMode& virtualPortMode(const PortModeSolver& portModeSolver,
                 ++modeIndex;
             }
         }
-        return multi->modes[static_cast<std::size_t>(modeIndex)];
+        return multi->modes.at(static_cast<std::size_t>(modeIndex));
     }
     return portModeSolver.solve(faceId);
 }
@@ -25,6 +26,8 @@ const PortMode& virtualPortMode(const PortModeSolver& portModeSolver,
 std::vector<int> dominantVirtualPortsByProject(const PortModeSolver& portModeSolver,
                                                const FEMAssembler::AffineSystem& affine,
                                                int projectPortCount) {
+    if (projectPortCount < 0 || affine.projectPortIndex.size() != affine.portFaceIds.size())
+        throw std::invalid_argument("Inconsistent virtual port mapping");
     std::vector<int> dominant(static_cast<std::size_t>(projectPortCount), -1);
     const int virtualCount = static_cast<int>(affine.portFaceIds.size());
     for (int v = 0; v < virtualCount; ++v) {

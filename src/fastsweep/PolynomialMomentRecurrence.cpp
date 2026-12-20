@@ -1,9 +1,24 @@
 #include "bpfem/fastsweep/PolynomialMomentRecurrence.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 
 namespace fem::fastsweep {
+namespace {
+
+void requireFinite(const std::vector<PolynomialMomentRecurrence::Complex>& values,
+                   const char* stage, std::size_t order) {
+    if (!std::all_of(values.begin(), values.end(), [](auto z) {
+            return std::isfinite(z.real()) && std::isfinite(z.imag());
+        })) {
+        throw std::runtime_error(std::string("PolynomialMomentRecurrence: nonfinite ") + stage +
+                                 " at moment " + std::to_string(order));
+    }
+}
+
+}  // namespace
 
 // 对一般多项式矩阵方程执行矩递推：每一阶矩都通过展开点矩阵求解得到。
 std::vector<std::vector<PolynomialMomentRecurrence::Complex>>
@@ -64,12 +79,14 @@ PolynomialMomentRecurrence::generatePolynomialMoments(
             }
         }
 
+        requireFinite(rhs, "RHS", j);
         if (accept && !accept(rhs)) break;
         std::vector<Complex> x = solveAtExpansion(rhs);
         if (x.size() != dimension) {
             throw std::runtime_error(
                 "PolynomialMomentRecurrence: solver returned a vector with the wrong size");
         }
+        requireFinite(x, "solution", j);
         moments.push_back(std::move(x));
     }
     return moments;
@@ -91,17 +108,21 @@ PolynomialMomentRecurrence::generateFirstOrderMassMoments(
 
     std::vector<std::vector<Complex>> moments;
     moments.reserve(static_cast<std::size_t>(momentCount));
+    requireFinite(rhs0, "RHS", 0);
     moments.push_back(solveAtExpansion(rhs0));
     if (moments.front().size() != rhs0.size()) {
         throw std::runtime_error("PolynomialMomentRecurrence: solver returned a vector with the wrong size");
     }
 
+    requireFinite(moments.front(), "solution", 0);
     for (int j = 1; j < momentCount; ++j) {
         const std::vector<Complex> rhs = massMatrix.multiply(moments.back());
+        requireFinite(rhs, "RHS", j);
         std::vector<Complex> x = solveAtExpansion(rhs);
         if (x.size() != rhs0.size()) {
             throw std::runtime_error("PolynomialMomentRecurrence: solver returned a vector with the wrong size");
         }
+        requireFinite(x, "solution", j);
         moments.push_back(std::move(x));
     }
     return moments;

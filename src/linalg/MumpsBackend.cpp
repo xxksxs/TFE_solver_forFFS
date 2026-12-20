@@ -123,7 +123,7 @@ void MumpsBackend::clearFactorization() {
 void MumpsBackend::factorize(const SparseMatrix& matrix, const SolverConfig&) {
 #ifdef BPFEM_USE_MUMPS
     clearFactorization();
-    if (matrix.size() == 0) {
+    if (matrix.size() == 0 || matrix.values().empty()) {
         throw std::invalid_argument("MUMPS requires a nonempty matrix");
     }
     auto state = std::make_unique<State>();
@@ -183,6 +183,7 @@ void MumpsBackend::factorize(const SparseMatrix& matrix, const SolverConfig&) {
             if (index < minimum || index >= n) {
                 throw std::invalid_argument("MUMPS requires strictly increasing upper CSR columns");
             }
+            requireFiniteSolveInput(values[i], "Non-finite MUMPS matrix entry");
             minimum = index + 1;
             state->rows[i] = static_cast<MUMPS_INT>(index + 1);
             state->columns[i] = column;
@@ -289,6 +290,7 @@ void MumpsBackend::solveColumns(const std::vector<std::complex<double>>* rhsList
     for (std::size_t k = 0; k < count; ++k) {
         for (std::size_t row = 0; row < n; ++row) {
             const auto& value = rhsList[k][row];
+            requireFiniteSolveInput(value, "Non-finite MUMPS RHS");
             values[k * n + row] = {value.real(), value.imag()};
         }
     }

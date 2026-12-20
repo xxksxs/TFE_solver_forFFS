@@ -1,4 +1,6 @@
-# Step 2：引入 `IBoundaryCondition` 抽象，搬迁 wave port
+# 第二步的原始任务书 · 边界装配
+
+原稿的 `PecBC` 是候选设计。现有[PEC 约束](../../src/fem/PecConstraints.cpp)与[端口边界](../../src/bc/WavePortBC.cpp)分开处理。写入固定图外的位置会报错。新增边界按[装配任务](fem-assembly-tasks.md)检查逐频、仿射和显式 TFE 路径。下方命令使用旧默认值，TFE 多模不能直接套用当前 ALPS 矩阵配置。
 
 > Phase 1 / Step 2 of `docs/optimization/strategy-interfaces/plan.md`。可与 Step 3 并行。Step 4 依赖此 PR。
 

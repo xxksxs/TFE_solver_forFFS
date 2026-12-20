@@ -77,7 +77,7 @@ std::vector<std::pair<int, double>> PortModeSolver::integrationLineWeights(
         for (const auto& edge : edges) {
             const int a = edge[0], b = edge[1];
             const int u = span->nodes[a], v = span->nodes[b];
-            const auto [zero, first] = edgeDofsForNodes(u, v);
+            const auto [zero, first] = topology_.edgeDofsForNodes(u, v);
             const std::array<int, 3> local{u < v ? a : b, u < v ? b : a, -1};
             if (zero >= 0) refs.push_back({-1, zero, LocalDofKind::EdgeZero, local, 1.0});
             if (first >= 0) refs.push_back({-1, first, LocalDofKind::EdgeFirst, local, 1.0});

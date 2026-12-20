@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace fem::sweep::mgawe {
@@ -26,6 +27,26 @@ void appendMoment(Vector&& moment, std::vector<Vector>& basis, double dropTolera
 }
 
 }  // namespace
+
+std::size_t checkedMomentCount(const MgaweOptions& options, std::size_t points, std::size_t incidents) {
+    if (!incidents) throw std::invalid_argument("MGAWE requires an incident channel");
+    const auto limit = static_cast<std::size_t>((std::numeric_limits<int>::max)()) / incidents;
+    if (options.expansions.empty()) {
+        if (options.localOrder < 1) throw std::invalid_argument("MGAWE requires a positive local order");
+        if (points > limit / options.localOrder)
+            throw std::overflow_error("MGAWE: requested moments exceed the index range");
+        return points * options.localOrder;
+    }
+    std::size_t count = 0;
+    for (const auto& point : options.expansions) {
+        if (point.second < 1) throw std::invalid_argument("MGAWE requires a positive expansion order");
+        const auto order = static_cast<std::size_t>(point.second);
+        if (order > limit - count)
+            throw std::overflow_error("MGAWE: explicit expansion orders exceed the index range");
+        count += order;
+    }
+    return count;
+}
 
 void mergeDirections(Basis directions, Basis& basis, double dropTolerance, double& timer) {
     const auto start = std::chrono::steady_clock::now();

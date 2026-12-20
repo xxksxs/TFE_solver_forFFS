@@ -1,4 +1,5 @@
 #include "bpfem/sweep/alps/AlpsBandSelector.hpp"
+#include "AlpsSupport.hpp"
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
 #include "bpfem/fastsweep/detail/VectorOps.hpp"
@@ -30,9 +31,28 @@ AlpsBandSelector::AlpsBandSelector(std::vector<double> grid, std::size_t ports, 
     : grid_(std::move(grid)), ports_(ports), ratios_(std::move(ratios)) {
     if (ports==0 || grid_.empty() || !ratios_ || !(tolerance>0.) || !std::isfinite(tolerance))
         throw std::invalid_argument("Invalid ALPS band selection controls");
+    for (const double f : grid_) {
+        if (!std::isfinite(f) || f <= 0.) throw std::invalid_argument("Invalid ALPS response frequency");
+    }
+    // A retained prefix stores one column-major ports x ports matrix per point.
+    if (ports > previous_.max_size() / ports || grid_.size() > previous_.max_size() / (ports * ports))
+        throw std::overflow_error("ALPS response grid exceeds the index range");
     report.sTolerance=tolerance;
     report.responseGuard=responseGuard;
     report.onlineError=missing;
+}
+
+void AlpsBandSelector::beginBuild() {
+    const auto tolerance = report.sTolerance;
+    const auto guard = report.responseGuard;
+    report = {};
+    report.sTolerance = tolerance;
+    report.responseGuard = guard;
+    report.onlineError = missing;
+    previous_.clear();
+    roots_.clear();
+    saved_.clear();
+    stableSteps_ = 0;
 }
 
 // Q^T A0 Q=I, H=Q^T A1 Q. The trace transformation preserves the volume
@@ -65,6 +85,10 @@ AlpsVector AlpsBandSelector::response(const AlpsBlock& h, const AlpsBlock& q, do
     for (double f:grid_) {
         const auto r=ratios_(f);
         if (r.size()!=ports_) throw std::invalid_argument("ALPS band selection requires one mode per port");
+        for (const double ratio : r) {
+            if (!std::isfinite(ratio) || ratio <= 0.)
+                throw std::invalid_argument("Invalid ALPS port scale ratio at " + std::to_string(f) + " Hz");
+        }
         const Complex load(0.,2.*pi*mu0);
         auto a=gram;
         auto rhs=trace;
@@ -85,17 +109,40 @@ AlpsVector AlpsBandSelector::response(const AlpsBlock& h, const AlpsBlock& q, do
     return s;
 }
 
-bool AlpsBandSelector::checkOnline(std::size_t index, const AlpsVector& values) {
-    if (previous_.empty() && !report.accepted) return true;
-    const auto k=index*ports_*ports_;
-    if (values.size()!=ports_*ports_ || k+values.size()>previous_.size())
+double AlpsBandSelector::compareResponse(std::size_t index, const AlpsVector& values, bool preflight) {
+    const auto channels=ports_*ports_;
+    if (values.size()!=channels || index>=grid_.size() || index>=previous_.size()/channels)
         throw std::runtime_error("ALPS online verification shape mismatch");
-    if (!index) report.onlineError=0.;
+    const auto k=index*channels;
+    double error=0.;
     for (std::size_t i=0;i<values.size();++i) {
         const double e=std::abs(values[i]-previous_[k+i]);
         if (!std::isfinite(e)) throw std::runtime_error("Invalid ALPS online comparison");
-        report.onlineError=std::max(report.onlineError,e);
+        if (preflight && e>report.sTolerance && !report.firstMismatchFrequencyHz) {
+            report.firstMismatchFrequencyHz=grid_[index];
+            report.firstMismatchResponse=i%ports_+1;
+            report.firstMismatchIncident=i/ports_+1;
+        }
+        error=std::max(error,e);
     }
+    return error;
+}
+
+bool AlpsBandSelector::checkPreflight(std::size_t index, const AlpsVector& values) {
+    if (!report.accepted || index!=report.preflightFactorizationCount)
+        throw std::logic_error("ALPS preflight requires a selected basis and consecutive points");
+    const double error=compareResponse(index,values,true);
+    report.preflightError=std::max(report.preflightError.value_or(0.),error);
+    // The grid size was checked against the larger ports^2 response at construction.
+    report.preflightFactorizationCount=index+1;
+    report.preflightRhsSolveCount=(index+1)*ports_;
+    return *report.preflightError<=report.sTolerance;
+}
+
+bool AlpsBandSelector::checkOnline(std::size_t index, const AlpsVector& values) {
+    if (previous_.empty() && !report.accepted) return true;
+    const double error=compareResponse(index,values,false);
+    report.onlineError=index ? std::max(report.onlineError,error) : error;
     return !report.accepted || report.onlineError<=report.sTolerance;
 }
 
@@ -118,17 +165,25 @@ void AlpsBandSelector::rejectCompression(const std::string& reason) {
 #ifdef BPFEM_USE_MKL
 bool AlpsBandSelector::inspect(BlockLanczosResult& out, const AlpsBlock& h, const AlpsMultiply& a0,
                                 const AlpsMultiply& a1, const BlockLanczosOptions& opt) {
+    sweep::alps::requireBand(opt.expansionHz, opt.lowerHz, opt.upperHz);
     auto& q=out.basis;
-    const int n=static_cast<int>(h.size());
-    if (!n || q.size()!=h.size() || q.front().size()<ports_)
+    if (h.empty() || h.size()>static_cast<std::size_t>((std::numeric_limits<int>::max)())
+        || q.size()!=h.size() || q.front().size()<ports_
+        || std::any_of(q.begin(),q.end(),[&](const auto& v){ return v.size()!=q.front().size(); })
+        || std::any_of(h.begin(),h.end(),[&](const auto& row){ return row.size()!=h.size(); }))
         throw std::invalid_argument("ALPS invalid band projection dimension");
+    const int n=static_cast<int>(h.size());
     report.pairs.clear();
     report.selectionError=missing;
     out.residuals.clear();
     out.frequenciesHz.clear();
     out.converged=0;
     std::vector<MKL_Complex16> a(h.size()*h.size()), eig(n), z(a.size());
-    for (int i=0;i<n;++i) for (int j=0;j<n;++j) a[i*n+j]={h[i][j].real(),h[i][j].imag()};
+    for (int i=0;i<n;++i) for (int j=0;j<n;++j) {
+        if (!std::isfinite(h[i][j].real()) || !std::isfinite(h[i][j].imag()))
+            throw std::invalid_argument("ALPS non-finite projected coefficient");
+        a[i*h.size()+j]={h[i][j].real(),h[i][j].imag()};
+    }
     if (LAPACKE_zgeev(LAPACK_ROW_MAJOR,'N','V',n,a.data(),n,eig.data(),nullptr,n,z.data(),n))
         throw std::runtime_error("ALPS adaptive projected eigensolve failed");
     // Sort the complete positive branch, preserving multiplicity and
@@ -150,7 +205,9 @@ bool AlpsBandSelector::inspect(BlockLanczosResult& out, const AlpsBlock& h, cons
     const double margin=64.*std::numeric_limits<double>::epsilon()*opt.upperHz;
     for (int j:order) {
         const auto f=freq[j];
-        const bool inside=f.real()>=opt.lowerHz-margin && f.real()<=opt.upperHz+margin;
+        // The endpoint margin may exceed the lower edge of a very broad band.
+        // Do not turn an invalid map (zero sentinel) or a pure imaginary pole into evidence.
+        const bool inside=f.real()>0. && f.real()>=opt.lowerHz-margin && f.real()<=opt.upperHz+margin;
         if (inside) roots.push_back(f);
         else if (f.real()>margin) {
             if (f.real()+std::abs(f.imag())<opt.lowerHz-margin ||
@@ -183,14 +240,15 @@ bool AlpsBandSelector::inspect(BlockLanczosResult& out, const AlpsBlock& h, cons
         const int j=order[k];
         AlpsVector u(q.front().size()), v(n);
         for (int i=0;i<n;++i) {
-            v[i]={z[i*n+j].real,z[i*n+j].imag};
+            v[i]={z[i*h.size()+j].real,z[i*h.size()+j].imag};
             vectors::accumulate<false>(u,v[i],q[i]);
         }
         auto residual=a1(u);
         const auto au=a0(u);
-        const double scale=norm2(residual)+std::abs(lambda[j])*norm2(au);
+        sweep::alps::requirePencilImages(u, au, residual);
+        const double a1Norm=norm2(residual);
         vectors::accumulate<false>(residual,-lambda[j],au);
-        pair.residual=scale>0.?norm2(residual)/scale:missing;
+        pair.residual=sweep::alps::relativeRitzResidual(norm2(residual),a1Norm,std::abs(lambda[j]),norm2(au));
         out.frequenciesHz.push_back(pair.real);
         out.residuals.push_back(pair.residual);
         if (pair.residual<=1.e-8) ++out.converged;

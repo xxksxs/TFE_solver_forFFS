@@ -64,13 +64,13 @@ public:
     std::vector<Complex> reconstructField(double frequencyHz) const;
 
     // 返回当前 ROM 维度。
-    int dimension() const { return romDim_; }
+    int dimension() const { return reducedMatrices_.empty() ? 0 : romDim_; }
 
     // 返回因 breakdown 未生成的目标列数量。
     int deflatedColumns() const { return deflatedColumns_; }
 
     // 返回 WCAWE 离线阶段是否已经完成。
-    bool ready() const { return ready_; }
+    bool ready() const { return ready_ && !reducedMatrices_.empty() && !reducedRhs_.empty(); }
 
     // 写出每阶 U 对角、递推残差和正交性诊断 CSV。
     bool writeBasisConditionCsv(const std::filesystem::path& path) const;

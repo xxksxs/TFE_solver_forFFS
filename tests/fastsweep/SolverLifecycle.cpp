@@ -1,5 +1,5 @@
 #include "Checks.hpp"
-#include "../../src/sweep/direct/PortBatch.hpp"
+#include "../../src/sweep/PortBatch.hpp"
 
 #include "bpfem/linalg/FactorizedSolveSession.hpp"
 #include "bpfem/linalg/IFactorizedSparseSolver.hpp"

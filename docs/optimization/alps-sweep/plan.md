@@ -1,6 +1,8 @@
-# ALPS 标准双边 Lanczos-Padé 实现说明
+# 早期 ALPS 双边 Lanczos–Padé 方案与历史测量
 
-本文档记录 `src/sweep/AlpsSweep.cpp` 与 `src/fastsweep/LanczosPadeModel.cpp` 的当前工程约定。理论推导以 `theory-cn.tex` 为准。
+以下为早期单展开点双通道基准。现行 `--sweep alps` 默认走[共享块投影](README.md)，当时的标量模型现需显式选择 `--alps-model pade --s-output legacy`。当前增广、适用条件和失败语义见[双边 Lanczos–Padé](../../algorithms/lanczos.md)，实现移至 [AlpsPade.cpp](../../../src/sweep/alps/AlpsPade.cpp) 与 [LanczosPadeModel.cpp](../../../src/sweep/alps/LanczosPadeModel.cpp)。同目录 `theory-cn.tex` 和 PDF 保留原始推导。
+
+下列固定求解次数假设无击穿、无额外探查、两路均走满标量阶数且后端按预期合批。第 6 节数值门槛属于早期测试集。实际极点重构判据是 $10^{-10}$，探针遇真极点时可能直接失败。
 
 ## 1. 代数约定
 
@@ -60,7 +62,7 @@ h_q(t) = sum_i weight_i / (1 - t lambda_i).
 
 ## 6. 验证门槛
 
-单元测试检查：
+原方案包含以下检查。
 
 - `W^T V`、`T=W^T G V` 和三项递推残差不高于 `1e-11`。
 - 前 `2q` 阶标量矩匹配不高于 `1e-11`。
@@ -71,9 +73,9 @@ h_q(t) = sum_i weight_i / (1 - t lambda_i).
 
 大网格基准继续使用零阶 `current.ngmesh`、90--100 GHz、101 点和 `IOStructure_S_parameters.csv`。性能结论必须使用 Release PARDISO、预热后三次中位数；在完成实测前不把目标时间写成已达到事实。
 
-## 7. 当前 30 万网格实测
+## 7. 历史 30 万网格实测
 
-零阶 `current.ngmesh`（364932 DOF）、90--100 GHz、101 点、PARDISO Release 的阶数筛选结果：
+零阶 `current.ngmesh`（364932 DOF）、90--100 GHz、101 点、PARDISO Release 的阶数筛选记录如下。
 
 | q | HFSS 相对 L2 S11 | HFSS 相对 L2 S21 |
 |---:|---:|---:|
@@ -84,8 +86,8 @@ h_q(t) = sum_i weight_i / (1 - t lambda_i).
 
 因此默认阶数取 `q=12`，不能用 `q=6` 的时间替代全带精度。最终 `q=12` 与优化前同阶结果的最大复数差异为 S11 `9.93e-13`、S21 `2.80e-15`；1 次数值分解、47 个 RHS 向量、25 次回代调用，峰值约 3101 MB。三次热运行总时间为 26.98/27.14/27.15 s，中位数 27.14 s，相比旧基线 34.01 s 提升约 20.2%。
 
-当前已通过“至少快 20%”、数值一致性、HFSS 精度和内存门槛；`总时间 <=25.5 s` 与 `在线 <=0.005 s` 两项尚未达到（在线中位数约 0.0092 s），后续优化不能以降低阶数破坏精度。
+当时已通过“至少快 20%”、数值一致性、HFSS 精度和内存门槛；`总时间 <=25.5 s` 与 `在线 <=0.005 s` 两项尚未达到（在线中位数约 0.0092 s），后续优化不能以降低阶数破坏精度。
 
-## 8. 后续范围
+## 8. 当时的后续范围
 
-可靠的全阶残差驱动多展开点、block MIMO、P2 端口校正、有损/色散材料和更完整的 look-ahead block recurrence 保留为后续阶段。本轮不引入 SyMPVL。
+可靠的全阶残差驱动多展开点、block MIMO、P2 端口校正、有损/色散材料和更完整的 look-ahead block recurrence 保留为后续阶段。该阶段未引入 SyMPVL。现行完整矩阵 ALPS 已在单独的 Block 路径实现，详见上文链接。

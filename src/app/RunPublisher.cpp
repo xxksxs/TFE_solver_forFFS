@@ -1,4 +1,5 @@
 #include "RunPublisher.hpp"
+#include "bpfem/core/SweepNames.hpp"
 #include "ModelBuilder.hpp"
 
 #include "bpfem/core/Constants.hpp"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <cstdio>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -39,21 +41,8 @@ std::vector<PhaseSummary> collectPhaseSummaries(const Logger& log) {
     return out;
 }
 
-std::string sweepOutputName(SweepStrategy strategy) {
-    switch (strategy) {
-        case SweepStrategy::Direct: return "DIRECT";
-        case SweepStrategy::Alps:   return "ALPS";
-        case SweepStrategy::Awe:    return "AWE";
-        case SweepStrategy::Gawe:   return "GAWE";
-        case SweepStrategy::Mgawe:  return "MGAWE";
-        case SweepStrategy::Wcawe:  return "WCAWE";
-        case SweepStrategy::Vf:     return "VF";
-    }
-    return "UNKNOWN";
-}
-
 std::filesystem::path runOutputDirectory(const std::filesystem::path& root, const Options& options) {
-    return root / ("result_" + sweepOutputName(options.sweepStrategy)
+    return root / (std::string("result_") + namesFor(options.sweepStrategy).directory
         + (options.fullSMatrix ? "_MATRIX" : ""));
 }
 
@@ -113,14 +102,14 @@ std::filesystem::path createRunStagingDirectory(const std::filesystem::path& roo
 
 void requireOutput(const std::filesystem::path& path) {
     if (!std::filesystem::is_regular_file(path) || std::filesystem::file_size(path) == 0) {
-        throw std::runtime_error("Missing or empty run output: " + path.string());
+        throw std::runtime_error("Missing or empty run output: " + path.u8string());
     }
 }
 
 void publishRun(std::filesystem::path& active, const std::filesystem::path& preferred,
                 RunReport& report) {
-    const auto suffix = active.filename().string().substr(std::string(".bpfem-pending-").size());
-    const auto alternate = preferred.parent_path() / (preferred.filename().string() + "-" + suffix);
+    const auto suffix = active.filename().u8string().substr(std::string(".bpfem-pending-").size());
+    const auto alternate = preferred.parent_path() / (preferred.filename().u8string() + "-" + suffix);
     // A completed directory contains files, so rename cannot replace it.
     for (const auto& target : {preferred, alternate}) {
         if (std::filesystem::exists(std::filesystem::symlink_status(target))) {
@@ -141,7 +130,7 @@ void publishRun(std::filesystem::path& active, const std::filesystem::path& pref
             throw std::filesystem::filesystem_error("Cannot publish run directory", active, target, error);
         }
     }
-    throw std::runtime_error("Cannot claim a fresh run directory under " + preferred.parent_path().string());
+    throw std::runtime_error("Cannot claim a fresh run directory under " + preferred.parent_path().u8string());
 }
 
 }  // namespace
@@ -158,10 +147,10 @@ void RunPublisher::begin(Options& options) {
     // Attach the tee log file before any further info() so every line is
     // captured in run.log.
     if (!log.attachLogFile(activeDirectory / "run.log")) {
-        throw std::runtime_error("Cannot open run.log in " + activeDirectory.string());
+        throw std::runtime_error("Cannot open run.log in " + activeDirectory.u8string());
     }
-    log.info("Output root: " + outputRoot.string());
-    log.info("Staging directory: " + activeDirectory.string());
+    log.info("Output root: " + outputRoot.u8string());
+    log.info("Staging directory: " + activeDirectory.u8string());
 }
 
 void RunPublisher::recordResources() {
@@ -270,12 +259,16 @@ void RunPublisher::writeResults(const Options& options, const SimulationModel& m
         const auto channels = report.sMatrixPorts.size();
         OutputWriter::writeSMatrix(matrixPath, swept.matrixPoints, channels);
         if (!writeSMatrixPortTable(portPath, report.sMatrixPorts)) {
-            throw std::runtime_error("Failed to write S-matrix port metadata: " + portPath.string());
+            throw std::runtime_error("Failed to write S-matrix port metadata: " + portPath.u8string());
         }
         captureMatrixRunOutputs(report, matrixPath, portPath);
         if (options.sweepStrategy == SweepStrategy::Vf) {
             captureVfRunOutputs(report, activeDirectory,
                 options.vfDiagnostic.empty() && options.vfValidationPoints > 0, options.vfDiagnostic);
+            const bool hasProbeMatrix = !report.vfProbeMatrixSha256.empty();
+            if (hasProbeMatrix != (swept.vfProbeSamples != 0)) {
+                throw std::runtime_error("fit_probe_matrix.csv disagrees with the VF control sample count");
+            }
         }
         if (model.referenceTransform) {
             const auto transformedPath = activeDirectory / "s_matrix_calibrated.csv";
@@ -283,8 +276,8 @@ void RunPublisher::writeResults(const Options& options, const SimulationModel& m
                 transformPortReferences(swept.matrixPoints, model.project, model.portModeSolver, model.modeVoltages), channels);
             captureCalibratedMatrixRunOutput(report, transformedPath);
         }
-        log.info("Wrote " + matrixPath.string());
-        log.info("Wrote " + portPath.string());
+        log.info("Wrote " + matrixPath.u8string());
+        log.info("Wrote " + portPath.u8string());
         if (channels >= 2) {
             std::vector<SParameterPoint> compatibility;
             compatibility.reserve(swept.matrixPoints.size());
@@ -293,18 +286,19 @@ void RunPublisher::writeResults(const Options& options, const SimulationModel& m
             }
             OutputWriter::writeSParameters(csvPath, compatibility);
             captureRunOutputs(report, csvPath);
-            log.info("Wrote compatibility S11/S21 to " + csvPath.string());
+            log.info("Wrote compatibility S11/S21 to " + csvPath.u8string());
         }
     } else {
         OutputWriter::writeSParameters(csvPath, sparams);
         captureRunOutputs(report, csvPath);
-        log.info("Wrote " + csvPath.string());
+        log.info("Wrote " + csvPath.u8string());
     }
     if (!options.fullSMatrix && !lastEdgeDofs.empty()) {
         const std::filesystem::path vtuPath = options.outDir / "field_last.vtu";
         OutputWriter::writeVTU(vtuPath, model.mesh, model.project, model.topology, lastEdgeDofs, lastFrequency,
                                model.effectiveFieldOrder);
-        log.info("Wrote " + vtuPath.string());
+        report.legacyLastField = true;
+        log.info("Wrote " + vtuPath.u8string());
     }
 
     // -------------------- Completed --------------------
@@ -323,8 +317,15 @@ void RunPublisher::complete(const Options& options) {
     if (!writeTimingReport(activeDirectory / "timing.json", report)) {
         throw std::runtime_error("Failed to write timing.json");
     }
+    captureRunSidecars(report, activeDirectory);
     publishRun(activeDirectory, runOutputDirectory(outputRoot, options), report);
-    std::cout << "Output directory: " << report.outputDirectory << '\n';
+    // The directory is committed. A failed console notification must not
+    // overwrite a complete result with a fatal run report.
+    try {
+        std::cout << "Output directory: " << report.outputDirectory << '\n';
+    } catch (...) {
+        std::fprintf(stderr, "Output directory: %s\n", report.outputDirectory.c_str());
+    }
 }
 
 void RunPublisher::fail(const std::exception& ex) {
@@ -335,15 +336,16 @@ void RunPublisher::fail(const std::exception& ex) {
     log.error(std::string("[fatal] ") + ex.what());
     std::cerr << "[fatal] " << ex.what() << '\n';
     if (!activeDirectory.empty()) {
-        std::cerr << "Failed run directory: " << activeDirectory.string() << '\n';
+        std::cerr << "Failed run directory: " << activeDirectory.u8string() << '\n';
         const auto crashLogPath = activeDirectory / "run.crash.log";
-        if (log.writeCrashDump(crashLogPath.string(), ex.what())) {
-            log.info("Crash details written to " + crashLogPath.string());
+        if (log.writeCrashDump(crashLogPath.u8string(), ex.what())) {
+            log.info("Crash details written to " + crashLogPath.u8string());
         }
         std::error_code ignored;
         std::filesystem::remove(activeDirectory / "run.json.pending", ignored);
         std::filesystem::remove(activeDirectory / "timing.json", ignored);
         report.status = "fatal";
+        report.sidecarHashes.clear();
         report.outputDirectory = activeDirectory.u8string();
         recordResources();
         writeTimingReport(activeDirectory / "timing.json", report);

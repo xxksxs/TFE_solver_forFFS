@@ -1,4 +1,4 @@
-# Default: normalize text files to LF in the repo, restore native EOL on checkout.
+# Normalize ordinary text to LF in the repository and the worktree.
 * text=auto eol=lf
 
 # Source files: treat as text, LF in repo (matches what most contributors expect).
@@ -29,6 +29,11 @@ CMakeLists.txt text eol=lf
 *.jpg     binary
 *.vtu     binary
 
-# CSV reference data: text but never auto-convert (HFSS exports come
-# from a Windows tool and must round-trip cleanly).
+# Hand-maintained reference tables are LF text. Preserve exact export
+# bytes for fixtures, Touchstone and byte-identified experiment inputs.
 *.csv    text eol=lf
+/tests/fixtures/**/*.csv -text
+/tests/fixtures/**/*.json -text
+*.s[0-9]p -text
+*.s[0-9][0-9]p -text
+*.opju binary

@@ -13,7 +13,7 @@ namespace fem::sweep::detail {
 // per column (caller RHS, field, packed RHS and packed solution), and never
 // require a multi-column allocation to handle a single large field.
 inline std::size_t directBatchWidth(std::size_t rows) {
-    constexpr std::size_t entries = (128u * 1024 * 1024) / (4 * sizeof(std::complex<double>));
+    constexpr std::size_t entries = (std::size_t{128} * 1024 * 1024) / (4 * sizeof(std::complex<double>));
     return std::clamp<std::size_t>(entries / std::max<std::size_t>(rows, 1), 1, 4);
 }
 

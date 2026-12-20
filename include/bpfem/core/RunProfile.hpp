@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
@@ -13,6 +15,20 @@ struct RunProfile {
         std::uint64_t calls = 0;
         double seconds = 0.;
     };
+    // Structural sizes of the actual systems at the full-order solver
+    // boundary. Upper triangular CSR counts include explicit zero slots.
+    struct Systems {
+        std::size_t count = 0;
+        std::size_t minRows = 0, maxRows = 0;
+        std::size_t minEntries = 0, maxEntries = 0;
+        void observe(std::size_t rows, std::size_t entries) noexcept {
+            minRows = count ? std::min(minRows, rows) : rows;
+            maxRows = std::max(maxRows, rows);
+            minEntries = count ? std::min(minEntries, entries) : entries;
+            maxEntries = std::max(maxEntries, entries);
+            ++count;
+        }
+    };
     Stage projectImport, meshImport, edgeTopology, portEigensolve;
     Stage elementIntegration, affineAssembly, frequencyAssembly;
     Stage modalElementAssembly, modalMatrix;
@@ -20,6 +36,7 @@ struct RunProfile {
     Stage wcaweTaylor, wcaweCorrectedRhs, wcaweTriangularAction;
     Stage wcaweRecurrenceResidual, wcaweSampleResidual;
     std::uint64_t wcaweMgsCandidateCopyBytes = 0;
+    Systems systems;
 };
 
 // Only the calling thread records stages. Parallel kernels are timed around

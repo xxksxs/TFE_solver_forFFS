@@ -8,7 +8,9 @@
 #include "bpfem/linalg/MumpsBackend.hpp"
 #include "bpfem/linalg/PardisoBackend.hpp"
 #include "bpfem/linalg/PreconIlu0.hpp"
+#include "bpfem/linalg/PreconJacobi.hpp"
 #include "bpfem/linalg/PreconSchwarz.hpp"
+#include "bpfem/linalg/detail/CsrIndex.hpp"
 #ifdef BPFEM_USE_MUMPS
 #include "MumpsWorkspace.hpp"
 #endif
@@ -18,8 +20,11 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <random>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
+#include <utility>
 
 using namespace fem;
 using namespace fem::linalg;
@@ -31,6 +36,12 @@ using Vector = std::vector<std::complex<double>>;
 static_assert(!std::is_copy_constructible_v<GmresBackend> && std::is_move_constructible_v<GmresBackend>);
 static_assert(!std::is_copy_constructible_v<BiCGStabBackend> && std::is_move_constructible_v<BiCGStabBackend>);
 
+static_assert(!std::is_constructible_v<FactorizedSolveSession, ISparseSolver&, SparseMatrix&&>);
+static_assert(std::is_constructible_v<FactorizedSolveSession, ISparseSolver&, const SparseMatrix&>);
+static_assert(std::is_constructible_v<IterativeOperator, const SparseMatrix&, bool>);
+static_assert(!std::is_constructible_v<IterativeOperator, SparseMatrix&&, bool>);
+static_assert(!std::is_constructible_v<IterativeOperator, const SparseMatrix&&, bool>);
+
 class CountingIdentity final : public IPreconditioner {
 public:
     void setup(const SparseMatrix&) override {
@@ -41,6 +52,7 @@ public:
     }
     void apply(const Vector& x, Vector& y) const override {
         y = x;
+        if (wrongDimension) y.pop_back();
         if (nonFiniteOutput) {
             y.front() = std::numeric_limits<double>::quiet_NaN();
         }
@@ -51,6 +63,7 @@ public:
     int clears = 0;
     bool failSetup = false;
     bool nonFiniteOutput = false;
+    bool wrongDimension = false;
 };
 
 void require(bool condition, const char* message) {
@@ -302,6 +315,37 @@ void checkSessionIsolation(ISparseSolver& solver, const SparseMatrix& matrix) {
     }
     FactorizedSolveSession second(solver, next, strict);
     check(second.solve(next.multiply(expected)), expected);
+}
+
+template<class Backend>
+void checkFailedReplacement(Backend& solver, const SparseMatrix& matrix) {
+    const auto rhs = matrix.multiply(expected);
+    Vector invalid = rhs;
+    invalid.back().imag(std::numeric_limits<double>::infinity());
+    solver.factorize(matrix);
+    const auto calls = solver.factorizationStatistics().factorizedSolveCallCount;
+    requireRejected<std::invalid_argument>([&] { solver.solveFactorizedBatch({rhs, invalid}); },
+                                           "Forwarded a non-finite RHS to a direct backend");
+    require(calls == solver.factorizationStatistics().factorizedSolveCallCount,
+            "Part of the rejected RHS batch was solved");
+    auto bad = matrix;
+    bad.add(1, 1, {std::numeric_limits<double>::quiet_NaN(), 0.});
+    const auto verify = [&](const SparseMatrix& rejected) {
+        const auto before = solver.factorizationStatistics();
+        requireRejected<std::invalid_argument>([&] { solver.factorize(rejected); },
+                                               "Direct backend accepted invalid matrix data");
+        requireRejected<std::conditional_t<std::is_same_v<Backend, MumpsBackend>, std::logic_error, std::runtime_error>>(
+            [&] { solver.solveFactorized(rhs); },
+            "A failed replacement kept the previous factor usable");
+        const auto after = solver.factorizationStatistics();
+        require(before.symbolicAnalysisCount == after.symbolicAnalysisCount &&
+                before.numericFactorizationCount == after.numericFactorizationCount,
+                "Analysis or factorization ran on invalid input");
+        check(solver.solve(matrix, rhs, strict), expected);
+    };
+    verify(bad);
+    verify(SparseMatrix(0));
+    verify(SparseMatrix(matrix.size()));
 }
 
 template<class Backend>
@@ -558,6 +602,24 @@ void checkFactoryPreconditionerIsolation(LinearSolverKind kind) {
     check(first.solve(firstMatrix.multiply(otherExpected)), otherExpected);
 }
 
+void checkMultiplyStorage(const SparseMatrix& matrix, bool useMkl) {
+    const IterativeOperator op(matrix, useMkl);
+    Vector out(matrix.size(), {99.0, 1.0});
+    const auto* data = out.data();
+    for (const Vector& x : {expected, otherExpected, Vector(matrix.size())}) {
+        const auto reference = matrix.multiply(x);
+        op.multiply(x, out);
+        require(out.size() == x.size() && out.data() == data,
+                "Repeated SpMV should reuse output storage");
+        auto inPlace = x;
+        op.multiply(inPlace, inPlace);
+        require(inPlace == out && op.multiply(x) == out, "SpMV overloads or in-place semantics disagree");
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            require(std::abs(out[i] - reference[i]) < 1.e-12, "SpMV changed a complex entry");
+        }
+    }
+}
+
 void checkIlu0Dimensions() {
     SparseMatrix matrix(2);
     matrix.add(0, 0, {2.0, 0.0});
@@ -634,6 +696,15 @@ void testIteration(const SparseMatrix& matrix) {
             "Non-finite matrix must report a non-finite true residual");
     require(solver.solve(invalid, zero, strict).status == SolveStatus::NonFinite,
             "Zero RHS must also be checked on the original matrix");
+    precon->wrongDimension = true;
+    bool dimensionRejected = false;
+    try {
+        (void)solver.solve(matrix, rhs, strict);
+    } catch (const std::runtime_error& error) {
+        dimensionRejected = std::string(error.what()).find("preconditioner") != std::string::npos;
+    }
+    require(dimensionRejected, "Incorrect output length must be detected at the preconditioner boundary");
+    precon->wrongDimension = false;
     precon->nonFiniteOutput = true;
     const auto invalidPreconditioner = solver.solve(matrix, rhs, strict);
     require(invalidPreconditioner.status == SolveStatus::NonFinite
@@ -652,10 +723,15 @@ void testIteration(const SparseMatrix& matrix) {
     checkSessionIsolation(solver, matrix);
 }
 
+#include "SparseContracts.hpp"
+#include "SparseRecovery.hpp"
+
 }  // namespace
 
 int main() {
     try {
+        checkSparseContracts();
+        checkSparseRecovery();
         checkRunProfileIsolation();
         checkSelectiveRefinement();
         checkFixedPattern();
@@ -663,6 +739,7 @@ int main() {
         checkProducts();
         const auto matrix = testMatrix();
         checkIlu0Dimensions();
+        checkMultiplyStorage(matrix, false);
         testIteration<GmresBackend>(matrix);
         testIteration<BiCGStabBackend>(matrix);
         GmresBackend concurrent;
@@ -675,9 +752,11 @@ int main() {
         checkTinyPardisoThreads();
         checkPardisoStorage();
         checkPardisoRefinement();
+        checkFailedReplacement(pardiso, matrix);
         checkBatchProducts(pardiso, matrix);
         checkSessionIsolation(pardiso, matrix);
         checkConcurrentSessionIsolation(pardiso, matrix);
+        checkMultiplyStorage(matrix, true);
         const IterativeOperator sparseBlas(matrix, true);
         const auto rhs = matrix.multiply(expected);
         const auto actual = sparseBlas.multiply(expected);
@@ -698,6 +777,7 @@ int main() {
             checkPreparedBatch(mumps, matrix, true);
             checkBatchProducts(mumps, matrix);
             checkSessionIsolation(mumps, matrix);
+            checkFailedReplacement(mumps, matrix);
             const auto factorizationsBefore = mumps.factorizationStatistics().numericFactorizationCount;
             FactorizedSolveSession session(mumps, matrix, strict);
             const auto b = matrix.multiply(expected);

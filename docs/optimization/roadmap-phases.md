@@ -1,6 +1,8 @@
-# 分期路线图
+# 原型阶段的四期路线设想
 
-本文把所有专题文档中的任务汇总为 4 期分阶段路线图，并给出里程碑、交付与依赖关系。
+下文保留原排期、里程碑、交付设想及退出目标。“必交付”、月份、评审节奏和性能数字属于当时的规划，不能据此推断当前承诺或测试结果。这里的 Phase 1 是数值核心设想，与[策略接口化第一阶段](strategy-interfaces/plan.md)分别编号。
+
+已能从实现追踪的部分包括[多端口与边界](../changes/2026-11-26-hfss-review-repair.md)、[迭代法与预条件](../algorithms/iterative.md)、[快速扫频](../algorithms/README.md)和[分块单元积分](parallelism-and-performance.md)。这些工作各有适用范围。例如多端口矩阵保留每个信号端口一个输出模，未交付任意多模广义 S。验收请查[实际测试](../testing/README.md)与[验证记录](../validation/README.md)。
 
 ## 阶段总览
 

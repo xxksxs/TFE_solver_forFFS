@@ -1,5 +1,7 @@
 #include "bpfem/post/FastSweepDiagnostics.hpp"
 
+#include "bpfem/core/JsonFormatting.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -11,23 +13,22 @@ namespace fem::fastsweep {
 
 namespace {
 
-// 写出 JSON 字符串，并处理引号、反斜杠和换行转义。
 void writeJsonString(std::ostream& out, const std::string& value) {
-    out << '"';
-    for (char character : value) {
-        if (character == '"' || character == '\\') {
-            out << '\\' << character;
-        } else if (character == '\n') {
-            out << "\\n";
-        } else {
-            out << character;
-        }
-    }
-    out << '"';
+    out << '"' << report::jsonEscape(value) << '"';
+}
+
+// Some diagnostics are available even if a reduced solve failed. Keep
+// those records valid JSON, including unavailable/overflowing measurements.
+struct JsonNumber {
+    double value;
+};
+
+std::ostream& operator<<(std::ostream& out, JsonNumber number) {
+    return std::isfinite(number.value) ? out << number.value : out << "null";
 }
 
 void writeOptionalNumber(std::ostream& out, std::optional<double> value) {
-    if (value && std::isfinite(*value)) out << *value;
+    if (value) out << JsonNumber{*value};
     else out << "null";
 }
 
@@ -48,8 +49,8 @@ void writeVectorFitProbeDiagnostics(std::ostream& out, const VectorFitProbeDiagn
     out << ",\n  \"fit_solve_budget\": " << probe.solveBudget
         << ",\n  \"fit_full_solve_count\": " << probe.fullSolveCount
         << ",\n  \"fit_probe_promotion_count\": " << probe.promotionCount
-        << ",\n  \"fit_max_gap_limit_hz\": " << probe.maxGapLimitHz
-        << ",\n  \"fit_max_gap_hz\": " << probe.maxGapHz
+        << ",\n  \"fit_max_gap_limit_hz\": " << JsonNumber{probe.maxGapLimitHz}
+        << ",\n  \"fit_max_gap_hz\": " << JsonNumber{probe.maxGapHz}
         << ",\n  \"fit_minimum_remaining_coverage_points\": " << probe.minimumRemainingCoveragePoints
         << ",\n  \"fit_coverage_satisfied\": " << (probe.coverageSatisfied ? "true" : "false")
         << ",\n  \"fit_rank_satisfied\": " << (probe.rankSatisfied ? "true" : "false")
@@ -86,37 +87,37 @@ void writeVectorFitDiagnostics(std::ostream& out, const VectorFitDiagnostics& fi
     writeFrequencyArray(out, fit.trainingFrequenciesHz);
     out << ",\n  \"fit_validation_frequencies_hz\": ";
     writeFrequencyArray(out, fit.validationFrequenciesHz);
-    out << ",\n  \"fit_frequency_scale_hz\": " << fit.frequencyScaleHz
+    out << ",\n  \"fit_frequency_scale_hz\": " << JsonNumber{fit.frequencyScaleHz}
         << ",\n  \"fit_requested_pole_count\": " << fit.requestedPoleCount
         << ",\n  \"fit_pole_count\": " << fit.poles.size()
         << ",\n  \"fit_poles_normalized\": [";
     for (std::size_t i = 0; i < fit.poles.size(); ++i) {
         if (i != 0) out << ", ";
-        out << '[' << fit.poles[i].real() << ", " << fit.poles[i].imag() << ']';
+        out << '[' << JsonNumber{fit.poles[i].real()} << ", " << JsonNumber{fit.poles[i].imag()} << ']';
     }
     out << "],\n  \"fit_iterations\": " << fit.iterations
         << ",\n  \"fit_poles_converged\": " << (fit.polesConverged ? "true" : "false")
         << ",\n  \"fit_accuracy\": ";
     writeJsonString(out, fit.accuracy);
     out << ",\n  \"fit_error_reference\": \"native_modal_power_wave\",\n"
-        << "  \"fit_absolute_tolerance\": " << fit.absoluteTolerance
-        << ",\n  \"fit_relative_tolerance\": " << fit.relativeTolerance
+        << "  \"fit_absolute_tolerance\": " << JsonNumber{fit.absoluteTolerance}
+        << ",\n  \"fit_relative_tolerance\": " << JsonNumber{fit.relativeTolerance}
         << ",\n  \"fit_max_absolute_error\": ";
     writeOptionalNumber(out, fit.maximumAbsoluteError);
     out << ",\n  \"fit_relative_frobenius\": ";
     writeOptionalNumber(out, fit.relativeFrobenius);
-    out << ",\n  \"fit_max_sample_relative_residual\": " << fit.maximumSampleRelativeResidual
-        << ",\n  \"fit_sample_assembly_s\": " << fit.assemblySec
-        << ",\n  \"fit_sample_solve_s\": " << fit.solveSec
-        << ",\n  \"fit_training_sampling_s\": " << fit.trainingSamplingSec
-        << ",\n  \"fit_model_build_s\": " << fit.modelBuildSec
-        << ",\n  \"fit_validation_s\": " << fit.validationSec << ",\n";
+    out << ",\n  \"fit_max_sample_relative_residual\": " << JsonNumber{fit.maximumSampleRelativeResidual}
+        << ",\n  \"fit_sample_assembly_s\": " << JsonNumber{fit.assemblySec}
+        << ",\n  \"fit_sample_solve_s\": " << JsonNumber{fit.solveSec}
+        << ",\n  \"fit_training_sampling_s\": " << JsonNumber{fit.trainingSamplingSec}
+        << ",\n  \"fit_model_build_s\": " << JsonNumber{fit.modelBuildSec}
+        << ",\n  \"fit_validation_s\": " << JsonNumber{fit.validationSec} << ",\n";
     if (!fit.slopeMode.empty()) {
         out << "  \"fit_slope_mode\": ";
         writeJsonString(out, fit.slopeMode);
         out << ",\n  \"fit_slope_count\": " << fit.slopeCount
-            << ",\n  \"fit_slope_s\": " << fit.slopeSec
-            << ",\n  \"fit_slope_length_hz\": " << fit.slopeLengthHz << ",\n";
+            << ",\n  \"fit_slope_s\": " << JsonNumber{fit.slopeSec}
+            << ",\n  \"fit_slope_length_hz\": " << JsonNumber{fit.slopeLengthHz} << ",\n";
     }
     if (fit.probe) writeVectorFitProbeDiagnostics(out, *fit.probe);
 }
@@ -125,9 +126,9 @@ void writeAlpsAdaptive(std::ostream& out, const FastSweepDiagnostics& d) {
     if (d.alpsPortFit) {
         const auto& p=*d.alpsPortFit;
         out << "  \"alps_port_fit\": {\"degree\":" << p.degree
-            << ",\"condition_limit\":" << p.limit << ",\"stop\":";
+            << ",\"condition_limit\":" << JsonNumber{p.limit} << ",\"stop\":";
         writeJsonString(out,p.stop);
-        out << ",\"max_offgrid_relative_error\":" << p.maxRelativeError
+        out << ",\"max_offgrid_relative_error\":" << JsonNumber{p.maxRelativeError}
             << ",\"basis\":\"Chebyshev-Lobatto; ds=(f-f0)/f0; V[0..n+1,0..n+1]\",\"trials\":[";
         for (std::size_t i=0;i<p.conditions.size();++i) {
             if (i) out << ',';
@@ -150,11 +151,24 @@ void writeAlpsAdaptive(std::ostream& out, const FastSweepDiagnostics& d) {
     out << ",\"response_guard\":" << (b.responseGuard?"true":"false")
         << ",\"edge_overlap_count\":" << b.edgeOverlapCount
         << ",\"selected_count\":" << b.eigenCount << ",\"background_count\":" << b.background
-        << ",\"s_tolerance\":" << b.sTolerance << ",\"ritz_tolerance\":1e-8"
+        << ",\"s_tolerance\":" << JsonNumber{b.sTolerance} << ",\"ritz_tolerance\":1e-8"
         << ",\"root_tolerance_relative_to_center\":1e-5,\"selection_error\":";
     writeOptionalNumber(out,b.selectionError);
     out << ",\"online_vs_prefix_max_abs\":";
     writeOptionalNumber(out,b.onlineError);
+    // Candidate preflight and final output may use different reduced bases.
+    out << ",\"preflight_vs_prefix_max_abs\":";
+    writeOptionalNumber(out, b.preflightError);
+    out << ",\"preflight_factorization_count\":" << b.preflightFactorizationCount
+        << ",\"preflight_rhs_solve_count\":" << b.preflightRhsSolveCount
+        << ",\"first_mismatch_frequency_hz\":";
+    writeOptionalNumber(out, b.firstMismatchFrequencyHz);
+    out << ",\"first_mismatch_response\":";
+    if (b.firstMismatchResponse) out << *b.firstMismatchResponse;
+    else out << "null";
+    out << ",\"first_mismatch_incident\":";
+    if (b.firstMismatchIncident) out << *b.firstMismatchIncident;
+    else out << "null";
     out << ",\"history\":[";
     for (std::size_t i=0;i<b.history.size();++i) {
         const auto& c=b.history[i];
@@ -186,11 +200,11 @@ void writeAlpsAdaptive(std::ostream& out, const FastSweepDiagnostics& d) {
 }
 
 void writePadeDiagnostics(std::ostream& output, const PadeDiagnostics& d) {
-    output << "  \"pade_coefficient_matching_error\": " << d.padeCoefficientMatchingError << ",\n";
+    output << "  \"pade_coefficient_matching_error\": " << JsonNumber{d.padeCoefficientMatchingError} << ",\n";
     output << "  \"pade_input_pivot_ratio\": "
-           << d.padeInputPivotRatio << ",\n";
+           << JsonNumber{d.padeInputPivotRatio} << ",\n";
     output << "  \"pade_output_pivot_ratio\": "
-           << d.padeOutputPivotRatio << ",\n";
+           << JsonNumber{d.padeOutputPivotRatio} << ",\n";
 }
 
 void writeWcaweLinearSolves(std::ostream& output, const WcaweDiagnostics& d) {
@@ -222,17 +236,17 @@ void writeWcaweLinearSolves(std::ostream& output, const WcaweDiagnostics& d) {
 void writeWcaweDiagnostics(std::ostream& output, const WcaweDiagnostics& d) {
     writeWcaweLinearSolves(output, d);
     output << "  \"wcawe_moment_reconstruction_error\": "
-           << d.wcaweMomentReconstructionError << ",\n";
+           << JsonNumber{d.wcaweMomentReconstructionError} << ",\n";
     output << "  \"wcawe_recurrence_residual_max\": "
-           << d.wcaweRecurrenceResidualMax << ",\n";
+           << JsonNumber{d.wcaweRecurrenceResidualMax} << ",\n";
     output << "  \"wcawe_basis_relation_residual_max\": "
-           << d.wcaweBasisRelationResidualMax << ",\n";
+           << JsonNumber{d.wcaweBasisRelationResidualMax} << ",\n";
     output << "  \"wcawe_orthogonality_error\": "
-           << d.wcaweOrthogonalityError << ",\n";
+           << JsonNumber{d.wcaweOrthogonalityError} << ",\n";
     output << "  \"wcawe_min_u_diagonal\": "
-           << d.wcaweMinUpperDiagonalAbs << ",\n";
+           << JsonNumber{d.wcaweMinUpperDiagonalAbs} << ",\n";
     output << "  \"wcawe_u_diagonal_ratio\": "
-           << d.wcaweUpperDiagonalRatio << ",\n";
+           << JsonNumber{d.wcaweUpperDiagonalRatio} << ",\n";
     output << "  \"wcawe_triangular_solve_count\": "
            << d.wcaweTriangularSolveCount << ",\n";
     output << "  \"wcawe_breakdown_order\": "
@@ -241,7 +255,7 @@ void writeWcaweDiagnostics(std::ostream& output, const WcaweDiagnostics& d) {
     writeJsonString(output, d.wcaweTerminationReason);
     output << ",\n";
     output << "  \"wcawe_moment_matching_error\": "
-           << d.wcaweMomentMatchingError << ",\n";
+           << JsonNumber{d.wcaweMomentMatchingError} << ",\n";
 }
 
 void writeBlockDiagnostics(std::ostream& output, const FastSweepDiagnostics& d) {
@@ -267,20 +281,20 @@ void writeBlockDiagnostics(std::ostream& output, const FastSweepDiagnostics& d) 
 
 void writeLanczosDiagnostics(std::ostream& output, const LanczosDiagnostics& d) {
     output << "  \"lanczos_biorthogonality_error\": "
-           << d.lanczosBiorthogonalityError << ",\n";
+           << JsonNumber{d.lanczosBiorthogonalityError} << ",\n";
     output << "  \"lanczos_tridiagonal_leakage\": "
-           << d.lanczosTridiagonalLeakage << ",\n";
+           << JsonNumber{d.lanczosTridiagonalLeakage} << ",\n";
     output << "  \"lanczos_final_coupling\": "
-           << d.lanczosFinalCoupling << ",\n";
+           << JsonNumber{d.lanczosFinalCoupling} << ",\n";
     output << "  \"moment_matching_error\": "
-           << d.momentMatchingError << ",\n";
+           << JsonNumber{d.momentMatchingError} << ",\n";
     output << "  \"lanczos_recurrence_residual\": "
-           << d.lanczosRecurrenceResidual << ",\n";
+           << JsonNumber{d.lanczosRecurrenceResidual} << ",\n";
     output << "  \"lookahead_count\": " << d.lookAheadCount << ",\n";
     output << "  \"selective_reorthogonalization_count\": "
            << d.selectiveReorthogonalizationCount << ",\n";
     output << "  \"pole_residue_reconstruction_error\": "
-           << d.poleResidueReconstructionError << ",\n";
+           << JsonNumber{d.poleResidueReconstructionError} << ",\n";
     output << "  \"spurious_pole_count\": "
            << d.spuriousPoleCount << ",\n";
 }
@@ -319,6 +333,8 @@ bool writeDiagnosticsJson(const std::filesystem::path& path,
     output << ",\n  \"maximum_relative_residual\": ";
     if (d.maximumRelativeResidual >= 0.0 && std::isfinite(d.maximumRelativeResidual)) output << d.maximumRelativeResidual;
     else output << "null";
+    output << ",\n  \"maximum_sampled_true_relative_residual\": ";
+    writeOptionalNumber(output, d.maximumSampledTrueRelative());
     const char* acceptance = "not_evaluated";
     if (d.trueResidualWithinTolerance) {
         acceptance = *d.trueResidualWithinTolerance ? "met" : "unmet";
@@ -338,13 +354,13 @@ bool writeDiagnosticsJson(const std::filesystem::path& path,
         output << ",\n  \"unmet_frequencies_hz\": [";
         for (std::size_t i = 0; i < d.unmetFrequenciesHz.size(); ++i) {
             if (i) output << ", ";
-            output << d.unmetFrequenciesHz[i];
+            output << JsonNumber{d.unmetFrequenciesHz[i]};
         }
         output << "],\n  \"residual_samples\": [";
         for (std::size_t i = 0; i < d.residualSamples.size(); ++i) {
             const auto& sample = d.residualSamples[i];
             if (i) output << ',';
-            output << "\n    {\"frequency_hz\": " << sample.frequencyHz
+            output << "\n    {\"frequency_hz\": " << JsonNumber{sample.frequencyHz}
                    << ", \"zero_rhs\": " << (sample.zeroRhs ? "true" : "false")
                    << ", \"near_cutoff\": " << (sample.nearCutoff ? "true" : "false")
                    << ", \"true_absolute_residual\": ";
@@ -366,7 +382,7 @@ bool writeDiagnosticsJson(const std::filesystem::path& path,
     output << "  \"retained_columns\": " << d.retainedColumns << ",\n";
     output << "  \"deflated_columns\": " << d.deflatedColumns << ",\n";
     output << "  \"basis_orthogonality_error\": "
-           << d.basisOrthogonalityError << ",\n";
+           << JsonNumber{d.basisOrthogonalityError} << ",\n";
     writeAlpsAdaptive(output, d);
     writePadeDiagnostics(output, d);
     writeWcaweDiagnostics(output, d);
@@ -387,13 +403,13 @@ bool writeDiagnosticsJson(const std::filesystem::path& path,
            << d.factorizedSolveCallCount << ",\n";
     output << "  \"batch_rhs_max\": " << d.batchRhsMax << ",\n";
     output << "  \"port_linearization_s\": "
-           << d.portLinearizationSec << ",\n";
+           << JsonNumber{d.portLinearizationSec} << ",\n";
     output << "  \"lanczos_operator_s\": "
-           << d.lanczosOperatorSec << ",\n";
+           << JsonNumber{d.lanczosOperatorSec} << ",\n";
     output << "  \"orthogonalization_s\": "
-           << d.orthogonalizationSec << ",\n";
+           << JsonNumber{d.orthogonalizationSec} << ",\n";
     output << "  \"pole_decomposition_s\": "
-           << d.poleDecompositionSec << ",\n";
+           << JsonNumber{d.poleDecompositionSec} << ",\n";
     output << "  \"lanczos_breakdown_detected\": "
            << (d.lanczosBreakdownDetected ? "true" : "false") << ",\n";
     output << "  \"reduced_solve_succeeded\": "
@@ -407,9 +423,9 @@ bool writeDiagnosticsJson(const std::filesystem::path& path,
     output << '\n';
     output << "}\n";
     output.close();
-    if (!output) throw std::runtime_error("Incomplete diagnostics write: " + path.string());
+    if (!output) throw std::runtime_error("Incomplete diagnostics write: " + path.u8string());
     if (!d.reducedSolveSucceeded) {
-        throw std::runtime_error("A reduced solve failed; see " + path.string());
+        throw std::runtime_error("A reduced solve failed; see " + path.u8string());
     }
     return true;
 }

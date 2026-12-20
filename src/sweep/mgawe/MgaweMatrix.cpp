@@ -1,4 +1,5 @@
 #include "MgaweReduction.hpp"
+#include "../BacksolveWindow.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -7,6 +8,7 @@
 #include <map>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
 
 namespace fem::sweep {
 namespace {
@@ -67,12 +69,8 @@ struct MatrixReduction {
         }
         linalg::FactorizedSolveSession session(ctx.solver, a0, config);
         int totalMoments = 0;
-        for (const auto incident : incidents) {
+        const auto expandColumn = [&](std::size_t incident, Series series, const Vector rhs) {
             auto& column = columns[incident];
-            auto series = incident == firstIncident ? std::move(firstSeries) : buildSeries(incident);
-            const auto rhs = incident == firstIncident ? std::move(firstRhs)
-                : options.chebyshev ? Builder::rhsCoefficient(series, portVectors, 0)
-                : Builder::buildUnitPortRhs(modes, affine, frequency, incident);
             auto moments = options.residualMoments
                 ? mgawe::residualBasis(affine, series, portVectors, a0, rhs, order,
                                        session, options.dropTolerance, column.diagnostics.orthogonalizationSec)
@@ -92,6 +90,16 @@ struct MatrixReduction {
                 diag.batchRhsMax = 1;
             }
             if (options.polynomialProjection && !options.chebyshev) column.polynomials.push_back(std::move(series));
+        };
+        // Assembly supplies the first incident's RHS. Consume that column once
+        // and release its storage before constructing the other incident drives.
+        expandColumn(firstIncident, std::move(firstSeries), std::move(firstRhs));
+        for (std::size_t i = 1; i < incidents.size(); ++i) {
+            const auto incident = incidents[i];
+            auto series = buildSeries(incident);
+            auto rhs = options.chebyshev ? Builder::rhsCoefficient(series, portVectors, 0)
+                : Builder::buildUnitPortRhs(modes, affine, frequency, incident);
+            expandColumn(incident, std::move(series), std::move(rhs));
         }
         aggregate.expansionFrequenciesHz.push_back(frequency);
         aggregate.localOrders.push_back(totalMoments);
@@ -192,9 +200,7 @@ struct MatrixReduction {
                 values = model.evaluateMatrixColumn(point.frequencyHz, series,
                     (emitField || reportResidual) ? &field : nullptr,
                     (reportResidual && !emitField) ? &residualSec : nullptr);
-                if (values.size() != portCount) {
-                    throw std::runtime_error("reduced model returned an incomplete incident column");
-                }
+                point.setColumn(incident, values);
                 if (emitField) {
                     const auto beforeWrite = Clock::now();
                     ctx.onMatrixFieldSolved(incident, point.frequencyHz, field);
@@ -205,7 +211,6 @@ struct MatrixReduction {
             }
             diag.reducedSolveSucceeded = diag.reducedSolveSucceeded && model.lastSolveSucceeded();
             diag.observeColumnPower(values, portCount);
-            std::copy(values.begin(), values.end(), point.values.begin() + incident * portCount);
             if (reportResidual) {
                 const auto start = Clock::now();
                 diag.residualSamples.push_back(fastsweep::losslessResiduals(project, modes, affine,
@@ -246,6 +251,7 @@ SweepResult MgaweSweep::runMatrix(const std::vector<double>& frequencies,
                                  const std::vector<double>& initialExpansions,
                                  const SweepContext& ctx) {
     const auto offlineStarted = Clock::now();
+    const detail::BacksolveWindow work(ctx.solver);
     resetModel();
     const auto affine = assembler_.buildAffineSystem();
     const auto portCount = project_.ports.size();
@@ -271,7 +277,7 @@ SweepResult MgaweSweep::runMatrix(const std::vector<double>& frequencies,
     SweepResult out;
     out.matrixPoints.reserve(frequencies.size());
     for (double frequency : frequencies) {
-        out.matrixPoints.push_back({frequency, Vector(portCount * portCount)});
+        out.matrixPoints.push_back(SParameterMatrixPoint::zeros(frequency, portCount));
     }
     out.lastFrequencyHz = frequencies.back();
     const std::string modelName = options_.chebyshev ? "chebyshev_lobatto_residual_hermitian"
@@ -359,12 +365,7 @@ SweepResult MgaweSweep::runMatrix(const std::vector<double>& frequencies,
 
     out.offlineBuildSec = std::max(0.0, elapsed(offlineStarted) - out.onlineSweepSec - diagnosticsSec);
     aggregate.orthogonalizationSec = out.orthogonalizationSec;
-    if (const auto* solver = dynamic_cast<const linalg::IFactorizedSparseSolver*>(&ctx.solver)) {
-        const auto stats = solver->factorizationStatistics();
-        aggregate.factorizedRhsSolveCount = stats.factorizedRhsSolveCount;
-        aggregate.factorizedSolveCallCount = stats.factorizedSolveCallCount;
-        aggregate.batchRhsMax = stats.batchRhsMax;
-    }
+    work.report(aggregate);
     if (ctx.hasOutput()) {
         auto& unmet = aggregate.unmetFrequenciesHz;
         std::sort(unmet.begin(), unmet.end());

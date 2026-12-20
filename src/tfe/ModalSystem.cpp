@@ -242,6 +242,11 @@ ModalSystem::ModalSystem(FEMAssembler::AffineSystem affine, const ProjectDefinit
     }
 }
 
+bool ModalSystem::nearCutoff(double frequencyHz) const {
+    return std::any_of(scaling_.ports_.begin(), scaling_.ports_.end(),
+        [frequencyHz](const auto& port) { return nearModeCutoff(frequencyHz, port.cutoffSquared); });
+}
+
 std::vector<double> ModalSystem::PortScaling::scales(double frequencyHz) const {
     const double omega = 2. * pi * frequencyHz;
     const double k = omega / c0;

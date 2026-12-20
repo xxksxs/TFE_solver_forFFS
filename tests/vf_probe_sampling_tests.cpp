@@ -73,6 +73,29 @@ void exactModelStopsAfterTwoKindsOfControl() {
             "expected both sources of control evidence before the frozen blind solve");
 }
 
+void reusedResultStartsWithAnEmptyBudgetAndNoModel() {
+    Fixture fixture;
+    auto result = fixture.run(base());
+    auto config = base();
+    config.lowHz = 30.;
+    config.highHz = 40.;
+    config.solveBudget = 5;
+    VfProbeCallbacks callbacks;
+    int calls = 0;
+    callbacks.sample = [&](double f, bool) {
+        require(++calls <= config.solveBudget, "reused VF output bypassed the full-order budget");
+        return SParameterMatrixPoint{f, value(2.)};
+    };
+    callbacks.fit = [](const auto&, int) -> std::optional<VfProbeModel> { return std::nullopt; };
+    runVfProbeSampling(config, callbacks, result);
+    require(calls == 4 && result.diagnostics.fullSolveCount == calls && result.training.size() == 4,
+            "reused VF output inherited earlier solve counts or training points");
+    require(!result.model && result.blind.empty() && result.controls.empty() &&
+                result.blindAccuracy == "not_evaluated" && result.diagnostics.assessment != "met" &&
+                !result.maximumBlindAbsoluteError && !result.blindRelativeFrobenius,
+            "failed VF fit published another band's model or blind test");
+}
+
 void gapPlanningUsesTwoPointsForAnAlmostTripleGap() {
     Fixture fixture;
     auto config = base();
@@ -285,6 +308,7 @@ int main() {
     try {
         budgetRejectsBeforeFirstSolve();
         exactModelStopsAfterTwoKindsOfControl();
+        reusedResultStartsWithAnEmptyBudgetAndNoModel();
         gapPlanningUsesTwoPointsForAnAlmostTripleGap();
         bootstrapAndRankUseTheSameHardBudget();
         promotionsReuseSamplesAndRecheckEarlierControls();

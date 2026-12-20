@@ -1,6 +1,7 @@
 #include "bpfem/fem/MaterialAssignment.hpp"
 
-#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -39,7 +40,7 @@ void verifyBodyMaterialAssignments(const Mesh& mesh, const ProjectDefinition& pr
     for (const auto& tet : mesh.tetrahedra) activeBodyIds.insert(tet.bodyId);
     std::set<std::string> names;
     for (const int bodyId : activeBodyIds) {
-        (void)resolveBodyMaterial(mesh, project, bodyId);
+        (void)complexRelativePermeability(resolveBodyMaterial(mesh, project, bodyId));
         if (project.hasScopedBodyAssignments) {
             const auto& name = mesh.bodies.at(bodyId).name;
             if (!names.insert(name).second) {
@@ -50,8 +51,25 @@ void verifyBodyMaterialAssignments(const Mesh& mesh, const ProjectDefinition& pr
 }
 
 std::complex<double> complexRelativePermeability(const Material& material) {
-    const double real = std::max(material.relativePermeability, 1.0e-30);
-    return {real, -real * material.magneticLossTangent};
+    const double real = material.relativePermeability;
+    const double imag = -real * material.magneticLossTangent;
+    // Both the curl-curl block and H-field recovery divide by this value.
+    // A floor would silently change the physical material in both paths.
+    if (!(real > 0.) || !std::isfinite(real) || !std::isfinite(imag)) {
+        throw std::invalid_argument("Material '" + material.name
+            + "' requires finite positive relative permeability and finite magnetic loss");
+    }
+    const std::complex<double> mu{real, imag};
+    // For normal positive real parts, |1/mu| <= 1/real is representable.
+    // Check subnormals separately without imposing an artificial floor.
+    if (real < std::numeric_limits<double>::min()) {
+        const auto inverse = 1. / mu;
+        if (!std::isfinite(inverse.real()) || !std::isfinite(inverse.imag())) {
+            throw std::invalid_argument("Material '" + material.name
+                + "' has unrepresentable inverse relative permeability");
+        }
+    }
+    return mu;
 }
 
 }  // namespace fem

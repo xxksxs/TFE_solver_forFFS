@@ -26,8 +26,18 @@ const tfe::ModalSystem& ModalAlps::fullSystem() const {
 void ModalAlps::fitPorts(double low, double high, const AlpsAdaptivity& adapt) {
     if (scaling_.modeCount() != scaling_.portCount())
         throw std::invalid_argument("ALPS port fit requires one propagating mode per port");
-    fit_.emplace().build(low, high, adapt, [&](double f) { return scaling_.scales(f); });
-    scales0_ = fit_->evaluate(expansionHz_);
+    // Publish the fit and its expansion scales together. A rejected trial
+    // must not replace the exact port law with a partial polynomial.
+    PortFit candidate;
+    candidate.build(low, high, adapt, [&](double f) { return scaling_.scales(f); });
+    auto scales = candidate.evaluate(expansionHz_);
+    fit_ = std::move(candidate);
+    scales0_ = std::move(scales);
+}
+
+const AlpsPortReport& ModalAlps::fitReport() const {
+    if (!fit_) throw std::logic_error("Modal ALPS port fit not built");
+    return fit_->report;
 }
 
 SparseMatrix ModalAlps::expansionMatrix() const {
@@ -113,7 +123,7 @@ void ModalAlps::build(Block basis) {
     m_ = project(system.mass());
     trace_.clear();
     trace_.reserve(basis_.size());
-    for (const auto& v : basis_) trace_.emplace_back(v.begin()+system.interiorSize(), v.end());
+    for (const auto& v : basis_) trace_.emplace_back(v.begin() + static_cast<Vector::difference_type>(system.interiorSize()), v.end());
 }
 
 void ModalAlps::releaseFullOrderStorage() {
@@ -215,19 +225,7 @@ fastsweep::SweepResidualSample ModalAlps::residual(double f, std::size_t inciden
     Vector image;
     // Evaluate the actual reported modal amplitudes against the original exact system.
     system.apply(f, compactField(f, coords), image);
-    double error = 0., source = 0.;
-    for (std::size_t i = 0; i < b.size(); ++i) {
-        const auto d = std::abs(image[i] - b[i]);
-        if (!std::isfinite(d)) throw std::runtime_error("Nonfinite modal ALPS residual");
-        error = std::max(error, d);
-        source = std::max(source, std::abs(b[i]));
-    }
-    fastsweep::SweepResidualSample sample;
-    sample.frequencyHz = f;
-    sample.trueAbsolute = error;
-    sample.zeroRhs = source == 0.;
-    if (!sample.zeroRhs) sample.trueRelative = error / source;
-    return sample;
+    return fastsweep::modalResidualSample(f, system.nearCutoff(f), image, b);
 }
 
 }  // namespace fem::sweep::alps

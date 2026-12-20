@@ -1,24 +1,5 @@
 # 任务拆分指南
 
-本文件保留为任务拆分文档的兼容入口。详细内容已拆分到 `task-splitting/` 目录。
+请从[按模块分工与验证](task-splitting/README.md)选择对应任务。交接时说明目标、可修改文件、共享文件负责人、关键不变量、实际核验和遗留问题，填写[交接模板](development-workflow/handoff-template.md)。
 
-## 推荐入口
-
-- **索引**：`task-splitting/README.md`
-- **解析器任务**：`task-splitting/parser-tasks.md`
-- **FEM 装配任务**：`task-splitting/fem-assembly-tasks.md`
-- **端口模式任务**：`task-splitting/port-mode-tasks.md`
-- **线性求解任务**：`task-splitting/solver-tasks.md`
-- **后处理任务**：`task-splitting/post-processing-tasks.md`
-- **文档任务**：`task-splitting/documentation-tasks.md`
-- **模型分工**：`task-splitting/model-routing.md`
-
-## 通用任务说明模板
-
-分配任务时建议提供：
-
-- **目标**：本次需要改变什么。
-- **优先阅读文件**：完成任务所需的最小上下文。
-- **可能修改文件**：预期修改范围。
-- **验证命令**：最小有效检查。
-- **风险提示**：不能破坏的不变量。
+旧策略接口五步拆分保留在[历史任务](task-splitting/README.md#早期接口迁移记录)。新增边界、线性后端、预条件或扫频策略请按[现行扩展点](overview/extension-points.md)定位。

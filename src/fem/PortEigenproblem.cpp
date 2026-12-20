@@ -2,7 +2,10 @@
 #include "bpfem/core/RunProfile.hpp"
 
 #include "PortBasis.hpp"
+#include "PortEigenAlgebra.hpp"
 #include "bpfem/core/Math.hpp"
+#include "bpfem/core/MeshValidation.hpp"
+#include "bpfem/fem/detail/PortTriangle.hpp"
 
 #ifdef BPFEM_USE_MKL
 #include <mkl.h>
@@ -17,41 +20,14 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace fem {
 
 namespace {
 
-using Matrix = std::vector<std::vector<double>>;
-
-struct TriangleQuadraturePoint {
-    std::array<double, 3> lambda;
-    double weight = 0.0;  // normalized so that sum_i weight_i = 1
-};
-
-// Wandzura 7-point rule on the reference triangle, exact for polynomials of
-// total degree <= 5. Sufficient for 1st-order hierarchical H(curl) port mass
-// matrices, whose integrand reaches total degree 4 in barycentric coordinates.
-// The 3-point degree-2 rule used previously under-integrated the mass matrix,
-// causing LAPACKE_dsygv to report a non-positive-definite mass operator
-// (info > N) on order-1 runs.
-std::array<TriangleQuadraturePoint, 7> triangleQuadraturePoints() {
-    constexpr double a1 = 0.0597158717897698;
-    constexpr double b1 = 0.4701420641051151;
-    constexpr double a2 = 0.7974269853530873;
-    constexpr double b2 = 0.1012865073234563;
-    constexpr double w0 = 0.225;
-    constexpr double w1 = 0.13239415278850618;
-    constexpr double w2 = 0.12593918054482716;
-    return {{{{{1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0}}, w0},
-             {{{a1, b1, b1}}, w1},
-             {{{b1, a1, b1}}, w1},
-             {{{b1, b1, a1}}, w1},
-             {{{a2, b2, b2}}, w2},
-             {{{b2, a2, b2}}, w2},
-             {{{b2, b2, a2}}, w2}}};
-}
+using Matrix = port_eigen::Matrix;
 
 Matrix makeMatrix(std::size_t n) {
     return Matrix(n, std::vector<double>(n, 0.0));
@@ -67,11 +43,12 @@ std::vector<double> multiply(const Matrix& a, const std::vector<double>& x) {
     return y;
 }
 
-Matrix cholesky(Matrix m) {
+}  // namespace
+
+namespace port_eigen {
+
+Matrix cholesky(const Matrix& m) {
     const std::size_t n = m.size();
-    for (std::size_t i = 0; i < n; ++i) {
-        m[i][i] += 1.0e-18;
-    }
     Matrix l = makeMatrix(n);
     for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t j = 0; j <= i; ++j) {
@@ -80,9 +57,15 @@ Matrix cholesky(Matrix m) {
                 sum -= l[i][k] * l[j][k];
             }
             if (i == j) {
-                l[i][j] = std::sqrt(std::max(sum, 1.0e-30));
+                // The mass of independent, non-degenerate traces must be SPD.
+                // A diagonal shift can conceal a lost degree of freedom.
+                if (!(sum > 0.) || !std::isfinite(sum)) {
+                    throw std::runtime_error("Port mass is not positive definite at pivot " + std::to_string(i));
+                }
+                l[i][j] = std::sqrt(sum);
             } else {
-                l[i][j] = sum / std::max(l[j][j], 1.0e-30);
+                l[i][j] = sum / l[j][j];
+                if (!std::isfinite(l[i][j])) throw std::runtime_error("Non-finite port mass factor");
             }
         }
     }
@@ -96,7 +79,7 @@ std::vector<double> solveLower(const Matrix& l, const std::vector<double>& b) {
         for (std::size_t j = 0; j < i; ++j) {
             sum -= l[i][j] * x[j];
         }
-        x[i] = sum / std::max(l[i][i], 1.0e-30);
+        x[i] = sum / l[i][i];
     }
     return x;
 }
@@ -108,14 +91,13 @@ std::vector<double> solveUpper(const Matrix& l, const std::vector<double>& b) {
         for (std::size_t j = static_cast<std::size_t>(i) + 1; j < b.size(); ++j) {
             sum -= l[j][static_cast<std::size_t>(i)] * x[j];
         }
-        x[static_cast<std::size_t>(i)] = sum / std::max(l[static_cast<std::size_t>(i)][static_cast<std::size_t>(i)], 1.0e-30);
+        x[static_cast<std::size_t>(i)] = sum / l[static_cast<std::size_t>(i)][static_cast<std::size_t>(i)];
     }
     return x;
 }
 
-Matrix generalizedToStandard(const Matrix& k, const Matrix& m) {
+Matrix generalizedToStandard(const Matrix& k, const Matrix& l) {
     const std::size_t n = k.size();
-    const Matrix l = cholesky(m);
     Matrix a = makeMatrix(n);
     for (std::size_t j = 0; j < n; ++j) {
         std::vector<double> e(n, 0.0);
@@ -137,14 +119,25 @@ Matrix generalizedToStandard(const Matrix& k, const Matrix& m) {
     return a;
 }
 
-std::pair<std::vector<double>, Matrix> jacobiEigen(Matrix a) {
+std::size_t jacobiRotationLimit(std::size_t n) {
+    if (n && n > std::numeric_limits<std::size_t>::max() / 50 / n) {
+        throw std::overflow_error("Port Jacobi rotation limit exceeds size_t");
+    }
+    return std::max<std::size_t>(100, 50 * n * n);
+}
+
+std::pair<std::vector<double>, Matrix> jacobiEigen(Matrix a, std::size_t maxIterations) {
     const std::size_t n = a.size();
+    const auto checkFinite = [](double value) {
+        if (!std::isfinite(value)) throw std::runtime_error("Non-finite port Jacobi matrix");
+    };
     Matrix v = makeMatrix(n);
     for (std::size_t i = 0; i < n; ++i) {
+        // Validate once, then only where a rotation changes the matrix.
+        for (double value : a[i]) checkFinite(value);
         v[i][i] = 1.0;
     }
-    const int maxIterations = static_cast<int>(std::max<std::size_t>(100, 50 * n * n));
-    for (int iter = 0; iter < maxIterations; ++iter) {
+    for (std::size_t iter = 0; ; ++iter) {
         std::size_t p = 0;
         std::size_t q = 1;
         double maxOffDiagonal = 0.0;
@@ -161,6 +154,10 @@ std::pair<std::vector<double>, Matrix> jacobiEigen(Matrix a) {
         if (maxOffDiagonal < 1.0e-10) {
             break;
         }
+        if (iter == maxIterations) {
+            throw std::runtime_error("Port Jacobi eigenproblem did not converge after "
+                + std::to_string(iter) + " rotations");
+        }
         const double theta = 0.5 * std::atan2(2.0 * a[p][q], a[q][q] - a[p][p]);
         const double c = std::cos(theta);
         const double s = std::sin(theta);
@@ -169,6 +166,8 @@ std::pair<std::vector<double>, Matrix> jacobiEigen(Matrix a) {
         const double apq = a[p][q];
         a[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
         a[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
+        checkFinite(a[p][p]);
+        checkFinite(a[q][q]);
         a[p][q] = 0.0;
         a[q][p] = 0.0;
         for (std::size_t r = 0; r < n; ++r) {
@@ -181,6 +180,8 @@ std::pair<std::vector<double>, Matrix> jacobiEigen(Matrix a) {
             a[p][r] = a[r][p];
             a[r][q] = s * arp + c * arq;
             a[q][r] = a[r][q];
+            checkFinite(a[r][p]);
+            checkFinite(a[r][q]);
         }
         for (std::size_t r = 0; r < n; ++r) {
             const double vrp = v[r][p];
@@ -193,13 +194,56 @@ std::pair<std::vector<double>, Matrix> jacobiEigen(Matrix a) {
     for (std::size_t i = 0; i < n; ++i) {
         eigenvalues[i] = a[i][i];
     }
-    return {eigenvalues, v};
+    return {std::move(eigenvalues), std::move(v)};
 }
 
-std::pair<std::vector<double>, Matrix> generalizedEigen(const Matrix& stiffness, const Matrix& mass) {
+}  // namespace port_eigen
+
+namespace {
+
+struct PortEigenpair {
+    double eigenvalue;
+    bool aboveThreshold;
+    std::vector<double> dofs;
+};
+
+// Only transform or copy selected columns of the dense eigenbasis. Filter
+// the curl kernel identically for both solvers, before mass normalization.
+template<class ReadColumn>
+std::vector<PortEigenpair> selectEigenpairs(const std::vector<double>& eigenvalues,
+                                           std::size_t count, ReadColumn readColumn) {
+    const std::size_t n = eigenvalues.size();
+    if (!n || !count) return {};
+    for (double lambda : eigenvalues) {
+        if (!std::isfinite(lambda)) throw std::runtime_error("Non-finite port eigenvalue");
+    }
+    std::vector<std::size_t> order(n);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return eigenvalues[a] < eigenvalues[b]; });
+    const double threshold = std::max(1.0e-9, std::abs(eigenvalues[order.back()]) * 1.0e-10);
+    std::vector<PortEigenpair> selected;
+    selected.reserve(std::min(n, count));
+    for (std::size_t index : order) {
+        if (eigenvalues[index] > threshold) {
+            selected.push_back({eigenvalues[index], true, readColumn(index)});
+            if (selected.size() >= count) break;
+        }
+    }
+    if (selected.empty()) {
+        // Preserve the legacy fallback but keep it ineligible for modal substitution.
+        selected.push_back({eigenvalues[order.front()], false, readColumn(order.front())});
+    }
+    return selected;
+}
+
+std::vector<PortEigenpair> generalizedEigen(const Matrix& stiffness, const Matrix& mass, std::size_t count) {
     const StageTimer timer(&RunProfile::portEigensolve);
-#ifdef BPFEM_USE_MKL
     const std::size_t n = stiffness.size();
+#ifdef BPFEM_USE_MKL
+    if (n > static_cast<std::size_t>(std::numeric_limits<lapack_int>::max()) ||
+        (n && n > std::vector<double>().max_size() / n)) {
+        throw std::overflow_error("Port eigenproblem exceeds LAPACK storage limits");
+    }
     std::vector<double> a(n * n, 0.0);
     std::vector<double> b(n * n, 0.0);
     for (std::size_t row = 0; row < n; ++row) {
@@ -214,29 +258,18 @@ std::pair<std::vector<double>, Matrix> generalizedEigen(const Matrix& stiffness,
     if (info != 0) {
         throw std::runtime_error("Port H(curl) eigenproblem failed with LAPACKE_dsygv info " + std::to_string(info));
     }
-    Matrix eigenvectors = makeMatrix(n);
-    for (std::size_t col = 0; col < n; ++col) {
-        for (std::size_t row = 0; row < n; ++row) {
-            eigenvectors[row][col] = a[col * n + row];
-        }
-    }
-    return {eigenvalues, eigenvectors};
+    return selectEigenpairs(eigenvalues, count, [&](std::size_t col) {
+        return std::vector<double>(a.data() + col*n, a.data() + (col+1)*n);
+    });
 #else
-    const Matrix standard = generalizedToStandard(stiffness, mass);
-    const auto [eigenvalues, eigenvectorsStandard] = jacobiEigen(standard);
+    using namespace port_eigen;
     const Matrix lowerMass = cholesky(mass);
-    Matrix eigenvectors = makeMatrix(stiffness.size());
-    for (std::size_t col = 0; col < stiffness.size(); ++col) {
-        std::vector<double> y(stiffness.size(), 0.0);
-        for (std::size_t row = 0; row < stiffness.size(); ++row) {
-            y[row] = eigenvectorsStandard[row][col];
-        }
-        const auto dofs = solveUpper(lowerMass, y);
-        for (std::size_t row = 0; row < stiffness.size(); ++row) {
-            eigenvectors[row][col] = dofs[row];
-        }
-    }
-    return {eigenvalues, eigenvectors};
+    const auto solution = jacobiEigen(generalizedToStandard(stiffness, lowerMass), jacobiRotationLimit(n));
+    return selectEigenpairs(solution.first, count, [&](std::size_t col) {
+        std::vector<double> y(n);
+        for (std::size_t row = 0; row < n; ++row) y[row] = solution.second[row][col];
+        return solveUpper(lowerMass, y);
+    });
 #endif
 }
 
@@ -260,26 +293,32 @@ MultiPortMode PortModeSolver::computeMultiMode(int faceId, int count) const {
         count = 1;
     }
 
-    std::vector<SurfaceTriangle> triangles;
-    for (const auto& tri : mesh_.surfaceTriangles) {
-        const auto fit = mesh_.facets.find(tri.facetId);
-        if (fit == mesh_.facets.end() || fit->second.faceId != faceId) {
-            continue;
-        }
-        triangles.push_back(tri);
-    }
+    const auto triangles = port_basis::trianglesOnFace(mesh_, faceId);
 
     if (triangles.empty()) {
         return multi;
     }
 
+    // Validate geometry before classifying free edges. Ignoring one collapsed
+    // triangle changes incidence and can leave a spuriously free port trace.
+    std::vector<port_basis::TriangleGeometry> triCache;
+    triCache.reserve(triangles.size());
     std::unordered_map<std::uint64_t, int> portEdgeUseCounts;
+    std::unordered_set<TriangleKey, TriangleKeyHash> faces;
     for (const auto& tri : triangles) {
-        const std::array<std::array<int, 2>, 3> localEdges{{{0, 1}, {1, 2}, {2, 0}}};
-        for (const auto& localPair : localEdges) {
-            const int aNode = tri.vertexIds[static_cast<std::size_t>(localPair[0])];
-            const int bNode = tri.vertexIds[static_cast<std::size_t>(localPair[1])];
-            ++portEdgeUseCounts[edgeKey(aNode, bNode)];
+        // A repeated triangle both doubles its integrals and can turn an
+        // exterior PEC edge into a free edge in the eigenproblem.
+        if (!faces.insert(triangleKey(tri.vertexIds)).second) {
+            throw std::invalid_argument("Duplicate surface triangle on numerical port face "
+                + std::to_string(faceId));
+        }
+        const auto& cache = triCache.emplace_back(port_basis::trianglePoints(mesh_, tri));
+        if (!cache.valid()) {
+            throw std::invalid_argument("Degenerate surface triangle on numerical port face "
+                + std::to_string(faceId));
+        }
+        for (const auto& [a, b] : port_basis::localEdges) {
+            ++portEdgeUseCounts[edgeKey(tri.vertexIds[a], tri.vertexIds[b])];
         }
     }
 
@@ -300,8 +339,7 @@ MultiPortMode PortModeSolver::computeMultiMode(int faceId, int count) const {
 
     for (const auto& tri : triangles) {
         std::vector<port_basis::PortDofRef> refs;
-        const std::array<std::array<int, 2>, 3> localEdges{{{0, 1}, {1, 2}, {2, 0}}};
-        for (const auto& localPair : localEdges) {
+        for (const auto& localPair : port_basis::localEdges) {
             const int a = localPair[0];
             const int b = localPair[1];
             const int aNode = tri.vertexIds[static_cast<std::size_t>(a)];
@@ -309,7 +347,7 @@ MultiPortMode PortModeSolver::computeMultiMode(int faceId, int count) const {
             if (portEdgeUseCounts[edgeKey(aNode, bNode)] == 1) {
                 continue;
             }
-            const auto [zeroDof, firstDof] = edgeDofsForNodes(aNode, bNode);
+            const auto [zeroDof, firstDof] = topology_.edgeDofsForNodes(aNode, bNode);
             const int orientedA = aNode < bNode ? a : b;
             const int orientedB = aNode < bNode ? b : a;
             if (zeroDof >= 0) {
@@ -343,29 +381,9 @@ MultiPortMode PortModeSolver::computeMultiMode(int faceId, int count) const {
 
     Matrix stiffness = makeMatrix(n);
     Matrix mass = makeMatrix(n);
-    const auto quadrature = triangleQuadraturePoints();
-    // Cache per-triangle (p, area, normal, grad) for reuse in the eigensolve
-    // and for quadrature-point reconstruction afterwards.
-    struct TriCache {
-        std::array<Vec3, 3> p{};
-        double area = 0.0;
-        Vec3 normal{};
-        std::array<Vec3, 3> grad{};
-    };
-    std::vector<TriCache> triCache(triangles.size());
+    constexpr auto quadrature = port_basis::triangleQuadraturePoints();
     for (std::size_t triIndex = 0; triIndex < triangles.size(); ++triIndex) {
-        const auto& tri = triangles[triIndex];
-        std::array<Vec3, 3> p{};
-        for (int i = 0; i < 3; ++i) {
-            p[static_cast<std::size_t>(i)] = mesh_.pointsById.at(tri.vertexIds[static_cast<std::size_t>(i)]);
-        }
-        double area = 0.0;
-        Vec3 normal;
-        const auto grad = port_basis::surfaceGradients(p, area, normal);
-        triCache[triIndex] = TriCache{p, area, normal, grad};
-        if (area <= 1.0e-30) {
-            continue;
-        }
+        const auto& [area, normal, grad] = triCache[triIndex];
         const auto& refs = triangleDofs[triIndex];
         for (std::size_t a = 0; a < refs.size(); ++a) {
             for (std::size_t b = 0; b < refs.size(); ++b) {
@@ -383,47 +401,17 @@ MultiPortMode PortModeSolver::computeMultiMode(int faceId, int count) const {
         }
     }
 
-    const auto [eigenvalues, eigenvectors] = generalizedEigen(stiffness, mass);
-
-    // Sort eigenvalues ascending. The H(curl) generalized eigenproblem
-    // K v = lambda M v on a closed port has a non-trivial null space coming
-    // from the gradient subspace (curl ker), giving spurious near-zero
-    // eigenvalues that are not physical TE/TM modes. We filter them out and
-    // keep the lowest `count` strictly-positive eigenvalues.
-    std::vector<std::size_t> order(n);
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return eigenvalues[a] < eigenvalues[b]; });
-    const double maxEigenvalue = std::abs(eigenvalues[order.back()]);
-    const double threshold = std::max(1.0e-9, maxEigenvalue * 1.0e-10);
-
-    std::vector<std::size_t> selectedIndices;
-    selectedIndices.reserve(std::min(n, static_cast<std::size_t>(count)));
-    for (std::size_t idx : order) {
-        if (eigenvalues[idx] > threshold) {
-            selectedIndices.push_back(idx);
-            if (static_cast<int>(selectedIndices.size()) >= count) {
-                break;
-            }
-        }
-    }
-    if (selectedIndices.empty()) {
-        // Pathological: keep at least the dominant entry so downstream code
-        // gets a usable PortMode (matching legacy behavior).
-        selectedIndices.push_back(order.front());
-    }
-
-    multi.modes.reserve(selectedIndices.size());
-    for (std::size_t selected : selectedIndices) {
-        std::vector<double> dofs(n, 0.0);
-        for (std::size_t i = 0; i < n; ++i) {
-            dofs[i] = eigenvectors[i][selected];
-        }
+    auto selected = generalizedEigen(stiffness, mass, static_cast<std::size_t>(count));
+    multi.modes.reserve(selected.size());
+    for (auto& pair : selected) {
+        auto& dofs = pair.dofs;
         auto massDofs = multiply(mass, dofs);
         double normM = 0.0;
         for (std::size_t i = 0; i < n; ++i) {
             normM += dofs[i] * massDofs[i];
         }
-        normM = std::sqrt(std::max(normM, 1.0e-30));
+        if (!(normM > 0.) || !std::isfinite(normM)) throw std::runtime_error("Invalid port mode mass norm");
+        normM = std::sqrt(normM);
         for (double& value : dofs) {
             value /= normM;
         }
@@ -433,8 +421,8 @@ MultiPortMode PortModeSolver::computeMultiMode(int faceId, int count) const {
         pm.faceId = faceId;
         // The fallback eigenpair for the legacy single-mode path does not
         // qualify for a propagating-TE modal substitution.
-        if (eigenvalues[selected] > threshold) pm.traceDofs = globalByPortIndex;
-        pm.cutoffWavenumberSquared = std::max(0.0, eigenvalues[selected]);
+        if (pair.aboveThreshold) pm.traceDofs = globalByPortIndex;
+        pm.cutoffWavenumberSquared = std::max(0.0, pair.eigenvalue);
         applyUniformMaterial(faceId, pm);
         for (std::size_t i = 0; i < dofs.size(); ++i) {
             if (std::abs(dofs[i]) > 1.0e-18) {
@@ -446,9 +434,6 @@ MultiPortMode PortModeSolver::computeMultiMode(int faceId, int count) const {
         }
         for (std::size_t triIndex = 0; triIndex < triangles.size(); ++triIndex) {
             const auto& cache = triCache[triIndex];
-            if (cache.area <= 1.0e-30) {
-                continue;
-            }
             const auto& refs = triangleDofs[triIndex];
             for (const auto& qp : quadrature) {
                 Vec3 fieldValue{};

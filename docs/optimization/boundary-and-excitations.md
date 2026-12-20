@@ -1,12 +1,12 @@
-# 边界条件与激励
+# 边界条件与激励的扩展设想
 
-本文给出边界条件与激励源的扩展计划。当前求解器仅支持 PEC + 数值波端口主模激励，距离商业级有较大缺口。
+## 1. 已有实现与原计划的分界
 
-## 1. 现状
+- [PEC 与 Perfect H](../../src/fem/PecConstraints.cpp)由装配器识别。单侧外表面 Perfect H 是自然边界，不能与端口共边。端口与 PEC 可以共边，不能互相覆盖。
+- [端口准备](../../src/app/PortSetup.cpp)区分数值、解析 TE10、TFE 及支持的集总输入。[WavePortBC](../../src/bc/WavePortBC.cpp)提供普通场方程的载荷。显式模态替换见[TFE](transfinite-element/README.md)。集总端口支持条件、积分线与端口功率见[端口专题](../algorithms/ports.md)。
+- 多端口矩阵逐个信号端口施加单位入射。附加端接或倏逝模不自动增加输出通道。矩阵、场与模型组合见[CLI](../cli-reference.md#如何选择矩阵与端口方程)。
 
-- **PEC**：`FEMAssembler::collectPecConstrainedDofs` 把非端口边界全部视为零切向 Dirichlet。
-- **波端口**：`PortModeSolver` 求 2D 端口本征模 → L2 形状归一 + 坡印廷功率归一 → `FEMAssembler::applyWavePorts` 装配吸收项与 RHS。
-- **激励**：仅波端口主模，幅值 √P_W，相位由 AEDT。
+以下候选模型、类型和验收值来自原方案。ABC、表面阻抗和有限导体边界仍为占位，不能从类名判断可用。原稿中的集总端口和多模提案也不表示已支持通用电压源或广义多模输出。
 
 ## 2. 边界条件扩展矩阵
 
@@ -34,7 +34,9 @@
 | **近场 / 远场等价源** | 二次散射 | Huygens 表面 + 等效电/磁流。 |
 | **Floquet 端口 (周期天线)** | 单元辐射 / TX-RX | Floquet 模式 + Floquet 本征展开。 |
 
-## 4. 数据契约扩展（`include/bpfem/core/Types.hpp`）
+## 4. 原拟数据结构
+
+以下为草图。已采用的端口、激励及墙面字段见 [Types.hpp](../../include/bpfem/core/Types.hpp)。
 
 ```cpp
 enum class BoundaryKind {
@@ -75,16 +77,14 @@ struct ExcitationDefinition {
 
 - `FEMAssembler` 重构为 `assembleVolume` + `assembleBoundary(BoundaryDefinition)` + `assembleExcitation(ExcitationDefinition)`，按多态分发。
 - PEC 约束统一通过 `imposeZeroDirichlet` 走批量路径（已有），避免和阻抗边界耦合。
-- ABC / PML / SIBC 的边界项是面积分质量项，按对称矩阵单写规则装配（见 `primitives/invariants.md`）。
+- 原设想将 ABC、PML、SIBC 一并列作边界质量项。若继续设计，应区分 ABC 或阻抗的表面积分与 PML 的体域变换，逐项核对[复对称存储的前提](../primitives/invariants.md)。
 - 平面波散射场公式必须引入 `E_inc(r, f)` 体源 RHS；要求 `Mesh` 有体单元的材料对 `(ε_r, μ_r)` 与背景对比。
 
-## 6. 多激励 / 多端口扫频
+## 6. 多激励与多端口的实际进展
 
-- 当前一次扫频只算一个激励；商业级要求"一次装配，多个 RHS 同时求解"。
-- `MklPardisoSolver` 应支持 `nrhs > 1`；`SolveResult` 升级为 `std::vector<SolveResult>` 或 `MultiRhsSolveResult`。
-- S 参数提取改为对每个端口/激励一次投影，得到 N×N 散射矩阵。
+原拟扩展 `MklPardisoSolver` 并引入多 RHS 结果对象。当前[全阶采样器](../../src/sweep/FullOrderPortSampler.cpp)和[分解接口](../../include/bpfem/linalg/IFactorizedSparseSolver.hpp)分别处理入射列、因子复用与回代。逐列求解和一次批量回代都可得到完整矩阵，实际批宽取决于[后端能力](../architecture/solver-selection.md)。结果核对每列实算、接收投影和对角扣减。历史配置见[N 端口接入](../changes/2026-11-25-n-port-s-matrix.md)。
 
-## 7. 验收基准
+## 7. 原拟验收基准
 
 - **PMC**：矩形腔 PEC↔PMC 频率对换。
 - **阻抗 / SIBC**：解析铜壁波导衰减常数。

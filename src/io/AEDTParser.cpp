@@ -1,29 +1,23 @@
 #include "bpfem/io/AEDTParser.hpp"
+#include "AedtSections.hpp"
 #include "bpfem/core/RunProfile.hpp"
 
 #include "bpfem/core/Utilities.hpp"
+#include "bpfem/core/Utf8.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <map>
+#include <new>
 #include <regex>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace fem {
-namespace {
-
-constexpr auto noSection = std::string_view::npos;
-
-struct AedtSection {
-    std::string label;
-    std::size_t parent;
-    std::size_t markerBegin;
-    std::size_t bodyBegin;
-    std::size_t bodyEnd = noSection;
-    std::size_t afterEnd = noSection;
-};
+namespace aedt {
 
 std::vector<AedtSection> indexSections(std::string_view text) {
     static const std::regex sectionMarker(R"(^[ \t]*\$(begin|end)[ \t]+'([^'\r\n]+)'[ \t\r]*$)");
@@ -71,6 +65,26 @@ std::optional<std::string> firstField(const std::string& fields, const std::rege
     return std::nullopt;
 }
 
+}  // namespace aedt
+
+namespace {
+using aedt::AedtSection;
+using aedt::directFields;
+using aedt::firstField;
+using aedt::indexSections;
+using aedt::noSection;
+
+int integerField(std::string token, const std::string& key, int minimum) {
+    token = trim(std::move(token));
+    const auto* last = token.data() + token.size();
+    int result{};
+    const auto parsed = std::from_chars(token.data(), last, result);
+    if (parsed.ec != std::errc{} || parsed.ptr != last || result < minimum) {
+        throw std::runtime_error("Invalid AEDT " + key + ": " + token);
+    }
+    return result;
+}
+
 std::size_t selectDesign(std::string_view text, const std::vector<AedtSection>& sections, std::string_view design) {
     static const std::regex nameField(R"((?:^|\n)[ \t]*Name[ \t]*=[ \t]*'([^'\r\n]+)')");
     bool anyModel = false;
@@ -112,8 +126,7 @@ std::size_t requireChild(const std::vector<AedtSection>& sections, std::size_t p
 }
 
 template<class Consume>
-void forEachBoundary(const std::string& text, Consume consume) {
-    const auto sections = indexSections(text);
+void forEachBoundary(const std::string& text, const std::vector<AedtSection>& sections, Consume consume) {
     for (std::size_t index = 0; index < sections.size(); ++index) {
         const auto& section = sections[index];
         const bool compact = section.parent == noSection && section.label.find_first_not_of("0123456789") == std::string::npos;
@@ -126,13 +139,52 @@ void forEachBoundary(const std::string& text, Consume consume) {
     }
 }
 
+// Only inspect geometry directly assigned to this boundary. Lists on walls
+// can span several lines. A wave port has a single face OR a single sheet.
+std::string boundaryList(const std::string& fields, const std::string& key) {
+    const std::regex marker("(?:^|\\n)[ \\t]*" + key + "[ \\t]*\\(");
+    std::optional<std::string> result;
+    for (std::sregex_iterator it(fields.begin(), fields.end(), marker), end; it != end; ++it) {
+        const auto begin = static_cast<std::size_t>(it->position() + it->length());
+        const auto close = fields.find(')', begin);
+        if (close == std::string::npos ||
+            fields.find_first_not_of(" \t\r", close + 1) < fields.find('\n', close + 1)) {
+            throw std::runtime_error("Malformed AEDT " + key + " list");
+        }
+        auto value = trim(fields.substr(begin, close - begin));
+        if (result && *result != value) throw std::runtime_error("Conflicting AEDT " + key + " lists");
+        result = std::move(value);
+    }
+    return result.value_or("");
+}
+
+// An absent switch is off. A malformed or ambiguous assignment cannot
+// silently choose a different reference plane, impedance or polarity.
+std::optional<std::string> portAssignment(const std::string& text, const std::string& field) {
+    const std::regex line("(?:^|\\n)[ \\t]*" + field + "[ \\t]*=([^\\r\\n]*)");
+    std::optional<std::string> value;
+    for (std::sregex_iterator it(text.begin(), text.end(), line), end; it != end; ++it) {
+        const auto token = trim((*it)[1].str());
+        if (value && *value != token) throw std::runtime_error("Conflicting AEDT " + field + " values");
+        value = token;
+    }
+    return value;
+}
+
 std::optional<std::string> portValue(const std::string& text, const std::string& field) {
-    return firstField(text, std::regex("(?:^|\\n)[ \\t]*" + field + "[ \\t]*=[ \\t]*'([^'\\r\\n]*)'"));
+    const auto value = portAssignment(text, field);
+    if (!value) return std::nullopt;
+    if (value->size() < 2 || value->front() != '\'' || value->find('\'', 1) != value->size() - 1) {
+        throw std::runtime_error("Expected a single quoted AEDT " + field + " value");
+    }
+    return value->substr(1, value->size() - 2);
 }
 
 bool portFlag(const std::string& text, const std::string& field) {
-    return firstField(text, std::regex("(?:^|\\n)[ \\t]*" + field + "[ \\t]*=[ \\t]*(true|false)\\b"))
-        .value_or("false") == "true";
+    const auto value = portAssignment(text, field);
+    if (!value || *value == "false") return false;
+    if (*value == "true") return true;
+    throw std::runtime_error("Expected true or false for AEDT " + field);
 }
 
 PortParameters readPortParameters(const std::string& direct, const std::string& body, bool lumped) {
@@ -143,7 +195,7 @@ PortParameters readPortParameters(const std::string& direct, const std::string& 
     for (std::size_t index = 0; index < sections.size(); ++index) {
         const auto& section = sections[index];
         if (section.label != "Mode1" || section.parent == noSection
-            || sections[section.parent].label != "Modes") continue;
+            || sections[section.parent].label != "Modes" || sections[section.parent].parent != noSection) continue;
         if (mode != noSection) throw std::runtime_error("Repeated port Mode1");
         mode = index;
         modeFields = directFields(body, sections, index);
@@ -163,11 +215,11 @@ PortParameters readPortParameters(const std::string& direct, const std::string& 
         for (std::size_t point = 0; point < positions.size(); ++point) {
             const auto data = directFields(body, sections, positions[point]);
             if (portFlag(data, "IsAttachedToEntity")) {
-                const auto id = firstField(data, std::regex(R"((?:^|\n)[ \t]*EntityID[ \t]*=[ \t]*([0-9]+)\b)"));
-                if (!id || portValue(data, "PositionType") != "EdgeCenter") {
+                if (portValue(data, "PositionType") != "EdgeCenter") {
                     throw std::runtime_error("Unsupported attached port integration-line position");
                 }
-                parameters.integrationEdgeIds[point] = std::stoi(*id);
+                parameters.integrationEdgeIds[point] = integerField(
+                    portAssignment(data, "EntityID").value_or(""), "integration-line EntityID", 0);
                 continue;
             }
             for (std::size_t axis = 0; axis < coordinates.size(); ++axis) {
@@ -235,12 +287,7 @@ SweepDefinition sweepDefinition(const std::string& setupFields, const std::strin
     result.endHz = frequency(sweepFields, "RangeEnd", result.setupFrequencyHz);
     if (result.endHz < result.startHz) throw std::runtime_error("AEDT RangeEnd precedes RangeStart");
     if (const auto count = field(sweepFields, "RangeCount")) {
-        const auto token = trim(*count);
-        const auto end = token.data() + token.size();
-        const auto parsed = std::from_chars(token.data(), end, result.count);
-        if (parsed.ec != std::errc{} || parsed.ptr != end || result.count < 1) {
-            throw std::runtime_error("Invalid AEDT RangeCount: " + token);
-        }
+        result.count = integerField(*count, "RangeCount", 1);
     }
     return result;
 }
@@ -253,6 +300,112 @@ SweepDefinition selectedSweepDefinition(const std::string& text, const std::vect
     const auto sweeps = requireChild(sections, selectedSetup, "Sweeps");
     const auto selectedSweep = requireChild(sections, sweeps, sweep);
     return sweepDefinition(directFields(text, sections, selectedSetup), directFields(text, sections, selectedSweep), true);
+}
+
+// A saved report or a nested context can contain its own source settings.
+// Only consume the selected design's live Solutions or compact input fields.
+bool sourceScope(const std::vector<AedtSection>& sections, std::size_t offset) {
+    const auto next = std::upper_bound(sections.begin(), sections.end(), offset,
+        [](auto pos, const auto& section) { return pos < section.markerBegin; });
+    if (next == sections.begin()) return true;
+    auto index = static_cast<std::size_t>(next - sections.begin() - 1);
+    while (index != noSection && sections[index].afterEnd <= offset) index = sections[index].parent;
+    if (index == noSection) return true;
+    const auto& scope = sections[index];
+    if (scope.parent == noSection) return scope.label == "Solutions" || scope.label == "Boundaries";
+    return scope.label == "Boundaries" && sections[scope.parent].label == "BoundarySetup";
+}
+
+// Keep quoted commas and parentheses inside the value: an unsupported
+// power expression must reach the unit parser, not erase the whole drive.
+std::map<std::string, std::string> sourceFields(const std::string& text, std::size_t& cursor) {
+    std::map<std::string, std::string> fields;
+    bool quoted = false;
+    std::size_t depth = 0;
+    auto start = cursor;
+    for (auto pos = start; pos < text.size(); ++pos) {
+        const char c = text[pos];
+        if (c == '\'') quoted = !quoted;
+        if (quoted) continue;
+        if (c == '(') ++depth;
+        if (c == ')' && depth) { --depth; continue; }
+        if (depth || (c != ',' && c != ')')) continue;
+        const auto field = trim(text.substr(start, pos - start));
+        const auto equal = field.find('=');
+        const auto key = trim(field.substr(0, equal));
+        if (key == "ID" || key == "Index" || key == "Magnitude" || key == "Phase") {
+            if (equal == std::string::npos) throw std::runtime_error("Missing AEDT source value for " + key);
+            auto value = trim(field.substr(equal + 1));
+            if (key == "Magnitude" || key == "Phase") {
+                if (value.size() < 2 || value.front() != '\'' || value.find('\'', 1) != value.size() - 1)
+                    throw std::runtime_error("Invalid AEDT source " + key);
+                value = value.substr(1, value.size() - 2);
+            }
+            const auto [it, inserted] = fields.emplace(key, value);
+            if (!inserted && it->second != value) throw std::runtime_error("Conflicting AEDT source " + key);
+        }
+        if (c == ')') {
+            cursor = pos + 1;
+            return fields;
+        }
+        start = pos + 1;
+    }
+    throw std::runtime_error("Unclosed AEDT SourceEntry");
+}
+
+void readSources(const std::string& text, const std::vector<AedtSection>& sections, ProjectDefinition& project) {
+    // SourceEntry.Index identifies the mode on a physical port. The
+    // single-column contract drives the primary mode only. A passive
+    // auxiliary entry must not overwrite that source (in either order).
+    constexpr std::string_view marker = "SourceEntry";
+    std::unordered_set<int> primarySources;
+    for (std::size_t cursor = 0; cursor < text.size();) {
+        const auto pos = text.find(marker, cursor);
+        if (pos == std::string::npos) break;
+        // Match at a line start or immediately after the preceding record,
+        // never in an arbitrary binary fragment or quoted property.
+        const auto newline = text.rfind('\n', pos);
+        const auto begin = newline == std::string::npos ? cursor : std::max(cursor, newline + 1);
+        cursor = pos + marker.size();
+        const auto open = text.find_first_not_of(" \t", cursor);
+        if (text.find_first_not_of(" \t", begin) != pos || open == std::string::npos
+            || text[open] != '(' || !sourceScope(sections, pos)) continue;
+        cursor = open + 1;
+        const auto fields = sourceFields(text, cursor);
+        if (!fields.count("ID")) throw std::runtime_error("Missing AEDT source port ID");
+        const int id = integerField(fields.at("ID"), "source port ID", 0);
+        const auto label = "AEDT source on port ID " + std::to_string(id);
+        const auto index = fields.count("Index") ? integerField(fields.at("Index"), label + " mode index", 0) : 0;
+        const auto quantity = [&](const std::string& key, EngineeringQuantity unit) {
+            if (!fields.count(key)) throw std::runtime_error(label + " requires " + key);
+            try {
+                return parseEngineeringValue(fields.at(key), unit);
+            } catch (const std::runtime_error& error) {
+                throw std::runtime_error(label + " " + key + ": " + error.what());
+            } catch (const std::out_of_range&) {
+                throw std::runtime_error(label + " " + key + " is out of range");
+            }
+        };
+        const double mag = quantity("Magnitude", EngineeringQuantity::Power);
+        const double phase = quantity("Phase", EngineeringQuantity::Angle);
+        if (mag < 0.0) throw std::runtime_error(label + " has negative power");
+        const auto port = std::find_if(project.ports.begin(), project.ports.end(),
+                                      [id](const auto& p) { return p.id == id; });
+        if (port == project.ports.end()) {
+            if (mag > 0.0) throw std::runtime_error(label + " has no corresponding port");
+            continue;
+        }
+        if (index != 0) {
+            if (mag > 0.0) throw std::runtime_error(label + " uses unsupported active mode index " + std::to_string(index));
+            continue;
+        }
+        if (!primarySources.insert(id).second && (port->magnitudeW != mag || port->phaseDeg != phase)) {
+            throw std::runtime_error("Conflicting primary definitions for " + label);
+        }
+        port->magnitudeW = mag;
+        port->phaseDeg = phase;
+        port->excited = mag > 0.0;
+    }
 }
 
 }  // namespace
@@ -274,7 +427,7 @@ ProjectDefinition AEDTParser::parse(const std::filesystem::path& path, std::stri
     }
     ProjectDefinition project;
     parseVariables(designText, project);
-    parseMaterials(text, designText, project);
+    aedt::readMaterials(text, sections, scope, project);
     project.hasScopedBodyAssignments = scope != noSection && !project.bodyMaterials.empty();
     project.sweep = scope != noSection && (!setup.empty() || !sweep.empty())
         ? selectedSweepDefinition(text, sections, scope, setup, sweep)
@@ -299,100 +452,38 @@ void AEDTParser::parseVariables(const std::string& text, ProjectDefinition& proj
         const std::string name = (*it)[1].str();
         try {
             project.variablesSI[name] = parseEngineeringValue((*it)[2].str());
+        } catch (const std::bad_alloc&) {
+            throw;
         } catch (...) {
             project.variablesSI[name] = 0.0;
         }
     }
 }
 
-void AEDTParser::parseMaterials(const std::string& text, const std::string& designText, ProjectDefinition& project) {
-    const std::string beginMarker = "$begin 'Materials'";
-    const std::string endMarker = "$end 'Materials'";
-    const std::size_t begin = text.find(beginMarker);
-    const std::size_t end = text.find(endMarker, begin == std::string::npos ? 0 : begin);
-    const std::string materialText = begin == std::string::npos || end == std::string::npos
-                                   ? text
-                                   : text.substr(begin + beginMarker.size(), end - begin - beginMarker.size());
-    const std::regex blockPattern(R"(\$begin '([^']+)'([\s\S]*?)\$end '\1')");
-    static const std::regex scalarLiteral(R"(^\s*[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?\s*$)");
-    for (std::sregex_iterator it(materialText.begin(), materialText.end(), blockPattern), last; it != last; ++it) {
-        Material material;
-        material.name = (*it)[1].str();
-        const std::string body = (*it)[2].str();
-        const auto eps = captureValue(body, R"((?:^|\s)permittivity='([^']+)')");
-        const auto mu = captureValue(body, R"((?:^|\s)permeability='([^']+)')");
-        const auto sigma = captureValue(body, R"((?:^|\s)conductivity='([^']+)')");
-        const auto lossTangent = [&](const std::string& key) -> std::optional<double> {
-            const auto value = captureValue(body, "(?:^|\\s)" + key + "[ \\t]*=[ \\t]*'([^']*)'");
-            if (!value && !std::regex_search(body, std::regex("(?:^|\\s)" + key + "[ \\t]*=|\\$begin[ \\t]+'" + key + "'"))) {
-                return std::nullopt;
-            }
-            const std::string diagnostic = "AEDT material '" + material.name + "' requires a finite nonnegative scalar " + key;
-            if (!value || !std::regex_match(*value, scalarLiteral)) throw std::runtime_error(diagnostic);
-            double tangent;
-            try {
-                tangent = parseEngineeringValue(*value);
-            } catch (const std::exception&) {
-                throw std::runtime_error(diagnostic);
-            }
-            if (!std::isfinite(tangent) || tangent < 0.0) throw std::runtime_error(diagnostic);
-            return tangent;
-        };
-        const auto dielectricLoss = lossTangent("dielectric_loss_tangent");
-        const auto magneticLoss = lossTangent("magnetic_loss_tangent");
-        if (!eps && !mu && !sigma && !dielectricLoss && !magneticLoss) continue;
-        if (eps) material.relativePermittivity = parseEngineeringValue(*eps, EngineeringQuantity::Scalar);
-        if (mu) material.relativePermeability = parseEngineeringValue(*mu, EngineeringQuantity::Scalar);
-        if (sigma) material.conductivity = parseEngineeringValue(*sigma, EngineeringQuantity::Scalar);
-        material.dielectricLossTangent = dielectricLoss.value_or(0.0);
-        material.magneticLossTangent = magneticLoss.value_or(0.0);
-        project.materials[material.name] = material;
-    }
-    if (project.materials.empty()) {
-        project.materials["vacuum"] = Material{"vacuum", 1.0, 1.0, 0.0};
-    }
-    const std::regex attributesPattern(R"(\$begin 'Attributes'([\s\S]*?)\$end 'Attributes')");
-    for (std::sregex_iterator it(designText.begin(), designText.end(), attributesPattern), last; it != last; ++it) {
-        const std::string attributes = (*it)[1].str();
-        const auto name = captureValue(attributes, R"((?:^|\s)Name='([^']+)')");
-        const auto material = captureValue(attributes, R"mat((?:^|\s)MaterialValue='"?([^'"]+)"?')mat");
-        if (name && material) {
-            static const std::regex excluded(R"((?:^|\s)SolveInside\s*=\s*false(?:\s|$))");
-            if (*material == "pec" && std::regex_search(attributes, excluded)) {
-                project.excludedPecObjects.push_back(*name);
-            }
-            const auto [entry, inserted] = project.bodyMaterials.emplace(*name, *material);
-            if (!inserted && entry->second != *material) {
-                throw std::runtime_error("Conflicting AEDT material assignments for object '" + *name + "'");
-            }
-        }
-    }
-}
-
 void AEDTParser::parsePorts(const std::string& text, ProjectDefinition& project) {
-    static const std::regex typePattern(R"((?:^|\n)[ \t]*BoundType[ \t]*=[ \t]*'([^'\r\n]*)')");
-    static const std::regex namePattern(R"((?:^|\n)[ \t]*Name[ \t]*=[ \t]*'([^'\r\n]+)')");
-    static const std::regex idPattern(R"((?:^|\n)[ \t]*ID[ \t]*=[ \t]*([0-9]+))");
-    static const std::regex facesPattern(R"((?:^|\n)[ \t]*Faces[ \t]*\(([^)]*)\))");
-    static const std::regex objectsPattern(R"((?:^|\n)[ \t]*Objects[ \t]*\(([^)]*)\))");
     static const std::regex faceListPattern(R"(^\s*\d+\s*(?:,\s*\d+\s*)*$)");
     static const std::regex digits(R"(\d+)");
-    forEachBoundary(text, [&](const std::string& label, const std::string& body, const std::string& fullBoundary) {
-        const auto field = [&body](const std::regex& pattern) { return firstField(body, pattern); };
-        const auto type = field(typePattern);
-        if (!type) return;
-        const auto name = field(namePattern).value_or(label);
-        const auto id = field(idPattern).value_or("");
-        const auto faces = field(facesPattern);
-        const auto objects = field(objectsPattern);
+    const auto sections = indexSections(text);
+    forEachBoundary(text, sections, [&](const std::string& label, const std::string& body, const std::string& fullBoundary) {
+        const auto type = portValue(body, "BoundType");
+        const auto faces = boundaryList(body, "Faces");
+        const auto objects = boundaryList(body, "Objects");
+        if (!type) {
+            if (!faces.empty() || !objects.empty() || portAssignment(body, "NumModes"))
+                throw std::runtime_error("Missing AEDT BoundType for boundary '" + label + "'");
+            return;
+        }
+        const auto name = portValue(body, "Name").value_or(label);
+        const auto rawId = portAssignment(body, "ID");
+        const auto id = trim(rawId.value_or(""));
         const std::string description = "AEDT boundary type '" + *type + "' on '" + name + "'"
             + (id.empty() ? "" : " (ID=" + id + ')');
         if (*type == "Perfect E" || *type == "Perfect H") {
-            if (!faces || !std::regex_match(*faces, faceListPattern) || (objects && !trim(*objects).empty())) {
+            if (!std::regex_match(faces, faceListPattern) || !objects.empty()) {
                 throw std::runtime_error(description + " requires an explicit Faces(...) list");
             }
             std::vector<int> faceIds;
-            for (std::sregex_iterator face(faces->begin(), faces->end(), digits), last; face != last; ++face) {
+            for (std::sregex_iterator face(faces.begin(), faces.end(), digits), last; face != last; ++face) {
                 try {
                     faceIds.push_back(std::stoi(face->str()));
                 } catch (const std::out_of_range&) {
@@ -406,59 +497,36 @@ void AEDTParser::parsePorts(const std::string& text, ProjectDefinition& project)
         const bool lumped = *type == "Lumped Port";
         if (*type != "Wave Port" && !lumped) {
             throw std::runtime_error("Unsupported " + description
-                + (faces ? " Faces(" + trim(*faces) + ')' : "")
-                + (objects ? " Objects(" + trim(*objects) + ')' : ""));
+                + (!faces.empty() ? " Faces(" + faces + ')' : "")
+                + (!objects.empty() ? " Objects(" + objects + ')' : ""));
         }
         PortDefinition port;
         port.name = name;
-        if (!id.empty()) port.id = std::stoi(id);
-        if (faces && std::regex_match(trim(*faces), digits)) port.faceId = std::stoi(*faces);
-        if (objects && std::regex_match(trim(*objects), digits)) port.objectId = std::stoi(*objects);
-        port.modes = static_cast<int>(valueOr(body, R"(NumModes=([0-9]+))", 1.0));
+        if (rawId) port.id = integerField(id, "port ID", 0);
+        // Validate the exported label only. AEDT may embed arbitrary binary data.
+        if (!fem::text::validUtf8(port.name)) {
+            throw std::runtime_error("Invalid UTF-8 in AEDT port ID " + std::to_string(port.id) + " name");
+        }
+        if (!faces.empty() && !objects.empty()) throw std::runtime_error(description + " has both Faces and Objects");
+        if (!faces.empty()) port.faceId = integerField(faces, description + " Faces", 0);
+        if (!objects.empty()) port.objectId = integerField(objects, description + " Objects", 0);
+        if (const auto modes = portAssignment(body, "NumModes"))
+            port.modes = integerField(*modes, description + " NumModes", 1);
         try {
             port.parameters = readPortParameters(body, fullBoundary, lumped);
             if (lumped && port.modes != 1) throw std::runtime_error("Only single-mode lumped ports are supported");
         } catch (const std::exception& error) {
             throw std::runtime_error(description + ": " + error.what());
         }
-        project.ports.push_back(port);
+        if (std::any_of(project.ports.begin(), project.ports.end(),
+                        [&](const auto& previous) { return previous.id == port.id; })) {
+            throw std::runtime_error("Duplicate or missing AEDT port ID " + std::to_string(port.id));
+        }
+        project.ports.push_back(std::move(port));
     });
 
-    const std::regex sourcePattern(R"(SourceEntry\(ID=([0-9]+),[^\)]*Magnitude='([^']+)'\s*,\s*Phase='([^']+)')");
-    for (std::sregex_iterator it(text.begin(), text.end(), sourcePattern), end; it != end; ++it) {
-        const int id = std::stoi((*it)[1].str());
-        const double mag = parseEngineeringValue((*it)[2].str(), EngineeringQuantity::Power);
-        const double phase = parseEngineeringValue((*it)[3].str(), EngineeringQuantity::Angle);
-        for (auto& port : project.ports) {
-            if (port.id == id) {
-                port.magnitudeW = mag;
-                port.phaseDeg = phase;
-                port.excited = mag > 0.0;
-            }
-        }
-    }
-
+    readSources(text, sections, project);
     std::sort(project.ports.begin(), project.ports.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
-}
-
-std::optional<std::string> AEDTParser::captureValue(const std::string& text, const std::string& pattern) {
-    std::smatch match;
-    if (std::regex_search(text, match, std::regex(pattern))) {
-        return match[1].str();
-    }
-    return std::nullopt;
-}
-
-double AEDTParser::valueOr(const std::string& text, const std::string& pattern, double fallback) {
-    const auto value = captureValue(text, pattern);
-    if (!value) {
-        return fallback;
-    }
-    try {
-        return parseEngineeringValue(*value);
-    } catch (...) {
-        return fallback;
-    }
 }
 
 }  // namespace fem

@@ -1,21 +1,14 @@
-# 加新策略：完整可跑示例
+# 阻抗边界接入草图
 
-本文用一个**虚构但可编译**的"实现 ImpedanceBC"路径，展示 Phase 1 接口化
-之后加新边界条件需要触碰的所有代码。同样的步骤套用于加新求解器后端、
-新预条件、新扫频策略。
+这是第一阶段接口化时的设想。下方示例省略了表面积分、稀疏位置声明和部分解析代码，无法直接编译运行。`--impedance-faces` 和 `--impedance-zs` 没有进入[当前 CLI](../../cli-reference.md)。文末两条命令只展示原验收意图。
 
-> 范围：仅展示工程接入步骤；surface-impedance 数值实现 (`(jωμ₀/Z_s)
-> (n × (n × E)) = ...` 在端口面外的金属壁面三角形上的装配) 是物理工作，
-> 与本文无关。
+[ImpedanceBC.cpp](../../../src/bc/ImpedanceBC.cpp)已列入[模型构建清单](../../../cmake/ModelSources.cmake)。其中 `declareSparsity` 为空，`apply` 会抛出未实现错误。构建该目标无法验证阻抗边界物理。正实电阻集总端口有[独立的物理定义](../../algorithms/ports.md#积分线与集总端口)。
 
-## 起点
+若后续研究表面阻抗，先从[配置、输入与模型](../../overview/extension-points.md#配置输入与模型)核对面映射与 PEC 排除、上三角稀疏图和逐频装配。还需验证仿射系统、显式 TFE 和降阶路径能否表示该项，并对不支持的组合明确报错。实际代码的边界注册在[端口准备](../../../src/app/PortSetup.cpp)，配置在 [SimulationConfig](../../../include/bpfem/core/SimulationConfig.hpp)。
 
-仓库已经有 `include/bpfem/bc/ImpedanceBC.hpp` 和 `src/bc/ImpedanceBC.cpp`
-作为占位骨架（Step 2 引入）。`apply` / `declareSparsity` 当前抛
-"not implemented"。
+## 原设计
 
-任务：把它改成能在指定面 ID 上加 `Z_s` 边界，并通过新增 CLI 选项
-`--impedance-faces 12,15,17 --impedance-zs 100+50j` 启用。
+当时设想在指定面 ID 上施加 `Z_s`，以 `--impedance-faces 12,15,17 --impedance-zs 100+50j` 启用。以下保留该草图的旧接口与验证预期。
 
 ## Step A：填充 ImpedanceBC 实现
 
@@ -146,7 +139,7 @@ assembler.setBoundaryConditions(std::move(bcs));
 `src/bc/ImpedanceBC.cpp` 已经在 `CMakeLists.txt` 的 `bp_fem_core` 源文件
 列表中。**不需要修改 CMake**。
 
-## Step E：验证
+## Step E　原拟验收命令（不可直接运行）
 
 ```powershell
 # 默认行为：不传 --impedance-faces 时一切如常

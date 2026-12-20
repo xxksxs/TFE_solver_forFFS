@@ -6,9 +6,8 @@
 
 namespace fem::apm {
 
-// Detected rectangular cross-section of a waveguide port. Built once per port
-// face by projecting surface triangle vertices onto the port plane and fitting
-// an axis-aligned bounding box in PCA-aligned local coordinates.
+// The broad and narrow axes come from the exterior edges of a planar
+// rectangular cross-section, independently of interior mesh refinement.
 //
 // This type was previously called fem::tfe::RectPortGeometry and lived in the
 // (incorrectly named) tfe module. The "real" TFE method now occupies that
@@ -17,7 +16,7 @@ struct RectPortGeometry {
     Vec3 origin;     // (u, v) = (0, 0) in 3D
     Vec3 axisU;      // unit vector along width 'a' (UV plane in port)
     Vec3 axisV;      // unit vector along height 'b'
-    Vec3 normal;     // outward port normal
+    Vec3 normal;     // port normal, sign set by the first triangle winding
     double a = 0.0;  // longer side (m)
     double b = 0.0;  // shorter side (m)
     bool valid = false;

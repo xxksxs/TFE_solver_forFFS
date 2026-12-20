@@ -77,13 +77,14 @@ public:
     // 返回 ROM 维度。
     double relativeResidual(double frequencyHz, const PortTaylorSeries* series = nullptr) const;
 
-    int dimension() const { return romDim_; }
+    int dimension() const { return ready() ? romDim_ : 0; }
 
     // 返回原始全阶自由度维度。
-    int fullDimension() const { return fullDim_; }
+    int fullDimension() const { return ready() ? fullDim_ : 0; }
 
     // 判断 ROM 是否已经构造完成。
-    bool ready() const { return ready_; }
+    // S-only sweeps keep the reduced operators even after releasing the basis.
+    bool ready() const { return ready_ && !Ktilde_.empty(); }
 
     // 返回 ROM 基的最大正交性误差。
     double basisOrthogonalityError() const;
@@ -92,7 +93,7 @@ public:
     std::vector<std::vector<Complex>> releaseBasis() &&;
 
     // 返回最近一次 reduced solve 是否成功。
-    bool lastSolveSucceeded() const { return lastSolveSucceeded_; }
+    bool lastSolveSucceeded() const { return lastSolveSucceeded_ && (!ready_ || ready()); }
 
 private:
     template<class Ports>

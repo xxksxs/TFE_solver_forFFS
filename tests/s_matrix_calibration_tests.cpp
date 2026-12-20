@@ -1,4 +1,5 @@
 #include "bpfem/post/SMatrixCalibration.hpp"
+#include "bpfem/core/Types.hpp"
 
 #include <cmath>
 #include <complex>
@@ -29,6 +30,24 @@ void requireThrows(Callback callback, const char* message) {
         return;
     }
     throw std::runtime_error(message);
+}
+
+void testIncidentColumnLayout() {
+    auto point = fem::SParameterMatrixPoint::zeros(9.5e9, 3);
+    // Distinct nonreciprocal entries. Arrival order is not port order.
+    point.setColumn(2, {13., 23., 33.});
+    point.setColumn(0, {11., 21., 31.});
+    point.setColumn(1, {12., 22., 32.});
+    const Matrix expected{11., 21., 31., 12., 22., 32., 13., 23., 33.};
+    requireThrows<std::out_of_range>([&] { point.setColumn(3, {4., 5., 6.}); }, "Out-of-range incident");
+    requireThrows<std::invalid_argument>([&] { point.setColumn(1, {1., 2.}); }, "Short incident column");
+    requireThrows<std::invalid_argument>([&] { point.setColumn(1, {}); }, "Empty incident column");
+    requireThrows<std::length_error>([] {
+        fem::SParameterMatrixPoint::zeros(1., (std::numeric_limits<std::size_t>::max)());
+    }, "Overflowing port count");
+    if (point.frequencyHz != 9.5e9 || point.values != expected) {
+        throw std::runtime_error("Incident S columns were transposed or overwritten");
+    }
 }
 
 void testOnePortImpedance() {
@@ -82,6 +101,34 @@ void testPortDependentReferenceImpedances() {
     const auto converted = renormalizeSMatrix(original, {25.0, 100.0}, {100.0, 25.0});
     for (std::size_t i = 0; i < expected.size(); ++i) {
         requireNear(converted.at(i), expected.at(i), "Two-port impedance conversion disagrees with the analytic Z fixture");
+    }
+}
+
+void testMatchedJunctionWithOppositePlaneShifts() {
+    // A through connection between 450 and 50 ohm references has reflection
+    // coefficients -4/5 and +4/5 and transmission 3/5 by continuity of V,I.
+    // Include phase delays (+pi/4, -pi/2) and reverse the second polarity.
+    const double pi = std::acos(-1.0);
+    const Complex transmission = Complex(-0.6, -0.6) / std::sqrt(2.0);
+    const Matrix measured = {{0., 0.8}, transmission, transmission, -0.8};
+    const auto junction = calibrateSMatrixReferencePlanes(measured, {{pi, 0.25, 1}, {pi, -0.5, -1}});
+    const auto part = calibrateSMatrixReferencePlanes(measured, {{pi, 0.125, -1}, {pi, -0.125, 1}});
+    const auto composed = calibrateSMatrixReferencePlanes(part, {{pi, 0.125, -1}, {pi, -0.375, -1}});
+    // The incident system's first pivot is 3/5 vs 4/5 off-diagonal, so
+    // partial pivoting must also permute the transformed right-hand sides.
+    const auto matched = renormalizeSMatrix(junction, {450., 50.}, {50., 50.});
+    const Matrix expected = {0., 1., 1., 0.};
+    for (std::size_t k = 0; k < matched.size(); ++k) {
+        requireNear(composed[k], junction[k], "Successive signed plane moves failed to compose");
+        requireNear(matched[k], expected[k], "Lossless junction did not reduce to a matched through");
+    }
+    for (const auto* s : {&measured, &junction, &matched}) {
+        for (std::size_t i = 0; i < 2; ++i) {
+            for (std::size_t j = 0; j < 2; ++j) {
+                requireNear(std::conj((*s)[2*i]) * (*s)[2*j] + std::conj((*s)[2*i+1]) * (*s)[2*j+1],
+                            i == j ? 1. : 0., "Reference change broke power conservation for coherent inputs");
+            }
+        }
     }
 }
 
@@ -144,17 +191,24 @@ void testInvalidInputsAndSingularity() {
                                          "Matrix/channel size mismatch accepted");
     requireThrows<std::runtime_error>([] { renormalizeSMatrix({-5.0 / 3.0}, {200.0}, {50.0}); },
                                       "Singular incident-wave basis change accepted");
+    // Deliberately active algebraic fixture. P + QS has two nonzero
+    // diagonal entries but vanishes along (1,1) after cancellation.
+    requireThrows<std::runtime_error>([] {
+        renormalizeSMatrix({0., -1.25, -1.25, 0.}, {450., 450.}, {50., 50.});
+    }, "Rank-deficient two-channel incident transformation accepted");
 }
 
 }  // namespace
 
 int main() {
     try {
+        testIncidentColumnLayout();
         testOnePortImpedance();
         testIdentityWithDifferentImpedancesOnEachPort();
         testSignedReferencePlaneMoves();
         testPolarityChangesRowsAndColumns();
         testPortDependentReferenceImpedances();
+        testMatchedJunctionWithOppositePlaneShifts();
         testNonreciprocalThreePortKeepsVoltagesAndCurrents();
         testInvalidInputsAndSingularity();
     } catch (const std::exception& error) {

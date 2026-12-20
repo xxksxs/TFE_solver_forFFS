@@ -23,6 +23,11 @@ struct SparsePattern {
 struct SparseMatrix {
     explicit SparseMatrix(std::size_t n = 0);
     explicit SparseMatrix(std::shared_ptr<const SparsePattern> pattern);
+    SparseMatrix(const SparseMatrix&) = default;
+    SparseMatrix& operator=(const SparseMatrix& other);
+    // A moved-from matrix behaves like a default zero-dimensional matrix.
+    SparseMatrix(SparseMatrix&& other) noexcept;
+    SparseMatrix& operator=(SparseMatrix&& other) noexcept;
 
     static std::shared_ptr<const SparsePattern> createPattern(std::size_t n, const std::vector<std::vector<int>>& columnsByRow);
 
@@ -45,6 +50,9 @@ struct SparseMatrix {
 private:
     std::size_t n_ = 0;
     std::shared_ptr<const SparsePattern> pattern_;
+    // With upper storage, an entry in an earlier row couples that row to
+    // this column. FEM assembly normally removes all such constrained slots.
+    std::vector<bool> coupledFromEarlierRow_;
     std::vector<std::unordered_map<int, std::complex<double>>> assemblyRows_;
     mutable bool compressed_ = false;
     mutable std::vector<int> rowOffsets_;

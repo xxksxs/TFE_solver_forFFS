@@ -1,10 +1,12 @@
 #include "bpfem/core/RunReport.hpp"
+#include "bpfem/core/SweepNames.hpp"
 #include "ReportFormatting.hpp"
 
 #include "bpfem/core/EnvironmentValue.hpp"
 #include "bpfem/core/SimulationConfig.hpp"
 #include "bpfem/core/RunEnvironment.hpp"
 #include "bpfem/core/Utilities.hpp"
+#include "bpfem/core/Utf8.hpp"
 
 #include <array>
 #include <cmath>
@@ -35,13 +37,25 @@ namespace fem {
 
 namespace {
 
+struct VfFile {
+    const char* filename;
+    const char* key;
+};
+
+constexpr VfFile vfSamples{"vf_full_order_samples.csv", "vf_full_order_samples_sha256"};
+constexpr VfFile vfSampleTiming{"vf_full_order_sample_timing.csv", "vf_full_order_sample_timing_sha256"};
+constexpr VfFile vfDerivative{"vf_derivative_check.csv", "vf_derivative_check_sha256"};
+constexpr VfFile vfModel{"vf_model.json", "vf_model_sha256"};
+constexpr VfFile vfSlopes{"fit_slope_matrix.csv", "fit_slope_matrix_sha256"};
+constexpr VfFile vfSlopeStats{"vf_slope_stats.csv", "vf_slope_stats_sha256"};
+
 std::string sha256(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("Cannot read for SHA-256: " + path.string());
-    std::array<char, 64 * 1024> buffer{};
+    if (!in) throw std::runtime_error("Cannot read for SHA-256: " + path.u8string());
+    std::array<char, std::size_t{64} * 1024> buffer{};
     std::array<unsigned char, 32> digest{};
     auto check = [&](bool ok) {
-        if (!ok) throw std::runtime_error("Cannot compute SHA-256: " + path.string());
+        if (!ok) throw std::runtime_error("Cannot compute SHA-256: " + path.u8string());
     };
 #ifdef _WIN32
     struct Hash {
@@ -73,7 +87,7 @@ std::string sha256(const std::filesystem::path& path) {
     unsigned int length = 0;
     check(EVP_DigestFinal_ex(hash.get(), digest.data(), &length) == 1 && length == digest.size());
 #endif
-    std::ostringstream result;
+    auto result = report::checkedStream();
     result << std::hex << std::setfill('0');
     for (const auto byte : digest) result << std::setw(2) << static_cast<unsigned int>(byte);
     return result.str();
@@ -102,6 +116,9 @@ void captureRunInputs(RunReport& report, const Options& options, const char* exe
     report.mklPardisoMaxThreads = mkl_domain_get_max_threads(MKL_DOMAIN_PARDISO);
 #endif
     report.ompNumThreads = detail::environmentValue("OMP_NUM_THREADS");
+    for (const auto* name : {"MKL_NUM_THREADS", "MKL_DYNAMIC", "OMP_DYNAMIC", "BPFEM_WCAWE_BATCH_WIDTH",
+                             "MKL_CBWR", "MKL_DOMAIN_NUM_THREADS", "OMP_THREAD_LIMIT"})
+        report.threadEnvironment[name] = detail::environmentValue(name);
 }
 
 void verifyRunInputs(const RunReport& report, const Options& options) {
@@ -117,11 +134,13 @@ void captureInputPairing(RunReport& report, const Options& options) {
     if (options.inputPairing.empty()) return;
     const auto digest = sha256(options.inputPairing);
     std::istringstream text(readTextFile(options.inputPairing));
+    text.exceptions(std::ios::badbit);
     std::map<std::string, std::string> fields;
     std::string line;
     while (std::getline(text, line)) {
         line = trim(std::move(line));
         if (line.empty() || line.front() == '#') continue;
+        if (!fem::text::validUtf8(line)) throw std::runtime_error("Invalid UTF-8 in input pairing manifest");
         const auto equal = line.find('=');
         if (equal == std::string::npos) {
             throw std::runtime_error("Invalid input pairing manifest line: " + line);
@@ -132,6 +151,7 @@ void captureInputPairing(RunReport& report, const Options& options) {
             throw std::runtime_error("Empty or repeated input pairing manifest field: " + key);
         }
     }
+    if (!text.eof()) throw std::runtime_error("Failed to read the complete input pairing manifest");
     const auto get = [&](const std::string& key) -> const std::string& {
         const auto field = fields.find(key);
         if (field == fields.end()) throw std::runtime_error("Missing input pairing manifest field: " + key);
@@ -199,26 +219,32 @@ void captureCalibratedMatrixRunOutput(RunReport& report, const std::filesystem::
 
 void captureVfRunOutputs(RunReport& report, const std::filesystem::path& directory, bool hasValidation,
                          const std::string& diagnosticMode) {
+    report.vfExperimentHashes.clear();
+    report.vfTrainingMatrixSha256.clear();
+    report.vfValidationMatrixSha256.clear();
+    report.vfProbeMatrixSha256.clear();
     if (diagnosticMode.empty()) report.vfTrainingMatrixSha256 = sha256(directory / "fit_training_matrix.csv");
     if (hasValidation) report.vfValidationMatrixSha256 = sha256(directory / "fit_validation_matrix.csv");
     const auto probe = directory / "fit_probe_matrix.csv";
     if (std::filesystem::exists(probe)) report.vfProbeMatrixSha256 = sha256(probe);
     report.vfDiagnosticsSha256 = sha256(directory / "diagnostics.json");
-    const auto capture = [&](const char* filename, const char* key) {
-        report.vfExperimentHashes.emplace_back(key, sha256(directory / filename));
+    const auto capture = [&](VfFile file) {
+        report.vfExperimentHashes.emplace_back(file.key, sha256(directory / file.filename));
     };
     if (!diagnosticMode.empty()) {
-        capture("vf_full_order_samples.csv", "vf_full_order_samples_sha256");
-        capture("vf_full_order_sample_timing.csv", "vf_full_order_sample_timing_sha256");
-        if (diagnosticMode == "derivative") capture("vf_derivative_check.csv", "vf_derivative_check_sha256");
+        capture(vfSamples);
+        capture(vfSampleTiming);
+        if (diagnosticMode == "derivative") capture(vfDerivative);
     }
-    if (std::filesystem::exists(directory / "vf_model.json")) capture("vf_model.json", "vf_model_sha256");
-    if (std::filesystem::exists(directory / "fit_slope_matrix.csv")) capture("fit_slope_matrix.csv", "fit_slope_matrix_sha256");
-    if (std::filesystem::exists(directory / "vf_slope_stats.csv")) capture("vf_slope_stats.csv", "vf_slope_stats_sha256");
+    for (const auto file : {vfModel, vfSlopes, vfSlopeStats}) {
+        if (std::filesystem::exists(directory / file.filename)) capture(file);
+    }
 }
 
 void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, const Options& options) {
-    if (options.fullSMatrix) report.schema = 4;
+    // Invoked again after automatic matrix selection. Keep one value per key.
+    report.schema = options.fullSMatrix ? 4 : 3;
+    report.options.clear();
     report.solverVersion = env.solverVersion;
     report.buildString = env.buildString;
     report.runtimeString = env.runtimeString;
@@ -227,6 +253,7 @@ void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, con
     report.cpuDescription = env.cpuDescription;
     report.memoryDescription = env.memoryDescription;
     report.commandLine = env.commandLine;
+    report.arguments = env.arguments;
     report.workingDirectory = env.workingDirectory;
 
     auto add = [&](const char* k, const std::string& v) {
@@ -234,6 +261,7 @@ void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, con
     };
     add("aedt", options.aedt.u8string());
     add("mesh", options.mesh.u8string());
+    if (!options.inputPairing.empty()) add("inputPairing", options.inputPairing.u8string());
     add("outDir", options.outDir.u8string());
     add("maxSweepPoints", std::to_string(options.maxSweepPoints));
     if (options.sweepPoints) add("sweepPoints", std::to_string(*options.sweepPoints));
@@ -242,19 +270,9 @@ void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, con
     add("fieldOutputOrder", std::to_string(options.fieldOutputOrder));
     add("tolerance", report::precise(options.tolerance));
     add("writeAllFields", options.writeAllFields ? "true" : "false");
-    {
-        std::string s = "direct";
-        switch (options.sweepStrategy) {
-            case SweepStrategy::Direct: s = "direct"; break;
-            case SweepStrategy::Alps:   s = "alps"; break;
-            case SweepStrategy::Awe:    s = "awe"; break;
-            case SweepStrategy::Gawe:   s = "gawe"; break;
-            case SweepStrategy::Mgawe:  s = "mgawe"; break;
-            case SweepStrategy::Wcawe:  s = "wcawe"; break;
-            case SweepStrategy::Vf:     s = "vf"; break;
-        }
-        add("sweepStrategy", s);
-    }
+    if (options.matrixFieldsRequested) add("matrixFieldsRequested", "true");
+    if (options.fieldIncidentChannel) add("fieldIncidentChannel", std::to_string(*options.fieldIncidentChannel));
+    add("sweepStrategy", namesFor(options.sweepStrategy).option);
     add("alpsOrder", std::to_string(options.alpsOrder));
     add("alpsModel", options.alpsModel);
     add("alpsAdaptive", options.alpsAdaptive ? "true" : "false");
@@ -285,7 +303,15 @@ void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, con
     if (options.sweepStrategy == SweepStrategy::Vf) {
         add("vfSampling", options.vfSampling);
         if (!options.vfSlope.empty()) add("vfSlope", options.vfSlope);
-        if (!options.vfDiagnostic.empty()) add("vfDiagnostic", options.vfDiagnostic);
+        if (!options.vfDiagnostic.empty()) {
+            add("vfDiagnostic", options.vfDiagnostic);
+            std::string frequencies;
+            for (double f : options.vfDiagnosticFrequenciesHz) {
+                if (!frequencies.empty()) frequencies += ',';
+                frequencies += report::precise(f);
+            }
+            add("vfDiagnosticFrequenciesHz", frequencies);
+        }
         add("vfPoleCount", std::to_string(options.vfPoleCount));
         add("vfMaxIterations", std::to_string(options.vfMaxIterations));
         if (options.vfSampling == "adaptive-probe") {
@@ -337,16 +363,7 @@ void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, con
         }
         add("linearSolver", ls);
     }
-    {
-        std::string p = "none";
-        switch (options.preconditioner) {
-            case PreconditionerKind::Jacobi: p = "jacobi"; break;
-            case PreconditionerKind::Ilu0:   p = "ilu0"; break;
-            case PreconditionerKind::Schwarz: p = "schwarz"; break;
-            case PreconditionerKind::None:   p = "none"; break;
-        }
-        add("preconditioner", p);
-    }
+    add("preconditioner", preconditionerName(options.preconditioner));
     add("gmresRestart", std::to_string(options.gmresRestart));
     add("iterativeSpmv", options.iterativeMklSpmv ? "mkl" : "native");
     add("pardisoMode", options.pardisoOutOfCore ? "ooc" : "incore");
@@ -355,6 +372,81 @@ void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, con
     add("schwarzSubdomains", std::to_string(options.schwarzSubdomains));
     add("schwarzOverlap", std::to_string(options.schwarzOverlap));
     add("schwarzLocalSolver", options.schwarzLocalMumps ? "mumps" : "pardiso");
+}
+
+void captureRunSidecars(RunReport& report, const std::filesystem::path& directory) {
+    std::map<std::string, std::string> hashes;
+    const auto requireFile = [&](const std::string& file) {
+        const auto path = directory / file;
+        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path))
+            || std::filesystem::file_size(path) == 0) {
+            throw std::runtime_error("Missing, empty or invalid run output: " + path.u8string());
+        }
+    };
+    const auto capture = [&](const std::string& file) {
+        requireFile(file);
+        hashes.emplace(file, sha256(directory / file));
+    };
+    // Earlier columns are written while the other ports are still solving.
+    // Derive the required set from the completed task, not from files left on disk.
+    requireFile("run.log");
+    capture("timing.json");
+    capture("diagnostics.json");
+    if (!report.vfDiagnosticsSha256.empty() && report.vfDiagnosticsSha256 != hashes.at("diagnostics.json"))
+        throw std::runtime_error("VF diagnostics changed before publication");
+    const bool wcawe = report.sweepStrategyName == "wcawe";
+    if (wcawe && report.sMatrixPorts.empty()) capture("basis_condition.csv");
+    if (report.sweepStrategyName != "vf") {
+        for (std::size_t i = 0; i < report.sMatrixPorts.size(); ++i) {
+            const std::string prefix = "incident_" + std::to_string(i + 1) + "/";
+            capture(prefix + "diagnostics.json");
+            if (wcawe) capture(prefix + "basis_condition.csv");
+        }
+    }
+    // A CSV or fitted model can be closed well before publication. Reject a
+    // replacement, including a truncated file, while the result is still pending.
+    const auto verify = [&](const char* file, const std::string& expected) {
+        if (expected.empty()) return;
+        requireFile(file);
+        if (sha256(directory / file) != expected)
+            throw std::runtime_error(std::string("Output changed before publication: ") + file);
+    };
+    verify("s_parameters.csv", report.sParametersSha256);
+    verify("s_matrix.csv", report.sMatrixSha256);
+    verify("s_matrix_ports.json", report.sMatrixPortsSha256);
+    verify("s_matrix_calibrated.csv", report.sMatrixCalibratedSha256);
+    if (report.sweepStrategyName == "vf") {
+        verify("fit_training_matrix.csv", report.vfTrainingMatrixSha256);
+        verify("fit_validation_matrix.csv", report.vfValidationMatrixSha256);
+        verify("fit_probe_matrix.csv", report.vfProbeMatrixSha256);
+        bool model = false, slopes = false;
+        for (const auto& [key, value] : report.options) {
+            if (key == "vfSlope") {
+                // Even an explicit "off" requests a value-only frozen model.
+                model = !value.empty();
+                slopes = value == "all" || value == "cost";
+            }
+        }
+        const auto experiment = [&](VfFile file, bool required = false) {
+            for (const auto& entry : report.vfExperimentHashes) {
+                if (entry.first == file.key && !entry.second.empty()) {
+                    verify(file.filename, entry.second);
+                    return;
+                }
+            }
+            if (required) throw std::runtime_error(std::string("Missing VF output: ") + file.filename);
+        };
+        experiment(vfModel, model);
+        experiment(vfSlopes, slopes);
+        experiment(vfSlopeStats, slopes);
+        experiment(vfSamples);
+        experiment(vfSampleTiming);
+        experiment(vfDerivative);
+    }
+    if (report.legacyLastField) requireFile("field_last.vtu");
+    for (const auto& field : report.legacyFields) requireFile(field.second);
+    for (const auto& field : report.matrixFields) requireFile(field.relativePath);
+    report.sidecarHashes = std::move(hashes);
 }
 
 void captureRunOutputs(RunReport& report, const std::filesystem::path& sParameters) {

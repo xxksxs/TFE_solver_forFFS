@@ -1,5 +1,6 @@
 #include "bpfem/sweep/alps/BlockLanczos.hpp"
 #include "bpfem/sweep/alps/AlpsBandSelector.hpp"
+#include "AlpsSupport.hpp"
 
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
 
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace fem::fastsweep {
@@ -82,9 +84,10 @@ bool inspectRitz(BlockLanczosResult& out, const AlpsBlock& h, const AlpsMultiply
         }
         auto residual = A1(u);
         const auto au = A0(u);
-        const double scale = norm2(residual) + std::abs(lambda) * norm2(au);
+        sweep::alps::requirePencilImages(u, au, residual);
+        const double a1Norm = norm2(residual);
         addMultiple(residual, -lambda, au);
-        const double error = norm2(residual) / scale;
+        const double error = sweep::alps::relativeRitzResidual(norm2(residual), a1Norm, std::abs(lambda), norm2(au));
         if (!std::isfinite(error)) throw std::runtime_error("ALPS invalid Ritz residual");
         pairs.emplace_back(f, error);
         if (options.selectedRitz && options.lowerHz <= f && f <= options.upperHz &&
@@ -128,10 +131,17 @@ BlockLanczosResult buildBlockLanczos(const AlpsBlock& ports, const AlpsMultiply&
     (void)ports; (void)A0; (void)A1; (void)solve; (void)options;
     throw std::runtime_error("ALPS block Ritz analysis requires a oneMKL build");
 #else
-    if (ports.empty() || ports.front().empty() || options.maxSteps < 1 ||
-        !(options.lowerHz > 0. && options.upperHz >= options.lowerHz &&
-          options.expansionHz > 0. && options.dropTolerance > 0.)) {
+    if (options.band) options.band->beginBuild();
+    sweep::alps::requireBand(options.expansionHz, options.lowerHz, options.upperHz);
+    if (ports.empty() || ports.front().empty() || options.maxSteps < 1 || !A0 || !A1 || !solve
+        || !std::isfinite(options.dropTolerance) || options.dropTolerance <= 0.) {
         throw std::invalid_argument("ALPS invalid block Lanczos options or starts");
+    }
+    if (ports.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)()))
+        throw std::overflow_error("ALPS starting block exceeds the index range");
+    for (const auto& column : ports) {
+        if (column.size() != ports.front().size())
+            throw std::invalid_argument("ALPS starting block has inconsistent column dimensions");
     }
     BlockLanczosResult out;
     out.initialBlockWidth = static_cast<int>(ports.size());
@@ -139,7 +149,8 @@ BlockLanczosResult buildBlockLanczos(const AlpsBlock& ports, const AlpsMultiply&
     std::size_t previous = 0;
     AlpsBlock h, rhs;
     bool covered = false;
-    for (int step = 1; step <= options.maxSteps; ++step) {
+    for (int index = 0; index < options.maxSteps; ++index) {
+        const int step = index + 1;
         const auto first = q.size();
         auto candidates = solve(step == 1 ? ports : rhs);
         if (candidates.size() != (step == 1 ? ports.size() : rhs.size())) {

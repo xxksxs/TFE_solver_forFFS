@@ -29,6 +29,9 @@ public:
     void declareSparsity(SparsePatternBuilder& builder,
                          const AssemblyContext& ctx) const override;
 
+    std::vector<AffinePortContribution> affineContributions(
+        const AssemblyContext& ctx) const override;
+
     const char* name() const override { return "FiniteConductorBC"; }
 
     double conductivity() const { return conductivity_; }

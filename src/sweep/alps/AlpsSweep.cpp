@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -18,7 +19,12 @@ AlpsSweep::AlpsSweep(const ProjectDefinition& project,
                      const FEMAssembler& assembler,
                      const PortModeSolver& portModeSolver,
                      AlpsOptions options)
-    : project_(project), assembler_(assembler), portModeSolver_(portModeSolver), options_(options) {}
+    : project_(project), assembler_(assembler), portModeSolver_(portModeSolver), options_(options) {
+    // Only the bilateral Padé path counts two independent q-column models.
+    if (!projected() && options_.order > (std::numeric_limits<int>::max)() / 2) {
+        throw std::overflow_error("ALPS: two-channel Pade column count exceeds the index range");
+    }
+}
 
 // Build either the frequency-dependent projection or the bilateral P1 model.
 SweepResult AlpsSweep::run(const std::vector<double>& frequencies, const SweepContext& ctx) {
@@ -103,7 +109,7 @@ void AlpsSweep::resetModel() {
     pencil_ = {};
     localModels_.clear();
     portVectors_.clear();
-    affine_ = FEMAssembler::AffineSystem();
+    affine_.reset();
     expansionFrequencyHz_ = 0.0;
     retainedColumns_ = 0;
     deflatedColumns_ = 0;
@@ -113,6 +119,7 @@ void AlpsSweep::resetModel() {
     orthogonalizationSec_ = 0.0;
     poleDecompositionSec_ = 0.0;
     romProjectionSec_ = 0.0;
+    backsolves_ = {};
 }
 
 // 装配公共仿射数据，并找出用于 S11/S21 的主导虚拟端口。
@@ -125,13 +132,13 @@ void AlpsSweep::prepareAffineModel(bool matrix) {
     if (!matrix && numProjectPorts_ < 2) {
         throw std::runtime_error("AlpsSweep: at least two ports are required for S11/S21");
     }
-    affine_ = assembler_.buildAffineSystem();
-    fullDim_ = static_cast<int>(affine_.K.size());
-    numVirtualPorts_ = static_cast<int>(affine_.portCoupling.size());
+    affine_ = std::make_shared<FEMAssembler::AffineSystem>(assembler_.buildAffineSystem());
+    fullDim_ = static_cast<int>(affine_->K.size());
+    numVirtualPorts_ = static_cast<int>(affine_->portCoupling.size());
     if (numVirtualPorts_ == 0) {
         throw std::runtime_error("AlpsSweep: AffineSystem produced zero port entries");
     }
-    if (!affine_.lossless) {
+    if (!affine_->lossless) {
         throw std::runtime_error(
             "AlpsSweep: lossy materials are not supported; use --sweep direct");
     }
@@ -142,9 +149,9 @@ void AlpsSweep::prepareAffineModel(bool matrix) {
         return;
     }
     portVectors_ = fastsweep::PolynomialPortMomentBuilder::buildPortVectors(
-        affine_, affine_.K.size());
+        *affine_, affine_->K.size());
     const auto dominant = fastsweep::dominantVirtualPortsByProject(
-        portModeSolver_, affine_, numProjectPorts_);
+        portModeSolver_, *affine_, numProjectPorts_);
     inputVirtualPort_ = dominant.empty() ? -1 : dominant[0];
     outputVirtualPort_ = dominant.size() < 2 ? -1 : dominant[1];
     if (inputVirtualPort_ < 0 || outputVirtualPort_ < 0) {
@@ -180,6 +187,8 @@ int AlpsSweep::buildOffline(double expansionFrequencyHz,
                             linalg::ISparseSolver& solver,
                             const linalg::SolverConfig& solverConfig) {
     resetModel();
+    if (options_.adapt.enabled())
+        throw std::invalid_argument("Adaptive ALPS requires run() with modal TFE matrix output");
     prepareAffineModel();
     expansionFrequencyHz_ = expansionFrequencyHz;
     buildPrepared(project_.sweep.startHz, project_.sweep.endHz, solver, solverConfig, nullptr);
@@ -190,7 +199,7 @@ int AlpsSweep::buildOffline(double expansionFrequencyHz,
 SParameterPoint AlpsSweep::evaluate(double frequencyHz) const {
     SParameterPoint point;
     point.frequencyHz = frequencyHz;
-    if (!ready_) {
+    if (!ready()) {
         return point;
     }
     if (projected()) return projection_.evaluate(frequencyHz);
@@ -202,9 +211,9 @@ SParameterPoint AlpsSweep::evaluate(double frequencyHz) const {
     const Complex rawOutput = local.output.evaluate(parameter);
 
     const PortMode& inputMode = fastsweep::virtualPortMode(
-        portModeSolver_, affine_, inputVirtualPort_);
+        portModeSolver_, *affine_, inputVirtualPort_);
     const PortMode& outputMode = fastsweep::virtualPortMode(
-        portModeSolver_, affine_, outputVirtualPort_);
+        portModeSolver_, *affine_, outputVirtualPort_);
     const double inputNormalization = powerNormalizationFactor(inputMode, frequencyHz);
     const double outputNormalization = powerNormalizationFactor(outputMode, frequencyHz);
     if (inputNormalization <= 0.0 || outputNormalization <= 0.0) {
@@ -217,6 +226,7 @@ SParameterPoint AlpsSweep::evaluate(double frequencyHz) const {
 
 // 重构最近输入模型的完整场；增广状态最后一个标量不写入 VTU。
 std::vector<AlpsSweep::Complex> AlpsSweep::reconstructField(double frequencyHz) const {
+    if (!ready()) throw std::runtime_error("AlpsSweep: field reconstruction requires a built model");
     if (projected()) return projection_.reconstructField(frequencyHz);
     const auto& local = nearestModel(frequencyHz);
     const double k0 = 2.0 * pi * frequencyHz / c0;

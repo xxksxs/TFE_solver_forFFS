@@ -1,41 +1,20 @@
-# 端口模式任务
+# 端口模式与 TFE 任务
 
-## 目标
+先按[端口与功率波](../algorithms/ports.md)确定模式来源、体材料、端口方程及输出通道。普通外积保留原场自由度，显式 TFE 用模态坐标替换自由端口迹。两者的离散误差应分别验证。
 
-改进数值端口本征模计算、归一化或投影逻辑。
+## 从输入追到接收端
 
-## 优先阅读文件
+1. [端口准备](../../src/app/PortSetup.cpp)核对网格面、截面介质、激励与[有向积分线](../../src/fem/PortIntegrationLine.cpp)。解析 TE10、数值本征模和集总端口有不同适用域。
+2. 数值波端口按[截面本征问题](../../src/fem/PortEigenproblem.cpp)求质量归一的形状和耦合向量。保持[三角形基](../../src/fem/PortBasis.hpp)与[四面体基](../../include/bpfem/fem/TetraBasis.hpp)方向一致。一阶两个面基须线性独立，质量项需覆盖四次多项式。检查求积缓存与模态形状一致。
+3. [功率归一化](../../src/fem/PortNormalization.cpp)对传播 TE 模用坡印廷面积分，对集总电阻用单位功率峰值电压。核对[波端口装配](../../src/bc/WavePortBC.cpp)与[接收投影](../../src/post/ResultExtractor.cpp)使用同一约定。不同截面的收发端各用自身归一化。
+4. [显式 TFE](../optimization/transfinite-element/README.md)核对完整自由迹、保留模数、倏逝附加模及总波读出。矩阵模式各物理通道逐列单位入射，额外端接不增加输出列。
 
-- `../primitives/physical.md`
-- `../primitives/fem.md`
-- `../primitives/invariants.md`
-- `../../src/fem/PortModeSolver.cpp`
-- `../../src/fem/FEMAssembler.cpp`
-- `../../src/post/ResultExtractor.cpp`
-- `../validation.md`
+## 核验
 
-## 可能修改文件
-
-- `../../include/bpfem/fem/PortModeSolver.hpp`
-- `../../src/fem/PortModeSolver.cpp`
-- `../../src/fem/FEMAssembler.cpp`
-- `../../src/post/ResultExtractor.cpp`
-
-## 验证命令
+在仓库根目录对已构建的 `$build` 运行相关回归。
 
 ```powershell
-.\build\Release\bp_fem_solver.exe --out result --max-sweep-points 1 --write-all-fields
+ctest --test-dir $build -C Release -R '^(io_parser_tests|fastsweep_tests|s_matrix_calibration_tests)$' --output-on-failure --no-tests=error
 ```
 
-## 风险提示
-
-- 装配和提取必须使用同一套模态约定。
-- 端口三角单元边引用必须与体单元一致：`localNodes` 按全局点号小到大存储。
-- faceId 必须匹配。
-- L2 模态归一化由 `PortModeSolver` 完成（`∫|e_t|² dS = 1`）。
-- 功率归一化由坡印廷面积分 `poyntingPowerIntegral(mode, f)` 给出，磁场由 `H_t = (β/ωμ₀)(n̂×E_t)` 重构。
-- `FEMAssembler` 入射幅度和 `ResultExtractor` 投影分母必须用同一个 `powerNormalizationFactor`。
-- 两端口截面不同时 `s_p` 不同；S21 模值不会再被等截面巧合掩盖。
-- 修改求积点缓存（`PortMode::quadrature`）需要与 stiffness/mass 装配的求积规则保持一致。
-- 一阶 hierarchical 路径下，`evaluateBasis` 中的两个面 DOF 必须线性独立（`FaceFirst0 = lambda_c * N_ab`、`FaceFirst1 = lambda_a * N_bc`），且端口三角形求积必须 ≥ degree 4。`PortModeSolver::evaluateBasis` 与 `FEMAssembler::evaluateBasis` 必须用同一份公式。
-- 传播常数和截止条件依赖单位体系。
+按[端口验证](../validation/port-validation.md)增加主模截止两侧、积分线反转、端口换序、不等截面及错误面映射的检查。用同网格同端口方程的 Direct 核对逐列复数 S，并分别记录基阶、实际频点和参考面。

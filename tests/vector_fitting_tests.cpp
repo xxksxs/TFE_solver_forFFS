@@ -92,11 +92,28 @@ void testPartialAnalyticFrequencyDerivatives() {
     }
     const auto model = fitVector(samples, {4, 12}, slopes, 0.5e9);
     require(model.poles.size() == 4 && model.hasFullNumericalRank(), "Mixed VF has the wrong rational order");
+    // Re-express the same analytic problem in GHz. Both L and dS/df change units.
+    auto samplesGHz = samples;
+    auto slopesGHz = slopes;
+    for (auto& sample : samplesGHz) sample.frequencyHz /= 1e9;
+    for (auto& row : slopesGHz) {
+        for (auto& slope : row) slope *= 1e9;
+    }
+    const auto modelGHz = fitVector(samplesGHz, {4, 12}, slopesGHz, 0.5);
+    // The derivative rows refer to the original sample indices. A sorted
+    // frequency copy for validation must not detach a slope from its value.
+    std::rotate(samplesGHz.begin(), samplesGHz.begin() + 1, samplesGHz.end());
+    std::rotate(slopesGHz.begin(), slopesGHz.begin() + 1, slopesGHz.end());
+    const auto unsorted = fitVector(samplesGHz, {4, 12}, slopesGHz, 0.5);
     for (const double f : {91.125e9, 92.3e9, 96.75e9, 99.5e9}) {
         const auto expected = referenceMatrix(f);
         const auto actual = model.evaluate(f);
+        const auto actualGHz = modelGHz.evaluate(f / 1e9);
+        const auto rotated = unsorted.evaluate(f / 1e9);
         for (std::size_t i = 0; i < expected.size(); ++i) {
             require(std::abs(actual[i] - expected[i]) < 1e-9, "Mixed VF missed a known complex S entry");
+            require(std::abs(actualGHz[i] - expected[i]) < 1e-9, "VF changed under a frequency unit conversion");
+            require(std::abs(rotated[i] - expected[i]) < 1e-9, "VF detached slopes from unsorted samples");
         }
     }
     slopes.front().pop_back();
@@ -115,6 +132,64 @@ void testFixedPoleObservationGains() {
     const auto enriched = fem::fastsweep::estimateVfObservationGains(model, training, {95e9}, 95e9, 93e9, scoring, 0.5e9);
     require(enriched && enriched->slope >= 0.0 && enriched->slope < gains->slope,
             "A slope already in the observation design should have lower marginal gain");
+    require(!fem::fastsweep::estimateVfObservationGains(
+                model, training, {}, 95e9, std::numeric_limits<double>::infinity(), scoring, 0.5e9),
+            "VF scored a nonfinite candidate frequency");
+}
+
+void testNormalizedDerivativeRange() {
+    constexpr double scale = 1.e120;
+    constexpr double length = 1.e-230;
+    std::vector<SParameterMatrixPoint> samples;
+    std::vector<std::vector<Complex>> slopes;
+    std::vector<double> frequencies;
+    for (double ratio : {.25, .5, .75, 1.}) {
+        const Complex denominator(1., ratio);
+        frequencies.push_back(ratio * scale);
+        samples.push_back({ratio * scale, {1. / denominator}});
+        slopes.push_back({Complex(0., -1. / scale) / (denominator * denominator)});
+    }
+    const auto model = fitVector(samples, {1, 8});
+    require(length / model.frequencyScaleHz() == 0., "VF derivative underflow fixture is ineffective");
+    require(model.hasFullNumericalRank(), "VF underflow fixture lost its one-pole reference");
+    const auto gains = fem::fastsweep::estimateVfObservationGains(
+        model, frequencies, {}, .5 * scale, .625 * scale, frequencies, length);
+    const auto exact = 1. / Complex(1., .625);
+    require(std::abs(model.evaluate(.625 * scale).at(0) - exact) < 1e-12,
+            "VF value-only reference missed the held-out point");
+    requireError([&] { fitVector(samples, {1, 8}, slopes, length); }, "normalized derivative");
+    require(!gains, "VF interpreted a zero normalized derivative as an extra function value in gain scoring");
+
+    auto unpaired = model;
+    unpaired.poles.back() = Complex(-1., .25);
+    requireError([&] { unpaired.evaluate(.625 * scale); }, "pole");
+    require(!fem::fastsweep::estimateVfObservationGains(
+                unpaired, frequencies, {}, .5 * scale, .625 * scale, frequencies, .1 * scale),
+            "VF accepted a final complex pole with no conjugate partner");
+
+    for (auto& sample : samples) sample.frequencyHz /= 1.e240;
+    requireError([&] { fitVector(samples, {1, 8}, slopes, 1.e230); }, "normalized derivative");
+    const std::vector<SParameterMatrixPoint> zeros{{1., {0.}}, {2., {0.}}, {3., {0.}}};
+    requireError([&] { fitVector(zeros, {1, 8}, {{8.}, {}, {}}, 1.); }, "normalized response");
+
+    // L/f_s fits in double, but -j(L/f_s)/(s-p)^2 overflows at the first sample.
+    const std::vector<SParameterMatrixPoint> ordinary{{.1, {1.}}, {.5, {.2}}, {1., {.1}}};
+    requireError([&] { fitVector(ordinary, {1, 8}, {{0.}, {}, {}}, 1.e308); }, "basis");
+    // A finite slope can also overflow the product S dPhi + dS Phi.
+    requireError([&] { fitVector(ordinary, {1, 8}, {{1.3e308}, {}, {}}, 1.); }, "channel product");
+}
+
+void testMalformedPolePair() {
+    const std::vector<double> training{90e9, 92.5e9, 95e9, 97.5e9, 100e9};
+    std::vector<SParameterMatrixPoint> samples;
+    for (double f : training) samples.push_back({f, referenceMatrix(f)});
+    auto model = fitVector(samples, {4, 12});
+    require(model.poles.size() == 4 && model.poles[0].imag() != 0., "Missing VF complex-pair fixture");
+    model.poles[1] -= .01;
+    const auto gains = fem::fastsweep::estimateVfObservationGains(
+        model, training, {}, 95e9, 93e9, training, .5e9);
+    requireError([&] { model.evaluate(95.e9); }, "pole");
+    require(!gains, "VF scored a nonconjugate pair as a real-rational basis");
 }
 
 void testCommonPoles() {
@@ -272,6 +347,8 @@ int main() {
         testCommonPoles();
         testPartialAnalyticFrequencyDerivatives();
         testFixedPoleObservationGains();
+        testNormalizedDerivativeRange();
+        testMalformedPolePair();
         testRealConstantMatrix();
         testRealPole();
         testInputValidation();

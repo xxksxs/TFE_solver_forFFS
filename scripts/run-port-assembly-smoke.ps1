@@ -2,12 +2,12 @@
 param(
     [Parameter(Mandatory)][string]$SolverPath,
     [Parameter(Mandatory)][string]$OutputDir,
-    [Parameter(Mandatory)][ValidateSet('native', 'mkl', 'mkl-mumps')][string]$BackendProfile,
+    [Parameter(Mandatory)][ValidateSet('native', 'mkl', 'mumps', 'mkl-mumps')][string]$BackendProfile,
     [string]$BenchmarkRoot = (Join-Path $PSScriptRoot '../../../benchmark')
 )
 
 $ErrorActionPreference = 'Stop'
-if ($BackendProfile -eq 'native') {
+if ($BackendProfile -in 'native', 'mumps') {
     throw 'This regression uses PARDISO for its Direct reference. Select -Profile mkl or mkl-mumps.'
 }
 

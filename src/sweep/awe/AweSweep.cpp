@@ -10,6 +10,7 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -30,6 +31,9 @@ AweSweep::AweSweep(const ProjectDefinition& project,
     : project_(project), assembler_(assembler), portModeSolver_(portModeSolver), options_(options) {
     if (options_.order < 1) {
         options_.order = 1;
+    }
+    if (options_.order > (std::numeric_limits<int>::max)() / 2) {
+        throw std::overflow_error("AWE: 2q moments exceed the order index range");
     }
 }
 
@@ -187,7 +191,7 @@ int AweSweep::buildOffline(double expansionFrequencyHz,
 }
 
 SParameterPoint AweSweep::evaluate(double frequencyHz) const {
-    if (!ready_) {
+    if (!ready()) {
         throw std::runtime_error("AweSweep::evaluate called before buildOffline");
     }
 
@@ -197,6 +201,17 @@ SParameterPoint AweSweep::evaluate(double frequencyHz) const {
         return sp;
     }
 
+    const PortMode& inputMode = portModeSolver_.solve(project_.ports[0].faceId);
+    const double sIn = powerNormalizationFactor(inputMode, frequencyHz);
+    // Below cutoff the legacy incident power wave has a zero Taylor RHS at
+    // every order. Extrapolating those zeros across cutoff would manufacture
+    // S11 = -1 and S21 = 0 after subtraction of the unit incident wave.
+    if (sIn > 0.0 && powerNormalizationFactor(inputMode, expansionFrequencyHz_) <= 0.0) {
+        throw std::runtime_error("AWE: incident port " + std::to_string(project_.ports[0].id)
+            + " is at or below cutoff at expansion " + std::to_string(expansionFrequencyHz_)
+            + " Hz but propagates at " + std::to_string(frequencyHz)
+            + " Hz. Choose a propagating expansion or split the band.");
+    }
     const Complex t(frequencyHz / expansionFrequencyHz_ - 1.0, 0.0);
     if (options_.fieldPade) {
         std::vector<Complex> field;
@@ -205,9 +220,7 @@ SParameterPoint AweSweep::evaluate(double frequencyHz) const {
         return ResultExtractor(project_, portModeSolver_).extract(frequencyHz, field);
     }
 
-    const PortMode& inputMode = portModeSolver_.solve(project_.ports[0].faceId);
     const PortMode& outputMode = portModeSolver_.solve(project_.ports[1].faceId);
-    const double sIn = powerNormalizationFactor(inputMode, frequencyHz);
     const double sOut = powerNormalizationFactor(outputMode, frequencyHz);
     if (sIn <= 0.0) {
         return sp;

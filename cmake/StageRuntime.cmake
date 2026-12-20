@@ -1,0 +1,61 @@
+cmake_minimum_required(VERSION 3.20)
+
+# One ownership list per output directory, even if configurations share it.
+file(READ "${INPUTS}" files)
+get_filename_component(state_dir "${INPUTS}" DIRECTORY)
+string(TOLOWER "${DESTINATION}" directory)
+string(SHA256 key "${directory}")
+set(manifest "${state_dir}/managed-${key}.txt")
+set(previous)
+if(EXISTS "${manifest}")
+    file(READ "${manifest}" previous)
+endif()
+
+function(require_identical left right)
+    file(SHA256 "${left}" first)
+    file(SHA256 "${right}" second)
+    if(NOT first STREQUAL second)
+        message(FATAL_ERROR "Conflicting runtime files:\n  ${left}\n  ${right}\n"
+                "Use matching libraries and a new build directory.")
+    endif()
+endfunction()
+
+# Preflight every supplier before touching the output. Hash only collisions
+# and pre-existing files without the same previously selected supplier.
+set(names)
+set(selected)
+list(REMOVE_DUPLICATES files)
+foreach(source IN LISTS files)
+    if(NOT EXISTS "${source}" OR IS_DIRECTORY "${source}")
+        message(FATAL_ERROR "Missing runtime file: ${source}")
+    endif()
+    get_filename_component(name "${source}" NAME)
+    string(TOLOWER "${name}" name)
+    list(FIND names "${name}" index)
+    if(NOT index EQUAL -1)
+        list(GET selected ${index} other)
+        require_identical("${source}" "${other}")
+        continue()
+    endif()
+    if(EXISTS "${DESTINATION}/${name}" AND NOT source IN_LIST previous)
+        require_identical("${source}" "${DESTINATION}/${name}")
+    endif()
+    list(APPEND names "${name}")
+    list(APPEND selected "${source}")
+endforeach()
+
+foreach(source IN LISTS previous)
+    get_filename_component(name "${source}" NAME)
+    string(TOLOWER "${name}" name)
+    if(NOT name IN_LIST names AND EXISTS "${DESTINATION}/${name}")
+        message(FATAL_ERROR "Stale runtime file: ${DESTINATION}/${name}\n"
+                "Use a new build directory for the changed backend configuration.")
+    endif()
+endforeach()
+
+if(selected)
+    file(MAKE_DIRECTORY "${DESTINATION}")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${selected} "${DESTINATION}"
+                    COMMAND_ERROR_IS_FATAL ANY)
+endif()
+file(CONFIGURE OUTPUT "${manifest}" CONTENT "@selected@" @ONLY)

@@ -1,4 +1,5 @@
 #include "bpfem/linalg/PreconSchwarz.hpp"
+#include "bpfem/linalg/SolveResidual.hpp"
 
 #include <algorithm>
 #include <numeric>
@@ -87,7 +88,10 @@ void PreconSchwarz::setup(const SparseMatrix& matrix) {
         // Split evenly without computing n * part.
         const auto start = (n / count) * part + std::min(part, n % count);
         domain.coreSize = n / count + (part < n % count ? 1 : 0);
-        domain.indices.assign(order.begin() + start, order.begin() + start + domain.coreSize);
+        // Both offsets are bounded by order.size(), the vector's own range.
+        using Offset = std::vector<int>::difference_type;
+        domain.indices.assign(order.begin() + static_cast<Offset>(start),
+                              order.begin() + static_cast<Offset>(start + domain.coreSize));
         for (std::size_t i = 0; i < domain.coreSize; ++i) {
             localIndex[domain.indices[i]] = static_cast<int>(i);
         }
@@ -114,8 +118,9 @@ void PreconSchwarz::setup(const SparseMatrix& matrix) {
                 }
             }
         }
-        domain.solver = createLocalSolver_();
         try {
+            domain.solver = createLocalSolver_();
+            if (!domain.solver) throw std::runtime_error("Local solver factory returned null");
             domain.solver->factorize(local);
         } catch (const std::exception& error) {
             throw std::runtime_error("Schwarz subdomain " + std::to_string(part + 1)
@@ -147,6 +152,11 @@ void PreconSchwarz::apply(const std::vector<std::complex<double>>& x,
             rhs[i] = source[domain.indices[i]];
         }
         const auto solution = domain.solver->solveFactorized(rhs);
+        // Direct backends can defer the residual check to the outer solve.
+        if (solution.status != SolveStatus::Unchecked) requireConverged(solution, "Schwarz local");
+        if (solution.field.size() != rhs.size()) {
+            throw std::runtime_error("Schwarz local solution dimension does not match its subdomain");
+        }
         for (std::size_t i = 0; i < domain.coreSize; ++i) {
             y[domain.indices[i]] = solution.field[i];
         }

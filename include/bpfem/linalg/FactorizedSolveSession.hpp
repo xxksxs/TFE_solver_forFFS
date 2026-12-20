@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bpfem/core/RunProfile.hpp"
 #include "bpfem/linalg/IFactorizedSparseSolver.hpp"
 #include "bpfem/linalg/ISparseSolver.hpp"
 #include "bpfem/linalg/SolveResidual.hpp"
@@ -29,6 +30,23 @@ public:
             throw std::logic_error("Sparse solver already has a fixed-matrix session");
         }
         try {
+            if (auto* profile = ProfileScope::current()) {
+                // Count attempted systems, including those rejected by the
+                // backend. Initial CSR compression can fail before factorize()
+                // has invalidated the factors of the preceding system.
+                try {
+                    profile->systems.observe(matrix_.size(), matrix_.columnIndices().size());
+                } catch (...) {
+                    if (factorized_) {
+                        try {
+                            factorized_->clearFactorization();
+                        } catch (...) {
+                            // A third-party cleanup error must not hide the original failure.
+                        }
+                    }
+                    throw;
+                }
+            }
             if (factorized_ != nullptr) {
                 factorized_->factorize(matrix_, config_);
             } else {
@@ -40,6 +58,8 @@ public:
         }
     }
 
+    // The checked residual and iterative operators borrow this matrix for the full session.
+    FactorizedSolveSession(ISparseSolver&, const SparseMatrix&&, const SolverConfig& = {}, bool = true) = delete;
     FactorizedSolveSession(const FactorizedSolveSession&) = delete;
     FactorizedSolveSession& operator=(const FactorizedSolveSession&) = delete;
 

@@ -1,106 +1,85 @@
-# AWE、MGAWE 与 WCAWE 公式复现
+# AWE 系列的公式、单位和残差
 
-## 第 4.6 节的固定多点对照
+本文给出共享约定。算法专有推导与命令各放一处。输入为无损仿射问题。`legacy` 报告前两路，`matrix` 报告接收行 $i$、入射列 $j$ 的完整复数 $S_{ij}$。显式 TFE 的坐标单独说明。原生端口解与参考面、参考阻抗后处理结果应匹配同一层次比较。
 
-本节下表描述原外积方程。选择 [显式模态替换](../transfinite-element/README.md) 时，仅支持固定 `--mgawe-model paper`。可输出完整矩阵。矩阵的端口交叉块和端口自块按频率更新并一起插值，激励在配对归一化下对频率为一次函数。真实残差按式 (6.139) 的紧凑坐标计算。
+## 文献与实现对照
 
-沿用 `--sweep mgawe --mgawe-points 3 --mgawe-order 12`，通过 `--mgawe-model` 选择路径。历史单列复现使用 `--s-output legacy`，要求双端口各留一个传播模，仅端口 1 激励、无损、带宽大于零。传统 FEM 的固定 `paper` 模式另支持 `--port-method numerical --s-output matrix`。每个物理端口保留一个全带传播模。以各列的单位入射分别插值激励，在每个展开点修正公共矩阵零阶项后只分解一次。各列独立进行残差矩递推、正交化和 Hermitian 投影，逐频读出全部接收端并扣除本列入射波。矩阵诊断的 `local_orders` 是各列请求阶数之和，逐列保留维数见 `incident_*/diagnostics.json`。其他非 Taylor 外积模式只支持旧单列输出。
-
-| 模式 | 系数 | 局部递推 | 最终检验 |
-|---|---|---|---|
-| `taylor`（默认固定点） | 各点局部 Taylor | 原始矩 | Vᵀ |
-| `chebyshev` | 全带插值 | 原始矩 | Vᵀ |
-| `residual` | 全带插值 | 式 (3-6) 残差矩 | Vᵀ |
-| `paper` | 全带插值 | 式 (3-6) 残差矩 | 式 (3-7) Vᴴ |
-
-在频带归一化坐标 ξ 上，系统中 K−k²M 可精确表示到二次。保留端口耦合向量，使用相同 Chebyshev–Lobatto 节点插值导纳和激励。矩阵次数 `--mgawe-matrix-degree` 为 2 至 24，激励次数 `--mgawe-rhs-degree` 为 1 至 24，均默认 8。次数不同时在较高次数的网格上求系数，较低次项按目标截断。使用实坐标 ξ 替代 s=jξ 时相应幂次的 j 因子抵消。把同一套系数平移到各展开点，非节点处也使用插值的零阶项，在线仍使用这套全带系数。
-
-残差矩在每个展开点的局部空间内计算投影系数，再回代残差系数，局部正交后汇入全局空间。线性相关的候选方向不计入有效维数，仍执行设定的各阶回代。`--report-true-residual 1e-3` 对照原物理方程，只作报告。插值次数、局部阶数、最终有效维数和输出频点数分别记录。详见[变更说明](../../changes/2026-12-16-sweep46.md)。
+| 原始依据 | 核对内容 | 当前实现 |
+|---|---|---|
+| Reddy、Deshpande，[NASA/CR-97-206261](https://ntrs.nasa.gov/api/citations/19980006278/downloads/19980006278.pdf?attachment=true)，式 (21)–(26) | 局部场级数及有理逼近 | [AWE](awe-skill.md) 区分场分量和端口投影，目标阶 $[q-1/q]$ |
+| Slone 等，[2001](https://doi.org/10.1109/8.954940)，第 III、V 节，pp. 1506、1509、1511 | 残差矩、$V^H$、全局统一空间和最后一个展开点 | [GAWE](../../algorithms/gawe.md) 与 [MGAWE](mgawe-skill.md) 分别说明保留和改变的约定 |
+| Slone 等，[2002](https://bpb-us-w2.wpmucdn.com/u.osu.edu/dist/3/47088/files/2017/06/slon02a-1m1cnmt.pdf)，式 (6)、(14)–(19)、(23)–(27) | 原始矩、$V^T$、最近展开多项式、残差选点和局部停阶 | [MGAWE 选点](../../../src/sweep/mgawe/MgaweAdaptive.cpp) 启用多项式残差选点时仍计算规定局部阶数 |
+| Slone、Lee、Lee，[2003](https://doi.org/10.1109/TAP.2003.816321)，式 (2)–(9) 与 Algorithm 1 | 归一化历史需伴随上三角校正，MGS 与投影的内积不同 | [WCAWE](wcawe-skill.md) 的一般多项式递推和在线转置投影 |
+| 《TFE快速扫频专利说明书》具体实施方式步骤 3–8 | 频带归一化、Chebyshev 插值、残差矩和读出 | [MGAWE 的固定 paper 路径](mgawe-skill.md) 同时给出外积与显式 TFE 的区别 |
 
 ## 既有 Taylor 路径
 
-在支持的无损 FEM 工程上，三种方法使用局部坐标 t=(k−k₀)/k₀。
-对于 MGAWE 和 WCAWE，这也是论文变量 (s−s₀)/s₀（s=j2πf）。
-缩放后的第 r 阶系数是原坐标系数乘以相应尺度的 r 次幂。
-GAWE 使用单展开点的 MGAWE 工程路径，在归一化波数平方坐标构基，在线按实际端口频率律投影并使用普通转置。Slone 2001 的论文模式使用残差构基、Taylor 方程及共轭转置。ALPS 的单展开点 P1 模型见[ALPS 专题](../alps-sweep/README.md)。
+频率 $f$ 与中心 $f_e$ 使用 Hz，$\omega=2\pi f$，$k_0=\omega/c_0$，$\lambda=k_0^2$。论文 $s=\mathrm i\omega$ 时，$\sigma=s-s_e=s_e t$，$t=f/f_e-1$。若原始多项式为 $\sum_r\widehat A_r\sigma^r$，代码的 $t$ 幂系数为 $A_r=s_e^r\widehat A_r$。以导数输入时还须除 $r!$。RHS、矩和输出展开必须同步变换。
 
-| 论文 | 公式 | C++ 实现 |
+| 坐标 | $\lambda$ 的低阶系数 | 入口 |
 |---|---|---|
-| Reddy、Deshpande，NASA/CR-97-206261 | (21)–(22) Taylor 系数和场矩 | PolynomialPortMomentBuilder::buildTaylorSeries、PolynomialMomentRecurrence::generatePolynomialMoments |
-| 同上 | (24)–(26) Padé 线性方程与求值 | PadeApproximant::build；AweSweep 的 --awe-field-pade 逐场分量求值后再提取 S 参数 |
-| Slone 等，2001 MGAWE，第 III、V 节；2002 MGAWE，式 (9)、(12)–(16) | 局部矩、统一空间和在线投影。2001 使用共轭转置，2002 使用普通转置 | MgaweSweep::build、GalerkinReducedModel::build 和 solveReduced |
-| 同上 | (19)、(25)–(27) 残差驱动选点 | --mgawe-adaptive，[MgaweAdaptive.cpp 中的 nextExpansion](../../../src/sweep/mgawe/MgaweAdaptive.cpp)。每个选定点计算设定数量的矩 |
-| Slone、Lee、Lee，2003 WCAWE | (7)–(9) 校正递推和 MGS | PolynomialWcaweRecurrence、UpperTriangularBlockAction、WellConditionedBasisBuilder |
-| 同上 | (2)、(4)–(5)、Algorithm 1 | [WcaweSweep::projectPolynomial](../../../src/sweep/wcawe/WcaweProjection.cpp) 预投影每阶矩阵和右端项，solveReduced 用 Horner 求各频率的降阶系统 |
+| $t=f/f_e-1$ | $\lambda_e,2\lambda_e,\lambda_e$ | AWE、CLI 的 Taylor MGAWE 与 WCAWE |
+| $u=(\lambda-\lambda_e)/a,\ a=\max(\lambda_e,1)$ | $\lambda_e,a,0$ | GAWE 和 [P1 Lanczos](../../algorithms/lanczos.md) |
+| $\xi=(f-f_c)/h$，$h$ 为半带宽 | $k_c^2,2k_c\Delta k,(\Delta k)^2$，这里 $k_c=2\pi f_c/c_0$ 是中心波数，$\Delta k=2\pi h/c_0$ | 全带插值 MGAWE，平移后用 $(f-f_e)/h$ |
 
-参考原文：[AWE](https://ntrs.nasa.gov/api/citations/19980006278/downloads/19980006278.pdf) · [MGAWE 2002](https://bpb-us-w2.wpmucdn.com/u.osu.edu/dist/3/47088/files/2017/06/slon02a-1m1cnmt.pdf) · [WCAWE 2003](https://bpb-us-w2.wpmucdn.com/u.osu.edu/dist/3/47088/files/2017/06/slon03b-2med5w4.pdf)。
-[MGAWE 2001 作者公开全文](https://www.researchgate.net/publication/3011305_Multipoint_Galerkin_asymptotic_waveform_evaluation_for_model_order_reduction_of_frequency_domain_FEM_electromagnetic_radiation_problems)。
+[PolynomialPortMomentBuilder::buildTaylorSeries](../../../src/fastsweep/PolynomialPortMomentBuilder.cpp) 对无损外积波端口按模态逐一生成系数。令 $\lambda_{c,p}$ 为**有效截止波数平方**，$a_p$ 为边界系数缩放，$m_p$ 为与场自由度耦合的实向量。传播支上
 
-2001 年原文从约化解的 Taylor 残差取基。设残差定义为 b−Ax_rom。
-若前 n−1 阶已经匹配，则第 n 阶满足 A₀⁻¹rₙ=xₙ−x_rom,n。
-后一项已在当前全局子空间内，所以对原始 xₙ 和校正残差候选做同样的全局 MGS，会得到相同的新方向。
-这给出当前局部原始矩加全局正交化与原文残差构基之间的等价关系，前提是低阶矩匹配及约化 A₀ 可逆。
-2001 版本的在线阶段使用最后一个展开点的多项式，2002 版本使用最近的展开点。
+$$
+Y_p=a_p\sqrt{\lambda-\lambda_{c,p}},\qquad
+A=K-\lambda M+\mathrm i\sum_pY_pm_pm_p^T,\qquad
+b=\sum_p d_p m_p,\quad d_p=2\mathrm iY_p N_p a_p^\text{in}.
+$$
 
-## 数学及参数约定
+$N_p$ 是[单位功率幅度](../../../src/fem/PortNormalization.cpp)，$a_p^\text{in}$ 为入射复幅。矩阵模式该列仅一个单位入射。保留频率无关的横向模态、截面材料和源幅相时，
 
-- Taylor 模型保留 λ=k² 的多项式系数，并以标量 Taylor 级数近似非多项式端口频率律。
-  在每个传播支上，矩阵系数来自 sqrt(λ−kc²)，激励来自 λ^(1/4)(λ−kc²)^(1/4)。
-  低于截止时保留 Direct 的既有导纳 jk₀ 和零入射激励。
-- 展开点恰在截止处会报错。MGAWE 在与目标频点相同的截止分支上选最近的已有展开多项式。
-  AWE 逐场路径和单点 WCAWE 在跨截止的频带上需要分段运行。
-- AWE 默认保留端口投影 Padé 用法。--awe-field-pade 使用 [q−1/q] 构造场分量 Padé，
-  在出现奇异子问题时报告自由度索引。恒零场分量直接求值为零。
-- MGAWE 固定模式默认使用 3 个均匀展开点，每点计算 12 个局部矩。--mgawe-2001 按 2001 年论文使用最后一个展开点的多项式。
-  可重复指定 --mgawe-expansion <Hz> <order>，逐点给出不同阶数。
-  --mgawe-adaptive 将 --mgawe-points 当作展开点数上限，在每个选定点求完 --mgawe-order 个矩。扫频多项式残差容差 1e−2 仍用于决定是否继续选点。日志与 diagnostics.json 记录选点停止原因、完成的局部矩数和最大多项式相对残差。
-  首点按式 (18) 取扫频序列中间索引，偶数频点时取两个中点中靠后的一个。后续选点按式 (19)、(27)
-  对未收敛子带的端点索引加权并向上取整，频带边界取实际首末点。每次扩基后重新检查已接受频点，
-  因为程序用最终统一 ROM 输出整段扫频。
-- WCAWE 以最高 q−1 阶系数生成 q 个矩所需的基。在线多项式次数至少为 2，以精确保留体积分中的 k² 项。
-  单展开点固定取首末输出频率的算术平均，单点取该频率。旧参数 `--wcawe-expansion` 会被忽略。
-  构基回代使用用户要求的容差和 1e−10 中较严的一项。回代失败或递推残差超标时，本次运行报错。
-  扫频真实残差不改变设定阶数。遇到线性相关或 U 子块近奇异而无法延续递推时，结果记录实际维数与终止原因。
-  --wcawe-check-moments 用同一 A₀ 分解额外回代独立的传统矩，并检验其到基的相对投影残差。
-  此选项会增加回代次数和内存。full_moment_projection_error 是该检查值。
-  旧 wcawe_moment_matching_error 字段仍表示内部递推及基关系误差。
-  [高阶端口校正](../../../src/sweep/wcawe/WcawePortCorrection.hpp)在体项系数为零的高阶矩阵作用中仅访问耦合自由度，非零体项仍作用于全空间。校正右端、展开点线性求解与逐频残差分开计时，见[本轮配对验证](../../changes/2026-12-16-wcawe-performance.md)。
-- diagnostics.json 的 max_passivity_error 计算已输出端口功率超出 1 的正值，
-  因此适用于只报告部分端口的单入射归一化情形。完整能量守恒需要所有传播端口的数据。
+$$
+d_p(f)=d_p(f_e)
+\left[\frac{\lambda(\lambda-\lambda_{c,p})}
+{\lambda_e(\lambda_e-\lambda_{c,p})}\right]^{1/4}.
+$$
+
+程序把两个四分之一次幂级数卷积，不能只对 $Y_p$ 求导而冻结入射归一化。正阶矩阵作用为 $-\lambda_r Mx+\mathrm i\sum_p Y_{p,r} m_p(m_p^Tx)$。零阶保留装配约束。若 $|\lambda_e-\lambda_{c,p}|\le8\epsilon_{\rm mach}\lambda_e$ 则拒绝 Taylor 展开。旧真空外积信号模式低于截止时 [wavePortAdmittance](../../../src/bc/WavePortBC.cpp) 采用 $k_0$，不产生入射 RHS。这个规则不适用于显式 TFE 或额外 TE 模的倏逝端接。均匀介质截面的普通外积波端口要求高于截止。接近平方根分支点时，即便没有跨支，截断误差也可能很大。
+
+令 $x(t)=\sum_{k\ge0}x_kt^k$，将同幂次系数配平可得
+
+$$
+A_0x_k=b_k-\sum_{r=1}^{\min(k,d_A)}A_r x_{k-r},\quad b_{k>d_b}=0 .
+$$
+
+[PolynomialMomentRecurrence](../../../src/fastsweep/PolynomialMomentRecurrence.cpp) 复用同一个零阶求解会话，生成从 $x_0$ 起的 $q$ 个矩，只需 $q-1$ 阶系数。在线多项式另保留精确二次体项。WCAWE 在此基础上插入上三角校正。对 p 个入射列，应区分每列计划矩数、保留列数、含校验和精化的全阶 RHS 数、实际后端调用数及输出频点数。
 
 ## 工程模式的真实算子残差
 
-- `--sweep mgawe --mgawe-adaptive-true-residual` 启用工程原型。局部基来自端口 Taylor 矩，在线 ROM 直接投影求值无损 FEM 的真实端口频率律。真实残差按 $\|b(f)-A(f)Vz(f)\|_\infty/\|b(f)\|_\infty$ 计算。Taylor 残差使用同一降阶场和最近的同截止分支多项式，各自按其右端项归一化。残差采样只做稀疏矩阵向量乘法和端口秩一作用。
-- `--mgawe-true-residual-tolerance <值>` 接受有限正数，默认 `1e-3`。`--mgawe-points` 限制全阶展开点数，`--mgawe-order` 限制每点矩数。首点取靠近中点的可用网格点，之后选择真实相对残差最高且尚未展开的可用频点。最终按 `stopping_reason`、`unmet_frequencies_hz` 和 `residual_samples` 检查达标情况。达到预算或找不到新候选时仍输出当前近似，进程退出码为 0，`true_residual_acceptance` 为 `unmet`。阈值判断的是方程残差，S 参数精度通过同网格 Direct 单独验收。
-- 任一保留端口模满足 $|k^2-k_c^2|\le10^{-8}\max(k^2,k_c^2)$ 时，该频点标为 `near_cutoff`，从 Taylor 展开候选中排除。工程模式在线使用与 Direct 相同的分支和截止约定。缺少同分支多项式或频点处在此保护区时，Taylor 残差为 `null`。
-- 真右端项为零时记录 `zero_rhs`，相对残差为 `null`，并用零场和零值占位 S 参数输出，避免把无入射波的频点计入验收。全频带右端项为零或所有非零右端项频点都落在截止保护区时，分别给出对应错误，进程退出码为 1。仍需采用现有无损波端口和至少双端口设置。
-- `--sweep wcawe --wcawe-residual-diagnostics` 为论文 WCAWE 的同一个降阶场增加逐点真实和 Taylor 残差。WCAWE 继续使用单展开点、现有递推和在线多项式，跨截止需分段。展开点右端项为零时在稀疏分解前给出错误。诊断开启后会增加残差评估的时间和内存。
+`--sweep mgawe --mgawe-adaptive-true-residual` 用 Taylor 矩构基，在线投影实际无损端口频率律。首点取距离输出序列中间索引频率最近的合格点，随后选择尚未展开、真实相对残差最大的合格超差频率。`--mgawe-points` 是选点上限，`--mgawe-order` 是每点矩数。`--mgawe-true-residual-tolerance` 默认 $10^{-3}$，接受有限正数。超差时若预算耗尽或无合格新点，仍发布当前近似。检查 `stopping_reason` 和 `unmet_frequencies_hz`。
+
+任一模满足 $|\lambda-\lambda_c|\le10^{-8}\max(\lambda,\lambda_c)$ 时该点为 `near_cutoff`，排除出候选，仍可评估真实方程。没有同支多项式或处于该保护区时，Taylor 残差缺省。真 RHS 为零的样本标为 `zero_rhs`，相对残差为空。双通道工程模式使用零场和占位 S，不能作为有效传播结果。全带没有非零驱动或没有可展开点时拒绝建模。见 [MgaweOffline](../../../src/sweep/mgawe/MgaweOffline.cpp)、[assessTrueResiduals](../../../src/sweep/mgawe/MgaweAdaptive.cpp) 与[多入射调度](../../../src/sweep/mgawe/MgaweMatrix.cpp)。
 
 ## 论文模式的真实残差报告
 
-`--report-true-residual <正有限容差>` 适用于固定及自适应的 MGAWE 论文模式和 WCAWE。它用同一个 ROM 重构场计算真实无损算子残差和 Taylor 残差。真实残差口径为 $\|b(f)-A(f)x_\mathrm{ROM}(f)\|_\infty/\|b(f)\|_\infty$。零右端项的频点没有相对残差。实测超差、缺测或非有限残差以 `true_residual_acceptance` 的 `unmet` 以及 `unmet_frequencies_hz`、`residual_samples` 标记，可求得的 S 参数照常发布。跨截止无法选择论文多项式时仍报告分支错误。
+`--report-true-residual <正有限容差>` 为 MGAWE 论文模式、WCAWE 及 [ALPS 的投影分支](../alps-sweep/README.md)增设报告。`--require-true-residual` 为兼容别名。工程 MGAWE 的自适应容差单独控制。`--wcawe-residual-diagnostics` 单用时只记录数值。AWE、GAWE、VF 和 `alps --alps-model pade` 不能据此要求逐点真实残差。
 
-旧选项 `--require-true-residual` 作为 `--report-true-residual` 的兼容别名。WCAWE 单独使用 `--wcawe-residual-diagnostics` 时只记录残差数值。工程 MGAWE 自适应模式继续使用自身的真实残差选点判据。
+对同一个重构近似 $\widehat x$，以 $A,b$ 表示原方程，$P,g$ 表示当前截断多项式，有
+
+$$
+b-A\widehat x=(g-P\widehat x)+(b-g)+(P-A)\widehat x,\qquad
+\rho_\text{true}=\frac{\|b-A\widehat x\|_\infty}{\|b\|_\infty},\qquad
+\rho_\text{poly}=\frac{\|g-P\widehat x\|_\infty}{\|g\|_\infty}.
+$$
+
+即使第一项接近零，频率律截断的后两项仍可能主导。反过来，真实残差也不直接给出 S 误差上界，还需逆算子与观察向量的放大因子。一个可复算反例是 $A=1/(1-t)$、$P=1+t$、$g=b=1$。$t=1/2$ 时 $\widehat x=2/3$ 满足多项式方程，真实相对残差为 $1/3$。
+
+[losslessResiduals](../../../src/fastsweep/GalerkinReducedModel.cpp) 对外积和电场迹分别按对应坐标计算。非 Taylor 插值路径不应凭空补写 Taylor 残差。显式 MGAWE、Block ALPS 在原紧凑方程检查。不同坐标的无穷范数不一定相同。[assessTrueResidual 与 mergeColumn](../../../src/post/FastSweepDiagnostics.cpp) 汇总判定。矩阵各指标独立取最不利值，因此两个最大值未必来自同一激励，应查看 `incident_*/diagnostics.json`。
+
+`true_residual_acceptance=unmet` 表示当前阈值未满足或有效证据不全。可能照常发布数值并返回成功退出码。检查 `residual_samples`、未达标频率、数据完整性和同网格 Direct 复数 S。展开点线性求解失败、非有限矩或所需分支不存在则是另一类错误。详见[真实残差复验脚本](../../../scripts/true_residual_acceptance_smoke.mjs)。
 
 ## 命令
 
-以下示例以项目根目录为当前目录。先构建 oneMKL/PARDISO 的 Release 可执行文件。
+从[最小配对算例](../../algorithms/README.md#最小配对算例)初始化公共变量，再用下列同网格对照区分判停方式。若要复现历史 IOStructure 则按[校验说明](validation.md)匹配版本和原输入。
 
 ```powershell
-$solver = '.\build_pardiso\Release\bp_fem_solver.exe'
-$common = @('--aedt','IOStructure.aedt','--mesh','current.ngmesh','--basis-order','0',
-            '--port-method','numerical','--linear-solver','direct','--max-sweep-points','101',
-            '--no-write-all-fields','--out','result_paper')
-& $solver @common --sweep direct
-& $solver @common --sweep awe --awe-field-pade --awe-order 8
-& $solver @common --sweep mgawe --mgawe-adaptive --mgawe-points 8 --mgawe-order 8
-& $solver @common --sweep wcawe --wcawe-order 12 --wcawe-check-moments
+& $exe @io @pd @outer --sweep mgawe --s-output legacy --sweep-points 5 --mgawe-adaptive --mgawe-points 3 --mgawe-order 8 --report-true-residual 1e-3
+& $exe @io @pd @outer --sweep mgawe --s-output legacy --sweep-points 5 --mgawe-adaptive-true-residual --mgawe-points 3 --mgawe-order 8
+& $exe @io @pd @outer --sweep wcawe --s-output legacy --sweep-points 5 --wcawe-order 12 --report-true-residual 1e-3
 ```
 
-复现历史双通道误差时，在各求解命令加 `--s-output legacy`，将 Direct、MGAWE、WCAWE 输出写到同一个结果根目录，各策略生成自己的子目录。运行以下命令得到复数 S11/S21 的相对误差曲线、逐频点 CSV 和 JSON 汇总。逐点指标为 `|S_ROM - S_Direct| / |S_Direct|`。参考值为零时只报告绝对误差。
-
-```powershell
-node scripts/compare_ios_fastsweeps.mjs --direct --results-root result_paper
-```
-
-见 [MGAWE 与 WCAWE 审查及验证记录](../../changes/2026-11-20-mgawe-wcawe-audit.md)。
+历史版本另见 [MGAWE 与 WCAWE 审查记录](../../changes/2026-11-20-mgawe-wcawe-audit.md) 和[第 4.6 节固定多点对照](../../changes/2026-12-16-sweep46.md)。

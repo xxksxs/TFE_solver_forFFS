@@ -1,9 +1,7 @@
 // ImpedanceBC: surface impedance Z_s boundary placeholder.
 //
-// Status: skeleton. apply() throws so any accidental registration is loud
-// rather than producing silent-zero contributions. declareSparsity() is a
-// no-op for the same reason: nothing will be written to the matrix, so no
-// pattern entries need to be reserved.
+// Direct and affine assembly both reject this placeholder.
+// declareSparsity() reserves no entries.
 //
 // To finish this BC:
 //   1. Have the constructor / a setter capture the surface face IDs that
@@ -15,8 +13,8 @@
 //          (j omega mu_0 / Z_s) * integral_T (n x N_i) . (n x N_j) dS
 //      and matrix.add it. This is purely an LHS contribution; rhs is left
 //      untouched.
-// See docs/optimization/strategy-interfaces/example.md for a full worked
-// example using exactly this BC class.
+// docs/optimization/strategy-interfaces/example.md describes a proposed
+// extension. No impedance boundary is enabled by this placeholder.
 
 #include "bpfem/bc/ImpedanceBC.hpp"
 
@@ -34,6 +32,11 @@ void ImpedanceBC::declareSparsity(SparsePatternBuilder& /*builder*/,
                                   const AssemblyContext& /*ctx*/) const {
     // Intentionally empty: apply() throws, so no matrix entries will ever
     // be written by this BC. Nothing to reserve in the sparsity pattern.
+}
+
+std::vector<AffinePortContribution> ImpedanceBC::affineContributions(
+    const AssemblyContext& /*ctx*/) const {
+    throw std::runtime_error("ImpedanceBC is not implemented yet");
 }
 
 }  // namespace fem::bc

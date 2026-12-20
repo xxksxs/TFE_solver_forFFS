@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
-  compareAgainstDirect, compareModelSettings, publishComparison, readRunReport, readRunSParameters,
+  compareAgainstDirect, compareModelSettings, publishComparison, readRunReport, readRunSParameters, readRunSidecars,
   validateReportedGrid,
 } from "./compare_direct_fastsweeps.mjs";
 
@@ -100,11 +100,6 @@ function parseCsv(text) {
     .map((values) => Object.fromEntries(header.map((key, index) => [key, (values[index] ?? "").trim()])));
 }
 
-// 读取 CSV 并保留列名，后续会对关键字段做显式数值校验。
-function readCsv(filePath) {
-  return parseCsv(fs.readFileSync(filePath, "utf8"));
-}
-
 // 把复数实部和虚部转换为线性幅值。
 function complexMagnitude(real, imag) {
   return Math.hypot(Number(real), Number(imag));
@@ -164,8 +159,7 @@ function writeCsv(filePath, rows) {
 }
 
 // 从 timing.json 中提取总时间、求解阶段时间和峰值内存。
-function readTiming(directory) {
-  const timing = JSON.parse(fs.readFileSync(path.join(directory, "timing.json"), "utf8"));
+function readTiming(timing) {
   const solvePhase = timing.phases?.find((phase) => phase.name === "Frequency-domain solve");
   return {
     totalSeconds: Number(timing.total_elapsed_s),
@@ -184,14 +178,9 @@ function readTiming(directory) {
   };
 }
 
-// 读取算法诊断信息，确保比较中使用实际 ROM 维数和正交性。
-function readDiagnostics(directory) {
-  return JSON.parse(fs.readFileSync(path.join(directory, "diagnostics.json"), "utf8"));
-}
-
 // 读取 WCAWE 递推与正交性诊断的最后一行。
-function readFinalBasisCondition(directory) {
-  const rows = readCsv(path.join(directory, "basis_condition.csv"));
+function readFinalBasisCondition(text) {
+  const rows = parseCsv(text);
   const row = rows.at(-1);
   return {
     order: Number(row.order),
@@ -227,7 +216,8 @@ if (options.direct) {
   process.exit(0);
 }
 
-const hfss = readCsv(hfssPath).map((row) => ({
+const hfssBytes = fs.readFileSync(hfssPath);
+const hfss = parseCsv(hfssBytes.toString("utf8")).map((row) => ({
   freqGHz: Number(row["Freq [GHz]"]),
   s11: Number(row["mag(S(1,1)) []"]),
   s21: Number(row["mag(S(2,1)) []"]),
@@ -252,15 +242,14 @@ for (const run of runs) {
   if (run.rows.some(({freqGHz, s11, s21}) => !Number.isFinite(freqGHz + s11 + s21))) {
     throw new Error(`${run.name}: non-finite frequency or S parameter`);
   }
-  run.timing = readTiming(run.directory);
-  run.diagnostics = readDiagnostics(run.directory);
-  if (run.diagnostics.reduced_solve_succeeded === false) {
-    throw new Error(`${run.directory}: a reduced solve failed`);
-  }
+  const sidecars = readRunSidecars(run.directory, run.report, true);
+  run.sidecarVerification = sidecars.sidecarVerification;
+  run.timing = readTiming(sidecars.timing);
+  run.diagnostics = sidecars.diagnostics;
+  if (run.name === "WCAWE") run.basisCondition = readFinalBasisCondition(sidecars.basis);
 }
 
 const runByName = Object.fromEntries(runs.map((run) => [run.name, run]));
-runByName.WCAWE.basisCondition = readFinalBasisCondition(runByName.WCAWE.directory);
 const referenceRun = runs.find((run) => run.report.inputs) ?? runs[0];
 const inputVerification = Object.fromEntries(runs.map((run) => [
   run.name, compareModelSettings(referenceRun, run),
@@ -393,14 +382,16 @@ const report = {
   frequencyRangeGHz: [hfss[0].freqGHz, hfss.at(-1).freqGHz],
   points: hfss.length,
   reference: "IOStructure_S_parameters.csv",
-  referenceSha256: createHash("sha256").update(fs.readFileSync(hfssPath)).digest("hex"),
+  referenceSha256: createHash("sha256").update(hfssBytes).digest("hex"),
   inputVerification,
   outputVerification: Object.fromEntries(runs.map((run) => [run.name, run.outputVerification])),
+  sidecarVerification: Object.fromEntries(runs.map((run) => [run.name, run.sidecarVerification])),
   solverInputs: referenceRun.report.inputs ?? null,
   solverDirectories: Object.fromEntries(runs.map((run) => [run.name, run.directory])),
   algorithms: summaryRows,
   pairwiseMagnitudeDifferences,
   wcaweConditioning: {
+    basisIncidentChannel: 1,
     order: runByName.WCAWE.basisCondition.order,
     uDiagonalRatio: runByName.WCAWE.basisCondition.uDiagonalRatio,
     orthogonalityError: runByName.WCAWE.basisCondition.orthogonalityError,

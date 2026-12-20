@@ -9,6 +9,12 @@
 
 namespace fem::linalg {
 
+inline void requireFiniteSolveInput(std::complex<double> value, const char* message) {
+    if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
+        throw std::invalid_argument(message);
+    }
+}
+
 inline void validateIterativeInput(
     const SparseMatrix& matrix, const std::vector<std::complex<double>>& rhs,
     int maxIterations, double tolerance) {
@@ -17,9 +23,7 @@ inline void validateIterativeInput(
         throw std::invalid_argument("Invalid iterative solve dimensions or configuration");
     }
     for (const auto& value : rhs) {
-        if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
-            throw std::invalid_argument("Non-finite iterative solve RHS");
-        }
+        requireFiniteSolveInput(value, "Non-finite iterative solve RHS");
     }
 }
 
@@ -75,7 +79,10 @@ inline std::vector<std::complex<double>> checkResidualWithProduct(
     auto product = matrix.multiply(result.field);
     VectorNorm errorNorm;
     VectorNorm rhsNorm;
+    bool finiteField = true;
     for (std::size_t i = 0; i < rhs.size(); ++i) {
+        // An empty column can hide a nonfinite component from A*x.
+        finiteField = finiteField && std::isfinite(result.field[i].real()) && std::isfinite(result.field[i].imag());
         errorNorm.add(product[i] - rhs[i]);
         rhsNorm.add(rhs[i]);
     }
@@ -83,7 +90,7 @@ inline std::vector<std::complex<double>> checkResidualWithProduct(
     const double normB = rhsNorm.value();
     result.absoluteResidual = error;
     result.residual = normB == 0.0 ? error : error / normB;
-    if (!std::isfinite(error) || !std::isfinite(normB) || !std::isfinite(result.residual)) {
+    if (!finiteField || !std::isfinite(error) || !std::isfinite(normB) || !std::isfinite(result.residual)) {
         result.status = SolveStatus::NonFinite;
     } else if (result.residual <= tolerance) {
         result.status = SolveStatus::Converged;

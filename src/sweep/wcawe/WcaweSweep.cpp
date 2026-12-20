@@ -1,7 +1,7 @@
 #include "bpfem/sweep/wcawe/WcaweSweep.hpp"
 #include "bpfem/core/RunProfile.hpp"
 
-#include "WcaweExpansion.hpp"
+#include "../BacksolveWindow.hpp"
 #include "bpfem/fastsweep/GalerkinReducedModel.hpp"
 
 #include <algorithm>
@@ -27,6 +27,12 @@ WcaweSweep::WcaweSweep(const ProjectDefinition& project,
         throw std::invalid_argument("WCAWE true residual reporting tolerance must be finite and positive");
     }
     options_.order = std::max(1, options_.order);
+    // U is stored at the requested stride, even if the recurrence breaks down.
+    // Reject impossible storage before building Taylor coefficients or factors.
+    const auto order = static_cast<std::size_t>(options_.order);
+    if (order > wcaweBuild_.upperTriangularU.max_size() / order) {
+        throw std::overflow_error("WCAWE: requested U matrix exceeds the storage index range");
+    }
     if (!std::isfinite(options_.dropTolerance) || options_.dropTolerance <= 0.0) {
         options_.dropTolerance = 1.0e-12;
     }
@@ -57,6 +63,7 @@ SweepResult WcaweSweep::run(const std::vector<double>& frequencies,
         return runMatrix(frequencies, ctx, expansionHz, solverConfig);
     }
     const auto offlineStarted = std::chrono::steady_clock::now();
+    const detail::BacksolveWindow work(ctx.solver);
     const int dimension = buildOffline(expansionHz, ctx.solver, solverConfig);
     const double offlineBuildSec = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - offlineStarted).count();
@@ -99,10 +106,7 @@ SweepResult WcaweSweep::run(const std::vector<double>& frequencies,
         if (!wcaweBuild_.linearSolves.empty()) {
             diagnostics.wcaweLinearSolves.push_back({1, wcaweBuild_.linearSolves});
         }
-        const auto statistics = wcawe::factorizationStatistics(ctx.solver);
-        diagnostics.factorizedRhsSolveCount = statistics.factorizedRhsSolveCount;
-        diagnostics.factorizedSolveCallCount = statistics.factorizedSolveCallCount;
-        diagnostics.batchRhsMax = statistics.batchRhsMax;
+        work.report(diagnostics);
         if (project_.ports.size() == 2) diagnostics.observeTwoPortPower(output.points);
         else diagnostics.maxPassivityError = fastsweep::maxPassivityError(output.points);
         if (diagnosticAffine_ && diagnosticTaylor_) {

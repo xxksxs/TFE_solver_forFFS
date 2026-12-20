@@ -102,6 +102,7 @@ private:
     mutable std::shared_ptr<const ElementData> elementCache_;
     mutable std::unordered_set<int> constrainedDofsCache_;
     mutable bool constrainedDofsCached_ = false;
+    mutable std::size_t cachedCouplingRevision_ = 0;
 };
 
 }  // namespace fem

@@ -73,7 +73,7 @@ SweepResult AlpsSweep::runMatrix(const std::vector<double>& frequencies, const S
         }
         const double k0 = 2. * pi * f0 / c0;
         const auto a1 = [&](const auto& x) {
-            auto y = affine_.M.multiply(x);
+            auto y = affine_->M.multiply(x);
             for (auto& v : y) v *= 2. * k0 * k0;
             return y;
         };
@@ -91,16 +91,29 @@ SweepResult AlpsSweep::runMatrix(const std::vector<double>& frequencies, const S
     auto q = orthonormalize(std::move(basis));
     Diagnostics summary;
     const auto project = Clock::now();
-    if (!backup.empty()) {
+    const auto projectBasis = [&](Block directions) {
+        romDim_ = retainedColumns_ = static_cast<int>(directions.size());
+        if (ctx.hasOutput()) summary.basisOrthogonalityError = fastsweep::orthogonalityError(directions);
+        if (modal) {
+            modal->build(std::move(directions));
+        } else {
+            const fastsweep::SparsePortVectors ports(*affine_, affine_->K.size());
+            projection_.buildSparse(project_, *affine_, portModeSolver_, std::move(directions), ports,
+                                    fastsweep::GalerkinReducedModel::Projection::Transpose);
+        }
+    };
+    if (backup.empty()) {
+        projectBasis(std::move(q));
+    } else {
         // No fields or diagnostics have been emitted yet. Verify the physical
         // re-projection before committing to the smaller space.
         std::string reject;
-        if (q.size()!=static_cast<std::size_t>(band->report.eigenCount+band->report.background)) {
+        const auto selected = static_cast<std::size_t>(band->report.eigenCount) + band->report.background;
+        if (q.size() != selected) {
             reject="qr_rank_loss_full_prefix";
+            q.clear();
         } else {
-            if (ctx.hasOutput()) summary.basisOrthogonalityError=fastsweep::orthogonalityError(q);
-            romDim_=retainedColumns_=static_cast<int>(q.size());
-            modal->build(std::move(q));
+            projectBasis(std::move(q));
             for (std::size_t i=0;i<frequencies.size();++i) {
                 const auto f=frequencies[i];
                 const auto coords=modal->solveReducedBatch(f);
@@ -109,7 +122,7 @@ SweepResult AlpsSweep::runMatrix(const std::vector<double>& frequencies, const S
                     const auto col=modal->matrixColumn(f,j,coords.at(j));
                     values.insert(values.end(),col.begin(),col.end());
                 }
-                if (!band->checkOnline(i,values)) {
+                if (!band->checkPreflight(i,values)) {
                     reject="online_mismatch_full_prefix";
                     break;
                 }
@@ -120,20 +133,10 @@ SweepResult AlpsSweep::runMatrix(const std::vector<double>& frequencies, const S
             band->rejectCompression(reject);
             pencil_.reason=reject;
             deflatedColumns_=initialDeflations;
-            q=orthonormalize(std::move(backup));
+            // Both rejection paths rebuild directly from the untouched prefix.
+            projectBasis(orthonormalize(std::move(backup)));
         }
         Block{}.swap(backup);
-    }
-    if (!band || !band->report.accepted) {
-        romDim_ = retainedColumns_ = static_cast<int>(q.size());
-        if (ctx.hasOutput()) summary.basisOrthogonalityError = fastsweep::orthogonalityError(q);
-    }
-    if (modal) {
-        if (!band || !band->report.accepted) modal->build(std::move(q));
-    } else {
-        const fastsweep::SparsePortVectors ports(affine_, affine_.K.size());
-        projection_.buildSparse(project_, affine_, portModeSolver_, std::move(q), ports,
-                                fastsweep::GalerkinReducedModel::Projection::Transpose);
     }
     romProjectionSec_ = std::chrono::duration<double>(Clock::now() - project).count();
     alps::snapshot(&ctx.log, "projection_ready");
@@ -145,8 +148,8 @@ SweepResult AlpsSweep::runMatrix(const std::vector<double>& frequencies, const S
         } else {
             projection_.releaseFullOrderStorage();
             // Keep virtual-port indexing, cutoffs and normalization data.
-            affine_.K = SparseMatrix{};
-            affine_.M = SparseMatrix{};
+            affine_->K = SparseMatrix{};
+            affine_->M = SparseMatrix{};
         }
         alps::snapshot(&ctx.log, "full_order_released");
     }
@@ -166,12 +169,11 @@ SweepResult AlpsSweep::runMatrix(const std::vector<double>& frequencies, const S
         // One reduced factorization per frequency. The outer index is incident.
         const auto coordinates = modal ? modal->solveReducedBatch(f) : projection_.solveReducedBatch(f);
         if (coordinates.size() != n) throw std::runtime_error("Incomplete ALPS reduced solution");
-        SParameterMatrixPoint point{f, {}};
-        point.values.reserve(n*n);
+        auto point = SParameterMatrixPoint::zeros(f, n);
         for (std::size_t k = 0; k < n; ++k) {
             const auto& x = coordinates[k];
             const auto column = modal ? modal->matrixColumn(f, k, x) : projection_.matrixColumn(f, k, x);
-            point.values.insert(point.values.end(), column.begin(), column.end());
+            point.setColumn(k, column);
         }
         if (band && !band->checkOnline(out.matrixPoints.size(), point.values))
             throw std::runtime_error("ALPS response changed after preflight");
@@ -193,7 +195,7 @@ SweepResult AlpsSweep::runMatrix(const std::vector<double>& frequencies, const S
             if (tolerance) {
                 auto& col = columns[k];
                 const auto sample = modal ? modal->residual(f, k, x) :
-                    fastsweep::losslessResiduals(project_, portModeSolver_, affine_, f, field, nullptr, k);
+                    fastsweep::losslessResiduals(project_, portModeSolver_, *affine_, f, field, nullptr, k);
                 if (!sample.zeroRhs && sample.trueRelative && std::isfinite(*sample.trueRelative))
                     col.maximumRelativeResidual = std::max(col.maximumRelativeResidual, *sample.trueRelative);
                 col.residualSamples.push_back(sample);

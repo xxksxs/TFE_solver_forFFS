@@ -1,5 +1,7 @@
 #include "Checks.hpp"
+#include "BoundaryChecks.hpp"
 
+#include "bpfem/fastsweep/LinearAlgebra.hpp"
 #include "bpfem/fastsweep/PadeApproximant.hpp"
 #include "bpfem/fastsweep/PolynomialMomentRecurrence.hpp"
 #include "bpfem/fastsweep/PolynomialPortMomentBuilder.hpp"
@@ -8,11 +10,58 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <vector>
 
 namespace fastsweep_tests {
 
+static void testVectorDimensions() {
+    using namespace fem::fastsweep;
+    const std::vector<Complex> x{1., 2.};
+    require(rejects<std::invalid_argument>([&] { bilinear({1.}, x); }), "Truncated bilinear product");
+    require(rejects<std::invalid_argument>([&] { hdot({1.}, x); }), "Truncated Hermitian product");
+    std::vector<Complex> w{1.};
+    require(rejects<std::invalid_argument>([&] { modifiedGramSchmidt(w, {x}); }), "MGS accepted a ragged basis");
+}
+
+static void testVectorBoundaries() {
+    using namespace fem::fastsweep;
+    // Both 3-4-5 norms are representable, but their squared norms are not.
+    for (const double scale : {1.e200, 1.e-200}) {
+        const double length = norm2({Complex(3. * scale, 4. * scale)});
+        require(std::isfinite(length) && std::abs(length / scale - 5.) < 1.e-14,
+                "ROM norm overflowed or underflowed on a representable 3-4-5 vector");
+    }
+}
+
+static void testNonfiniteGram() {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    require(!std::isfinite(fem::fastsweep::orthogonalityError({{nan}})), "A NaN Gram entry cannot mean zero error");
+}
+
+static void testNonfiniteMoments() {
+    using Recurrence = fem::fastsweep::PolynomialMomentRecurrence;
+    const auto broken = [](const std::vector<Complex>&) {
+        return std::vector<Complex>{std::numeric_limits<double>::infinity()};
+    };
+    require(rejects<std::runtime_error>([&] {
+        Recurrence::generatePolynomialMoments({{1.}}, {}, broken);
+    }), "Nonfinite polynomial moment accepted");
+    const auto unchanged = [](const auto& x) { return x; };
+    require(rejects<std::runtime_error>([&] {
+        Recurrence::generatePolynomialMoments({{1.}, {0.}}, {broken}, unchanged);
+    }), "Nonfinite polynomial coefficient applied");
+    const fem::SparseMatrix mass(1);
+    require(rejects<std::runtime_error>([&] {
+        Recurrence::generateFirstOrderMassMoments(mass, {1.}, 1, broken);
+    }), "Nonfinite first-order mass moment accepted");
+}
+
 void testPolynomialMomentRecurrence() {
+    testVectorDimensions();
+    testVectorBoundaries();
+    testNonfiniteGram();
+    testNonfiniteMoments();
     std::vector<std::vector<Complex>> rhs = {
         {Complex(1.0, 0.0)},
         {Complex(0.0, 0.0)},
@@ -79,6 +128,20 @@ void testLosslessP1FiniteDifference() {
 }
 
 void testPadeApproximant() {
+    using fem::fastsweep::PadeApproximant;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    require(rejects<std::runtime_error>([&] { PadeApproximant::build({nan}, 0, 0); }),
+            "Nonfinite constant Padé moment accepted");
+    require(rejects<std::runtime_error>([&] { PadeApproximant::buildBestEffort({1., nan}, 0, 1); }),
+            "Nonfinite moment silently became a lower-order Padé model");
+    const auto regular = PadeApproximant::buildBestEffort({1., 0., 0.}, 1, 1);
+    require(regular.denominatorOrder() == 0 && regular.evaluate(.5) == Complex(1.),
+            "A singular finite moment system should retain the lower-order fallback");
+    const auto huge = PadeApproximant::build({1., 1.e308}, 1, 0);
+    require(rejects<std::runtime_error>([&] { huge.evaluate(2.); }), "Padé returned a nonfinite quotient");
+    require(rejects<std::runtime_error>([] {
+        PadeApproximant::build({1.}, (std::numeric_limits<int>::max)(), 1);
+    }), "Unrepresentable Padé moment count accepted");
     const std::vector<Complex> moments = {
         Complex(1.0, 0.0),
         Complex(2.0, 0.0),

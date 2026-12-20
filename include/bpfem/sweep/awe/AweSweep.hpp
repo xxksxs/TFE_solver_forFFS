@@ -39,7 +39,11 @@ public:
                      const linalg::SolverConfig& solverConfig);
     SParameterPoint evaluate(double frequencyHz) const;
 
-    bool ready() const { return ready_; }
+    bool ready() const {
+        if (!ready_) return false;
+        if (options_.fieldPade) return !fieldPade_.empty();
+        return !inputProjectionPade_.denominator().empty() && !outputProjectionPade_.denominator().empty();
+    }
     double expansionFrequency() const { return expansionFrequencyHz_; }
     int requestedOrder() const { return options_.order; }
     int inputDenominatorOrder() const { return inputProjectionPade_.denominatorOrder(); }

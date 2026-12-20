@@ -87,9 +87,9 @@ std::optional<double> MgaweSweep::assessTrueResiduals(const std::vector<double>&
     for (std::size_t index = 0; index < frequencies.size(); ++index) {
         const double frequency = frequencies[index];
         const bool hasExcitation = expandable[index]
-            || fastsweep::hasLosslessExcitation(project_, portModeSolver_, affine_, frequency);
-        const auto field = hasExcitation ? model_.reconstructField(frequency) : Vector(affine_.K.size());
-        auto sample = fastsweep::losslessResiduals(project_, portModeSolver_, affine_,
+            || fastsweep::hasLosslessExcitation(project_, portModeSolver_, *affine_, frequency);
+        const auto field = hasExcitation ? model_.reconstructField(frequency) : Vector(affine_->K.size());
+        auto sample = fastsweep::losslessResiduals(project_, portModeSolver_, *affine_,
             frequency, field, polynomialAt(frequency));
         if (!sample.zeroRhs) {
             const double relative = sample.trueRelative.value_or(std::numeric_limits<double>::infinity());

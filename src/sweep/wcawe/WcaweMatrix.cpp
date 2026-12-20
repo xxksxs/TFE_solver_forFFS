@@ -82,7 +82,7 @@ SweepResult WcaweSweep::runMatrix(const std::vector<double>& frequencies, const 
     output.lastFrequencyHz = frequencies.back();
     output.matrixPoints.reserve(frequencies.size());
     for (double frequencyHz : frequencies) {
-        output.matrixPoints.push_back({frequencyHz, std::vector<Complex>(portCount * portCount)});
+        output.matrixPoints.push_back(SParameterMatrixPoint::zeros(frequencyHz, portCount));
     }
     using Builder = fastsweep::PolynomialPortMomentBuilder;
     const auto offlineStarted = std::chrono::steady_clock::now();
@@ -146,9 +146,11 @@ SweepResult WcaweSweep::runMatrix(const std::vector<double>& frequencies, const 
                     if (trace) {
                         entry.rhs.assign(a0.size(), {});
                         entry.rhs[affine.portCoupling[first + i].front().first] = drives[first + i];
+                    } else if (first == 0 && i == 0) {
+                        // Only the first batch receives the RHS already assembled with A0.
+                        entry.rhs.swap(firstRhs);
                     } else {
-                        entry.rhs = first + i == 0 ? std::move(firstRhs)
-                            : Builder::buildUnitPortRhs(portModeSolver_, affine, expansionHz, first + i);
+                        entry.rhs = Builder::buildUnitPortRhs(portModeSolver_, affine, expansionHz, first + i);
                     }
                     wcawe::requireExpansionRhs(entry.rhs, expansionHz);
                 }
@@ -211,7 +213,7 @@ SweepResult WcaweSweep::runMatrix(const std::vector<double>& frequencies, const 
                     projections[receive] = fastsweep::bilinear(observationVectors_[receive], coordinates);
                 }
                 const auto column = ctx.extractor.extractMatrixColumnFromProjections(point.frequencyHz, incident, projections);
-                std::copy(column.begin(), column.end(), point.values.begin() + incident * portCount);
+                point.setColumn(incident, column);
                 diagnostics.observeColumnPower(column, portCount);
                 const bool emitField = ctx.onMatrixFieldSolved && ctx.wantsMatrixField
                     && ctx.wantsMatrixField(incident, point.frequencyHz);

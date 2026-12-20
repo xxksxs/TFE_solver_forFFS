@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -35,11 +34,20 @@ struct PortMode {
     double effectiveCutoffWavenumberSquared() const;
     double cutoffFrequencyHz() const;
     double boundaryAdmittanceScale() const;
+
+    // An algebraic mode may be supplied before the operator dimension is
+    // known. Its consumer must then check the indices against that operator.
+    void validateSparseTrace(std::optional<std::size_t> dimension = std::nullopt) const;
 };
 
+// Diagnostic proximity to a modal branch point, in vacuum k0^2 units.
+// This is independent of the propagation test and of the VF derivative guard.
+bool nearModeCutoff(double frequencyHz, double effectiveCutoffSquared);
+
 // Multi-mode port description used by the transfinite-element (TFE) path.
-// Carries one PortMode per analytic transverse mode; the FEM assembler treats
-// each entry as an independent rank-1 port operator. The single-mode path
+// Carries one PortMode per retained transverse field. The outer-product
+// assembler adds a term per mode. The explicit TFE path replaces trace DOFs.
+// The single-mode path
 // (NPM, APM) still uses the plain PortMode contract above.
 struct MultiPortMode {
     int faceId = -1;
@@ -95,17 +103,20 @@ public:
     // Returns nullptr when no multi-mode entry has been registered for faceId.
     const MultiPortMode* multiMode(int faceId) const;
 
+    // Explicit trace replacement can change both matrix sparsity and which
+    // lumped excitations survive the PEC constraints. Serialize setup as before.
+    std::size_t couplingRevision() const noexcept { return couplingRevision_; }
+
 private:
     const Mesh& mesh_;
     const EdgeTopology& topology_;
-    std::unordered_map<std::uint64_t, std::pair<int, int>> edgeDofsByNodePair_;
     mutable std::map<int, PortMode> cache_;
     mutable std::map<int, MultiPortMode> multiCache_;
     mutable std::map<int, std::pair<double, double>> uniformMaterials_;
+    mutable std::size_t couplingRevision_ = 0;
 
     void applyUniformMaterial(int faceId, PortMode& mode) const;
     PortMode computeMode(int faceId) const;
-    std::pair<int, int> edgeDofsForNodes(int aNode, int bNode) const;
     static std::uint64_t edgeKey(int aNode, int bNode);
 };
 

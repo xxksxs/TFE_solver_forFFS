@@ -1,5 +1,7 @@
 # BP-FEM 通用 N 端口 S 矩阵实施计划
 
+> 这是当时的设计与验证记录。源码链接指向拆分后的对应实现，历史任务状态和数值按原记录保留。当前能力见[扫频算法与验证](../../algorithms/README.md)。
+
 2026-11-25 · 首批实施与验收见[变更记录](../../changes/2026-11-25-n-port-s-matrix.md)
 
 在现有无损快扫适用域内，让 WCAWE 和 MGAWE 对任意数量的单模传播波端口输出完整复数 S 矩阵。复用端口定义、装配、求解后端和发布接口。两种策略分别管理自己的构基、投影、在线求解与诊断。IOStructure 的四端口只用于验收。
@@ -18,16 +20,16 @@
 
 - [ ] 用现有矩形波导和小型合成系统补测试。对每个入射，断言 $A_0$ 数值与稀疏结构一致，$b_{j,0}$、高阶 Taylor RHS 与真实残差对应同一个 $j$。用 $S_{12}\ne S_{21}$ 的合成输出捕获行列转置，用乱序、非连续端口 ID 验证映射。
 - [ ] 在 `Types.hpp`、`ISweepStrategy.hpp` 定义运行级通道表、显式入射描述和逐频复数矩阵。由 `AEDTParser`、`PortFaceResolver` 和 `Application` 在按面解析后验证通道。矩阵求解使用独立的入射描述，字段后处理仍可使用 AEDT 的源组合。
-- [ ] 让 `WavePortBC`、`FEMAssembler`、`PolynomialPortMomentBuilder`、`GalerkinReducedModel` 和 `ResultExtractor` 在边界、Taylor 系数、真实残差和提取路径中贯通同一入射描述。先用已有第 1 列取出所有接收端口。加接收端口的观测与写出时，全阶求解计数应相同。 [现有激励校验](../../../src/post/ResultExtractor.cpp#L14) · [端口边界](../../../src/bc/WavePortBC.cpp#L35) · [Taylor 激励](../../../src/fastsweep/PolynomialPortMomentBuilder.cpp#L180) · [真实算子系数](../../../src/fastsweep/GalerkinReducedModel.cpp#L37)
-- [ ] 用 `DirectSweep` 接通小算例和少量指定频点的全矩阵核对。同一频点装配一次，因式分解后端做一次分解和 $N$ 个 RHS，逐列核对解析解或独立标量解。增加一端口反射和两端口反向入射用例。 [Direct 入口](../../../src/sweep/DirectSweep.cpp#L48)
+- [ ] 让 `WavePortBC`、`FEMAssembler`、`PolynomialPortMomentBuilder`、`GalerkinReducedModel` 和 `ResultExtractor` 在边界、Taylor 系数、真实残差和提取路径中贯通同一入射描述。先用已有第 1 列取出所有接收端口。加接收端口的观测与写出时，全阶求解计数应相同。 [现有激励校验](../../../src/post/ResultExtractor.cpp) · [端口边界](../../../src/bc/WavePortBC.cpp) · [Taylor 激励](../../../src/fastsweep/PolynomialPortMomentBuilder.cpp) · [真实算子系数](../../../src/fastsweep/GalerkinReducedModel.cpp)
+- [ ] 用 `DirectSweep` 接通小算例和少量指定频点的全矩阵核对。同一频点装配一次，因式分解后端做一次分解和 $N$ 个 RHS，逐列核对解析解或独立标量解。增加一端口反射和两端口反向入射用例。 [Direct 入口](../../../src/sweep/direct/DirectSweep.cpp)
 
 ### 2. WCAWE 和 MGAWE 独立接入
 
 公共接口稳定后，两项可并行。共用文件交由公共接口负责人合并。
 
-- [ ] **WCAWE。** 在 `WcaweSweep` 中以首末采样频率的算术平均值为展开点，同一 `FactorizedSolveSession` 逐列执行现有标量校正递推。每列保有独立基、上三角校正与实际维数，完成全带求值和诊断后释放全阶基。用计数后端证明一次分解和 $Nq$ 个全阶 RHS，并逐列核对独立标量结果。四端口 Q12、Q16 满阶分别为 48、64 个 RHS，计数用例关闭独立矩检查。块 WCAWE 的联合块正交、秩亏处理和矩匹配属于单独的算法工作。 [当前会话](../../../src/sweep/WcaweSweep.cpp#L240) · [端口投影](../../../src/sweep/WcaweSweep.cpp#L343)
-- [ ] **固定 MGAWE。** 在 `MgaweSweep` 中外层遍历展开点、内层遍历入射列。每个展开点只保有一组当前数值因子，各列独立累积全局基并执行原投影。保留论文模式的转置及在线多项式选择规则。默认 3 点 × 12 阶按每列计算，四端口满阶预期为 3 次数值分解、144 个全阶 RHS。逐列核对 `local_orders=[12,12,12]`，实际 ROM 维数允许相关列剔除。显式点及不同局部阶数分别覆盖。 [当前构基](../../../src/sweep/MgaweSweep.cpp#L340) · [分解会话](../../../include/bpfem/linalg/FactorizedSolveSession.hpp#L17)
-- [ ] **自适应 MGAWE。** 每列保有自己的选点、Taylor 或真实残差、点数预算和停止原因。每轮把待处理频率相同的列分到同一次分解。同频跨轮再次出现时按实际分解计数。测试共用起点、列间分叉和预算耗尽，核对每个选定点完成设定阶数。开启真实残差报告时，仍发布全部可计算的列并报告超差。 [论文自适应](../../../src/sweep/MgaweSweep.cpp#L387) · [工程真残差选点](../../../src/sweep/MgaweSweep.cpp#L429)
+- [ ] **WCAWE。** 在 `WcaweSweep` 中以首末采样频率的算术平均值为展开点，同一 `FactorizedSolveSession` 逐列执行现有标量校正递推。每列保有独立基、上三角校正与实际维数，完成全带求值和诊断后释放全阶基。用计数后端证明一次分解和 $Nq$ 个全阶 RHS，并逐列核对独立标量结果。四端口 Q12、Q16 满阶分别为 48、64 个 RHS，计数用例关闭独立矩检查。块 WCAWE 的联合块正交、秩亏处理和矩匹配属于单独的算法工作。 [当前会话](../../../src/sweep/wcawe/WcaweMatrix.cpp) · [端口投影](../../../src/sweep/wcawe/WcaweProjection.cpp)
+- [ ] **固定 MGAWE。** 在 `MgaweSweep` 中外层遍历展开点、内层遍历入射列。每个展开点只保有一组当前数值因子，各列独立累积全局基并执行原投影。保留论文模式的转置及在线多项式选择规则。默认 3 点 × 12 阶按每列计算，四端口满阶预期为 3 次数值分解、144 个全阶 RHS。逐列核对 `local_orders=[12,12,12]`，实际 ROM 维数允许相关列剔除。显式点及不同局部阶数分别覆盖。 [当前构基](../../../src/sweep/mgawe/MgaweMatrix.cpp) · [分解会话](../../../include/bpfem/linalg/FactorizedSolveSession.hpp)
+- [ ] **自适应 MGAWE。** 每列保有自己的选点、Taylor 或真实残差、点数预算和停止原因。每轮把待处理频率相同的列分到同一次分解。同频跨轮再次出现时按实际分解计数。测试共用起点、列间分叉和预算耗尽，核对每个选定点完成设定阶数。开启真实残差报告时，仍发布全部可计算的列并报告超差。 [论文自适应](../../../src/sweep/mgawe/MgaweAdaptive.cpp) · [工程真残差选点](../../../src/sweep/mgawe/MgaweAdaptive.cpp)
 - [ ] 记录峰值内存。固定 MGAWE 同时累计各列基，单基存储约为 $16 n_{\mathrm{DOF}}\sum_j r_j$ 字节（双精度复数）。优先移交已完成的基并复用临时缓冲。若大模型需限制内存，可按入射列分批，事先记录批大小、预期额外分解和实际计数。
 
 ### 3. 输出、比较与其他策略

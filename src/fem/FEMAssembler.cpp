@@ -9,6 +9,17 @@
 #include <utility>
 
 namespace fem {
+namespace {
+
+// Modal substitution and analytic frequency derivatives cannot silently omit
+// unrelated boundary terms or additional, non-signal termination modes.
+bool signalWavePortsOnly(const std::vector<std::shared_ptr<bc::IBoundaryCondition>>& boundaries) {
+    if (boundaries.size() != 1) return false;
+    const auto* wave = dynamic_cast<const bc::WavePortBC*>(boundaries.front().get());
+    return wave && !wave->hasTerminationModes();
+}
+
+}  // namespace
 
 FEMAssembler::FEMAssembler(const Mesh& mesh, const ProjectDefinition& project, const EdgeTopology& topology, const PortModeSolver& portModeSolver)
     : mesh_(mesh), project_(project), topology_(topology), portModeSolver_(portModeSolver) {}
@@ -23,7 +34,9 @@ std::shared_ptr<const ElementData> FEMAssembler::elementData() const {
 
 void FEMAssembler::setBoundaryConditions(std::vector<std::shared_ptr<bc::IBoundaryCondition>> bcs) {
     bcs_ = std::move(bcs);
-    // Sparsity pattern depends on the BC set, so invalidate the cached one.
+    // A new set can introduce a port drive after the PEC mask was cached.
+    // Recheck that each nonzero drive survives elimination on the next use.
+    constrainedDofsCached_ = false;
     sparsityPattern_.reset();
     sparsityPatternConstrainedDofs_.clear();
 }
@@ -128,8 +141,7 @@ ElementAssemblyView FEMAssembler::takeModalElements() const {
 
 std::shared_ptr<const ElementData> FEMAssembler::validatedModalElements() const {
     // Never silently discard other registered BCs or additional termination modes.
-    const auto* wave = bcs_.size() == 1 ? dynamic_cast<const bc::WavePortBC*>(bcs_.front().get()) : nullptr;
-    if (!wave || wave->hasTerminationModes()) {
+    if (!signalWavePortsOnly(bcs_)) {
         throw std::invalid_argument("Modal TFE requires only signal wave ports and PEC boundaries");
     }
     for (const auto& port : project_.ports) {
@@ -145,8 +157,7 @@ std::shared_ptr<const ElementData> FEMAssembler::validatedModalElements() const 
 
 void FEMAssembler::validateWavePortFrequencyDerivative() const {
     const auto elements = elementData();
-    const auto* wave = bcs_.size() == 1 ? dynamic_cast<const bc::WavePortBC*>(bcs_.front().get()) : nullptr;
-    if (!elements->lossless() || !wave || wave->hasTerminationModes()) {
+    if (!elements->lossless() || !signalWavePortsOnly(bcs_)) {
         throw std::invalid_argument("S-matrix frequency derivatives require lossless volume and only signal wave-port operators");
     }
 }
@@ -155,7 +166,7 @@ void FEMAssembler::validateWavePortFrequencyDerivative() const {
 // contribution to the matrix and RHS. With the empty default registration
 // nothing happens; FEMAssembler is therefore neutral with respect to
 // boundary types and any new BC (waveports, ABC, SIBC, ...) is added in
-// ModelBuilder via setBoundaryConditions().
+// PortSetup via setBoundaryConditions().
 //
 // The PEC zero-Dirichlet projection runs *after* this method returns
 // (assemble() calls SparseMatrix::imposeZeroDirichlet); BCs must skip

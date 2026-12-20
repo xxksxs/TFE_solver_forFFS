@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -19,6 +20,23 @@ using Complex = std::complex<double>;
 
 bool finite(Complex value) {
     return std::isfinite(value.real()) && std::isfinite(value.imag());
+}
+
+// Poles are public. Check the conjugate-pair layout before using two-column
+// real blocks, including when the caller changed a previously fitted model.
+bool validModelLayout(const VectorFitModel& model) {
+    const auto channels = model.directTerms().size();
+    const auto residues = model.residues().size();
+    if (!channels || residues % channels != 0 || residues / channels != model.poles.size()) return false;
+    for (std::size_t k = 0; k < model.poles.size(); ++k) {
+        const auto pole = model.poles[k];
+        if (!finite(pole) || pole.real() >= 0.0) return false;
+        if (pole.imag() != 0.0) {
+            if (k + 1 >= model.poles.size() || model.poles[k + 1] != std::conj(pole)) return false;
+            ++k;
+        }
+    }
+    return true;
 }
 
 #ifdef BPFEM_USE_MKL
@@ -38,7 +56,14 @@ struct RealMatrix {
     std::vector<double> values;
 
     RealMatrix(lapack_int rows_, lapack_int columns_)
-        : rows(rows_), columns(columns_), values(static_cast<std::size_t>(rows) * columns) {}
+        : rows(rows_), columns(columns_) {
+        // ILP64 permits dimensions whose product does not fit in the host vector.
+        if (rows < 0 || columns < 0 ||
+            (columns != 0 && static_cast<std::size_t>(rows) > values.max_size() / static_cast<std::size_t>(columns))) {
+            throw std::length_error("Vector fitting dense matrix exceeds the addressable range");
+        }
+        values.resize(static_cast<std::size_t>(rows) * static_cast<std::size_t>(columns));
+    }
 
     double& operator()(lapack_int row, lapack_int column) {
         return values[static_cast<std::size_t>(column) * rows + row];
@@ -60,8 +85,12 @@ void checkLapack(lapack_int status, const char* operation) {
 RealMatrix leastSquares(RealMatrix matrix, RealMatrix rhs, VectorFitRank& numericalRank) {
     std::vector<double> scales(static_cast<std::size_t>(matrix.columns));
     for (lapack_int column = 0; column < matrix.columns; ++column) {
-        const double norm = LAPACKE_dlange(LAPACK_COL_MAJOR, 'M', matrix.rows, 1,
-                                          &matrix(0, column), matrix.rows);
+        double norm = 0.0;
+        for (lapack_int row = 0; row < matrix.rows; ++row) {
+            const double magnitude = std::abs(matrix(row, column));
+            if (!std::isfinite(magnitude)) throw std::runtime_error("Vector fitting nonfinite least-squares system");
+            norm = std::max(norm, magnitude);
+        }
         const double scale = norm == 0.0 ? 1.0 : norm;
         scales[static_cast<std::size_t>(column)] = scale;
         for (lapack_int row = 0; row < matrix.rows; ++row) matrix(row, column) /= scale;
@@ -100,11 +129,14 @@ std::vector<Complex> startPoles(int count, double low, double high) {
 
 // Each conjugate pair uses two real unknowns, Re(r) and Im(r). Every column
 // therefore represents a real-rational basis function over the entire s plane.
-std::vector<Complex> basisAt(Complex s, const std::vector<Complex>& poles, double derivativeScale = 0.0) {
+// For s=j f/f_s, L d/df[1/(s-p)] = -j(L/f_s)/(s-p)^2. Only a value
+// observation has a nonzero direct term. Never use the weight as a row tag.
+std::vector<Complex> basisAt(Complex s, const std::vector<Complex>& poles,
+                             std::optional<double> derivativeScale) {
     std::vector<Complex> basis(poles.size() + 1);
     const auto term = [s, derivativeScale](Complex pole) {
         const auto inverse = 1.0 / (s - pole);
-        return derivativeScale == 0.0 ? inverse : Complex(0.0, -derivativeScale) * inverse * inverse;
+        return derivativeScale ? Complex(0.0, -*derivativeScale) * inverse * inverse : inverse;
     };
     for (std::size_t k = 0; k < poles.size(); ++k) {
         const Complex positive = term(poles[k]);
@@ -117,24 +149,142 @@ std::vector<Complex> basisAt(Complex s, const std::vector<Complex>& poles, doubl
             ++k;
         }
     }
-    if (derivativeScale == 0.0) basis.back() = 1.0;
+    if (!derivativeScale) basis.back() = 1.0;
     return basis;
 }
 
-RealMatrix numeratorBasis(const std::vector<double>& frequencies,
-                          const std::vector<Complex>& poles,
-                          const std::vector<std::size_t>& derivativeSamples, double derivativeScale) {
-    RealMatrix basis(lapackSize(2 * (frequencies.size() + derivativeSamples.size())), lapackSize(poles.size() + 1));
-    const auto writeRow = [&](std::size_t i, double f, double scale) {
+// Each complex observation occupies two real rows. Values come first and
+// the optional derivatives follow in sample order. The numerator QR, the
+// product rule in the denominator and the fixed-pole solve share this layout.
+struct ObservationGrid {
+    std::vector<double> frequencies;  // f / max(f), in input order
+    std::vector<std::size_t> derivativeSamples;
+    double frequencyScaleHz = 0.;
+    double derivativeScale = 0.;
+    double minimum = 0.;
+    bool nonzeroDerivative = false;
+
+    lapack_int valueRows() const { return lapackSize(2 * frequencies.size()); }
+    lapack_int rows() const { return lapackSize(2 * (frequencies.size() + derivativeSamples.size())); }
+};
+
+ObservationGrid prepareGrid(const std::vector<SParameterMatrixPoint>& samples,
+                            const std::vector<std::vector<Complex>>& dSdfPerHz,
+                            double derivativeLengthHz) {
+    ObservationGrid grid;
+    const auto channels = samples.front().values.size();
+    auto& derivativeSamples = grid.derivativeSamples;
+    if (!dSdfPerHz.empty()) {
+        if (dSdfPerHz.size() != samples.size() || !std::isfinite(derivativeLengthHz) || derivativeLengthHz <= 0.0) {
+            throw std::invalid_argument("VF derivative observations require one entry per sample and a positive finite length");
+        }
+        for (std::size_t i = 0; i < dSdfPerHz.size(); ++i) {
+            const auto& slope = dSdfPerHz[i];
+            if (slope.empty()) continue;
+            if (slope.size() != channels || !std::all_of(slope.begin(), slope.end(), [&](Complex value) {
+                    return finite(value * derivativeLengthHz);
+                })) {
+                throw std::invalid_argument("VF derivative matrix must match the S matrix and have finite scaled entries");
+            }
+            derivativeSamples.push_back(i);
+            grid.nonzeroDerivative = grid.nonzeroDerivative || std::any_of(slope.begin(), slope.end(), [](Complex value) {
+                return value != Complex{};
+            });
+        }
+    }
+
+    auto& frequencies = grid.frequencies;
+    frequencies.reserve(samples.size());
+    for (const auto& sample : samples) {
+        if (sample.values.size() != channels) throw std::invalid_argument("Vector fitting sample matrix size mismatch");
+        if (!(sample.frequencyHz > 0.0) || !std::isfinite(sample.frequencyHz)
+            || !std::all_of(sample.values.begin(), sample.values.end(), finite)) {
+            throw std::invalid_argument("Vector fitting samples require positive finite frequencies and finite S values");
+        }
+        frequencies.push_back(sample.frequencyHz);
+    }
+
+    grid.frequencyScaleHz = *std::max_element(frequencies.begin(), frequencies.end());
+    const double derivativeScale = derivativeSamples.empty() ? 0.0 : derivativeLengthHz / grid.frequencyScaleHz;
+    if (!derivativeSamples.empty() && (!(derivativeScale > 0.0) || !std::isfinite(derivativeScale))) {
+        throw std::invalid_argument("VF normalized derivative weight must be positive and finite");
+    }
+    for (double& frequency : frequencies) frequency /= grid.frequencyScaleHz;
+    // Keep the sample order for the QR and derivative rows. Sorted sweeps need no scratch copy.
+    std::vector<double> sorted;
+    if (!std::is_sorted(frequencies.begin(), frequencies.end())) {
+        sorted = frequencies;
+        std::sort(sorted.begin(), sorted.end());
+    }
+    const auto& ordered = sorted.empty() ? frequencies : sorted;
+    if (std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end()) {
+        throw std::invalid_argument("Duplicate vector fitting sample frequencies");
+    }
+    if (ordered.front() == 0.0) {
+        throw std::invalid_argument("Vector fitting frequency scale is outside the representable range");
+    }
+    grid.derivativeScale = derivativeScale;
+    grid.minimum = ordered.front();
+    return grid;
+}
+
+std::pair<RealMatrix, std::vector<double>> scaledResponse(
+    const ObservationGrid& grid, const std::vector<SParameterMatrixPoint>& samples,
+    const std::vector<std::vector<Complex>>& dSdfPerHz, double derivativeLengthHz) {
+    // Give weak channels a voice in the relocation without upweighting
+    // numerical noise or dividing by the value at an individual notch.
+    const auto channels = samples.front().values.size();
+    const auto& derivativeSamples = grid.derivativeSamples;
+    const auto valueRows = grid.valueRows();
+    RealMatrix response(grid.rows(), lapackSize(channels));
+    std::vector<double> channelScales(channels);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+            const Complex value = samples[i].values[channel];
+            response(lapackSize(2 * i), lapackSize(channel)) = value.real();
+            response(lapackSize(2 * i + 1), lapackSize(channel)) = value.imag();
+            channelScales[channel] = std::max({channelScales[channel], std::abs(value.real()), std::abs(value.imag())});
+        }
+    }
+    for (std::size_t i = 0; i < derivativeSamples.size(); ++i) {
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+            const auto value = derivativeLengthHz * dSdfPerHz[derivativeSamples[i]][channel];
+            const auto row = valueRows + lapackSize(2 * i);
+            response(row, lapackSize(channel)) = value.real();
+            response(row + 1, lapackSize(channel)) = value.imag();
+        }
+    }
+    const double floor = std::max(1e-3 * *std::max_element(channelScales.begin(), channelScales.end()),
+                                  std::numeric_limits<double>::min());
+    for (lapack_int channel = 0; channel < response.columns; ++channel) {
+        auto& scale = channelScales[static_cast<std::size_t>(channel)];
+        scale = std::max(scale, floor);
+        for (lapack_int row = 0; row < response.rows; ++row) {
+            response(row, channel) /= scale;
+            if (!std::isfinite(response(row, channel))) {
+                throw std::runtime_error("Vector fitting produced a nonfinite normalized response");
+            }
+        }
+    }
+    return {std::move(response), std::move(channelScales)};
+}
+
+RealMatrix numeratorBasis(const ObservationGrid& grid, const std::vector<Complex>& poles) {
+    const auto& frequencies = grid.frequencies;
+    const auto& derivativeSamples = grid.derivativeSamples;
+    RealMatrix basis(grid.rows(), lapackSize(poles.size() + 1));
+    const auto writeRow = [&](std::size_t i, double f, std::optional<double> scale) {
         const auto sampleBasis = basisAt(Complex(0.0, f), poles, scale);
         for (lapack_int k = 0; k < basis.columns; ++k) {
-            basis(lapackSize(2 * i), k) = sampleBasis[static_cast<std::size_t>(k)].real();
-            basis(lapackSize(2 * i + 1), k) = sampleBasis[static_cast<std::size_t>(k)].imag();
+            const auto term = sampleBasis[static_cast<std::size_t>(k)];
+            if (!finite(term)) throw std::runtime_error("Vector fitting produced a nonfinite basis");
+            basis(lapackSize(2 * i), k) = term.real();
+            basis(lapackSize(2 * i + 1), k) = term.imag();
         }
     };
-    for (std::size_t i = 0; i < frequencies.size(); ++i) writeRow(i, frequencies[i], 0.0);
+    for (std::size_t i = 0; i < frequencies.size(); ++i) writeRow(i, frequencies[i], std::nullopt);
     for (std::size_t i = 0; i < derivativeSamples.size(); ++i) {
-        writeRow(frequencies.size() + i, frequencies[derivativeSamples[i]], derivativeScale);
+        writeRow(frequencies.size() + i, frequencies[derivativeSamples[i]], grid.derivativeScale);
     }
     return basis;
 }
@@ -142,15 +292,26 @@ RealMatrix numeratorBasis(const std::vector<double>& frequencies,
 // Deschrijver et al. (2008), §III-A: eliminate each channel numerator by QR.
 // The numerator design is identical for all channels, so compute its QR once.
 RealMatrix reducedDenominatorSystem(const RealMatrix& basis, const RealMatrix& samples,
-                                    const std::vector<std::size_t>& derivativeSamples, lapack_int valueRows) {
+                                    const ObservationGrid& grid) {
+    const auto& derivativeSamples = grid.derivativeSamples;
+    const auto valueRows = grid.valueRows();
     RealMatrix qr = basis;
     std::vector<double> tau(static_cast<std::size_t>(basis.columns));
     checkLapack(LAPACKE_dgeqrf(LAPACK_COL_MAJOR, qr.rows, qr.columns, qr.values.data(),
                               qr.rows, tau.data()), "numerator QR");
+    for (lapack_int k = 0; k < qr.columns; ++k) {
+        if (!std::isfinite(qr(k, k)) || !std::isfinite(tau[static_cast<std::size_t>(k)])) {
+            throw std::runtime_error("Vector fitting nonfinite QR factor");
+        }
+    }
 
     const lapack_int reducedRows = basis.rows - basis.columns;
-    RealMatrix system(lapackSize(static_cast<std::size_t>(reducedRows) * samples.columns + 1),
-                      basis.columns);
+    const auto blocks = static_cast<std::size_t>(samples.columns);
+    if (reducedRows < 0 || blocks == 0 ||
+        static_cast<std::size_t>(reducedRows) > (std::numeric_limits<std::size_t>::max() - 1) / blocks) {
+        throw std::length_error("Vector fitting denominator row count exceeds the index range");
+    }
+    RealMatrix system(lapackSize(static_cast<std::size_t>(reducedRows) * blocks + 1), basis.columns);
     RealMatrix channelBlock(basis.rows, basis.columns);
     for (lapack_int channel = 0; channel < samples.columns; ++channel) {
         for (lapack_int k = 0; k < basis.columns; ++k) {
@@ -158,6 +319,7 @@ RealMatrix reducedDenominatorSystem(const RealMatrix& basis, const RealMatrix& s
                 const Complex response(samples(row, channel), samples(row + 1, channel));
                 const Complex phi(basis(row, k), basis(row + 1, k));
                 const Complex value = response * phi;
+                if (!finite(value)) throw std::runtime_error("Vector fitting nonfinite channel product");
                 channelBlock(row, k) = value.real();
                 channelBlock(row + 1, k) = value.imag();
             }
@@ -169,6 +331,7 @@ RealMatrix reducedDenominatorSystem(const RealMatrix& basis, const RealMatrix& s
                 const Complex phi(basis(valueRow, k), basis(valueRow + 1, k));
                 const Complex dPhi(basis(slopeRow, k), basis(slopeRow + 1, k));
                 const Complex value = response * dPhi + slope * phi;
+                if (!finite(value)) throw std::runtime_error("Vector fitting nonfinite derivative channel product");
                 channelBlock(slopeRow, k) = value.real();
                 channelBlock(slopeRow + 1, k) = value.imag();
             }
@@ -187,9 +350,9 @@ RealMatrix reducedDenominatorSystem(const RealMatrix& basis, const RealMatrix& s
 }
 
 RealMatrix denominatorCoefficients(const RealMatrix& basis, const RealMatrix& samples,
-                                   VectorFitRank& numericalRank,
-                                   const std::vector<std::size_t>& derivativeSamples, lapack_int valueRows) {
-    auto system = reducedDenominatorSystem(basis, samples, derivativeSamples, valueRows);
+                                   VectorFitRank& numericalRank, const ObservationGrid& grid) {
+    const auto valueRows = grid.valueRows();
+    auto system = reducedDenominatorSystem(basis, samples, grid);
     const lapack_int last = system.rows - 1;
     const lapack_int poles = system.columns - 1;
 
@@ -197,12 +360,15 @@ RealMatrix denominatorCoefficients(const RealMatrix& basis, const RealMatrix& sa
     // at the samples is one. The last coefficient d of sigma is free.
     const double weight = LAPACKE_dlange(LAPACK_COL_MAJOR, 'F', samples.rows, samples.columns,
                                          samples.values.data(), samples.rows);
+    if (!std::isfinite(weight)) throw std::runtime_error("Vector fitting nonfinite normalization weight");
     RealMatrix rhs(system.rows, 1);
     rhs(last, 0) = weight;
+    // Real and imaginary rows come in pairs. Slope rows do not enter this mean.
+    const double sampleCount = 0.5 * static_cast<double>(valueRows);
     for (lapack_int k = 0; k < basis.columns; ++k) {
         double sum = 0.0;
         for (lapack_int row = 0; row < valueRows; row += 2) sum += basis(row, k);
-        system(last, k) = weight * (sum / (valueRows / 2));
+        system(last, k) = weight * (sum / sampleCount);
     }
     auto coefficients = leastSquares(system, std::move(rhs), numericalRank);
     if (std::abs(coefficients(poles, 0)) >= 1.0e-8) return coefficients;
@@ -238,6 +404,9 @@ std::vector<Complex> relocatePoles(const std::vector<Complex>& poles,
         // Zeros of sigma are eig(A - b*c^T/d), using real 2x2 pole blocks.
         for (lapack_int j = 0; j < count; ++j) {
             eigenproblem(k, j) -= (isPair ? 2.0 : 1.0) * coefficients(j, 0) / direct;
+            if (!std::isfinite(eigenproblem(k, j))) {
+                throw std::runtime_error("Vector fitting nonfinite pole relocation matrix");
+            }
         }
         if (isPair) ++k;
     }
@@ -291,12 +460,19 @@ std::optional<VfObservationGains> estimateVfObservationGains(
     return std::nullopt;
 #else
     const auto scale = model.frequencyScaleHz();
-    if (!model.hasFullNumericalRank() || !(scale > 0.0) || !(derivativeLengthHz > 0.0)
+    if (!model.hasFullNumericalRank() || !validModelLayout(model) || !(scale > 0.0)
         || trainingHz.empty() || scoringHz.empty()) return std::nullopt;
+    const double derivativeScale = derivativeLengthHz / scale;
+    if (!(derivativeScale > 0.0) || !std::isfinite(derivativeScale)) return std::nullopt;
+    const auto validFrequency = [scale](double f) { return std::isfinite(f / scale); };
+    if (!validFrequency(slopeHz) || !validFrequency(newHz)
+        || !std::all_of(trainingHz.begin(), trainingHz.end(), validFrequency)
+        || !std::all_of(slopesHz.begin(), slopesHz.end(), validFrequency)
+        || !std::all_of(scoringHz.begin(), scoringHz.end(), validFrequency)) return std::nullopt;
     const auto columns = lapackSize(model.poles.size() + 1);
     RealMatrix gram(columns, columns);
     const auto row = [&](double f, bool slope) {
-        return basisAt({0.0, f / scale}, model.poles, slope ? derivativeLengthHz / scale : 0.0);
+        return basisAt({0.0, f / scale}, model.poles, slope ? std::optional<double>(derivativeScale) : std::nullopt);
     };
     const auto add = [&](const auto& basis) {
         for (lapack_int j = 0; j < columns; ++j) {
@@ -314,10 +490,13 @@ std::optional<VfObservationGains> estimateVfObservationGains(
     }
     double trace = 0.0;
     for (lapack_int j = 0; j < columns; ++j) {
-        for (lapack_int i = j; i < columns; ++i) gram(i, j) /= columnScales[i] * columnScales[j];
+        for (lapack_int i = j; i < columns; ++i) {
+            gram(i, j) /= columnScales[i] * columnScales[j];
+            if (!std::isfinite(gram(i, j))) return std::nullopt;
+        }
         trace += gram(j, j);
     }
-    const double ridge = 1e-8 * std::max(1.0, trace / columns);
+    const double ridge = 1e-8 * std::max(1.0, trace / static_cast<double>(columns));
     for (lapack_int i = 0; i < columns; ++i) gram(i, i) += ridge;
     if (LAPACKE_dpotrf(LAPACK_COL_MAJOR, 'L', columns, gram.values.data(), columns) != 0) return std::nullopt;
 
@@ -326,6 +505,7 @@ std::optional<VfObservationGains> estimateVfObservationGains(
         for (lapack_int i = 0; i < columns; ++i) {
             h(i, 0) = basis[i].real() / columnScales[i];
             h(i, 1) = basis[i].imag() / columnScales[i];
+            if (!std::isfinite(h(i, 0)) || !std::isfinite(h(i, 1))) return std::nullopt;
         }
         RealMatrix z = h;
         if (LAPACKE_dpotrs(LAPACK_COL_MAJOR, 'L', columns, 2, gram.values.data(), columns,
@@ -340,7 +520,7 @@ std::optional<VfObservationGains> estimateVfObservationGains(
         const double q00 = std::sqrt(k00);
         const double q01 = k01 / q00;
         const double q11 = std::sqrt(k11 - q01 * q01);
-        if (!(q00 > 0.0 && q11 > 0.0)) return std::nullopt;
+        if (!(q00 > 0.0 && q11 > 0.0) || !std::isfinite(q00) || !std::isfinite(q11)) return std::nullopt;
         double total = 0.0;
         for (double f : scoringHz) {
             const auto output = row(f, false);
@@ -384,8 +564,8 @@ bool VectorFitModel::hasFullNumericalRank() const {
 }
 
 std::vector<Complex> VectorFitModel::evaluate(double frequencyHz) const {
-    if (direct_.empty() || residues_.size() != direct_.size() * poles.size()) {
-        throw std::logic_error("Vector fitting model is incomplete");
+    if (!validModelLayout(*this)) {
+        throw std::logic_error("Vector fitting model is incomplete or has invalid poles");
     }
     const Complex s(0.0, frequencyHz / frequencyScaleHz_);
     if (!finite(s)) throw std::invalid_argument("Vector fitting evaluation frequency must be finite");
@@ -420,53 +600,12 @@ VectorFitModel fitVector(const std::vector<SParameterMatrixPoint>& samples,
     if (ports == 0 || ports * ports != channels) {
         throw std::invalid_argument("Vector fitting requires a nonempty square S matrix");
     }
-    std::vector<std::size_t> derivativeSamples;
-    bool nonzeroDerivative = false;
-    if (!dSdfPerHz.empty()) {
-        if (dSdfPerHz.size() != samples.size() || !std::isfinite(derivativeLengthHz) || derivativeLengthHz <= 0.0) {
-            throw std::invalid_argument("VF derivative observations require one entry per sample and a positive finite length");
-        }
-        for (std::size_t i = 0; i < dSdfPerHz.size(); ++i) {
-            const auto& slope = dSdfPerHz[i];
-            if (slope.empty()) continue;
-            if (slope.size() != channels || !std::all_of(slope.begin(), slope.end(), [&](Complex value) {
-                    return finite(value * derivativeLengthHz);
-                })) {
-                throw std::invalid_argument("VF derivative matrix must match the S matrix and have finite scaled entries");
-            }
-            derivativeSamples.push_back(i);
-            nonzeroDerivative = nonzeroDerivative || std::any_of(slope.begin(), slope.end(), [](Complex value) {
-                return value != Complex{};
-            });
-        }
-    }
-
-    std::vector<double> frequencies;
-    frequencies.reserve(samples.size());
-    for (const auto& sample : samples) {
-        if (sample.values.size() != channels) throw std::invalid_argument("Vector fitting sample matrix size mismatch");
-        if (!(sample.frequencyHz > 0.0) || !std::isfinite(sample.frequencyHz)
-            || !std::all_of(sample.values.begin(), sample.values.end(), finite)) {
-            throw std::invalid_argument("Vector fitting samples require positive finite frequencies and finite S values");
-        }
-        frequencies.push_back(sample.frequencyHz);
-    }
-
+    const auto grid = prepareGrid(samples, dSdfPerHz, derivativeLengthHz);
     VectorFitModel model;
-    model.frequencyScaleHz_ = *std::max_element(frequencies.begin(), frequencies.end());
-    for (double& frequency : frequencies) frequency /= model.frequencyScaleHz_;
-    auto ordered = frequencies;
-    std::sort(ordered.begin(), ordered.end());
-    if (std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end()) {
-        throw std::invalid_argument("Duplicate vector fitting sample frequencies");
-    }
-    if (ordered.front() == 0.0) {
-        throw std::invalid_argument("Vector fitting frequency scale is outside the representable range");
-    }
-
+    model.frequencyScaleHz_ = grid.frequencyScaleHz;
     const auto& first = samples.front().values;
     model.direct_.resize(channels);
-    if (!nonzeroDerivative && std::all_of(first.begin(), first.end(), [](Complex value) { return value.imag() == 0.0; })
+    if (!grid.nonzeroDerivative && std::all_of(first.begin(), first.end(), [](Complex value) { return value.imag() == 0.0; })
         && std::all_of(samples.begin(), samples.end(), [&](const auto& sample) { return sample.values == first; })) {
         std::transform(first.begin(), first.end(), model.direct_.begin(), [](Complex value) { return value.real(); });
         model.converged = true;
@@ -477,48 +616,19 @@ VectorFitModel fitVector(const std::vector<SParameterMatrixPoint>& samples,
         throw std::invalid_argument("Too few vector fitting sample frequencies for the requested number of poles");
     }
 
-    // Give weak channels a voice in the relocation without upweighting
-    // numerical noise or dividing by the value at an individual notch.
-    const auto valueRows = lapackSize(2 * samples.size());
-    RealMatrix response(lapackSize(2 * (samples.size() + derivativeSamples.size())), lapackSize(channels));
-    std::vector<double> channelScales(channels);
-    for (std::size_t i = 0; i < samples.size(); ++i) {
-        for (std::size_t channel = 0; channel < channels; ++channel) {
-            const Complex value = samples[i].values[channel];
-            response(lapackSize(2 * i), lapackSize(channel)) = value.real();
-            response(lapackSize(2 * i + 1), lapackSize(channel)) = value.imag();
-            channelScales[channel] = std::max({channelScales[channel], std::abs(value.real()), std::abs(value.imag())});
-        }
-    }
-    for (std::size_t i = 0; i < derivativeSamples.size(); ++i) {
-        for (std::size_t channel = 0; channel < channels; ++channel) {
-            const auto value = derivativeLengthHz * dSdfPerHz[derivativeSamples[i]][channel];
-            const auto row = valueRows + lapackSize(2 * i);
-            response(row, lapackSize(channel)) = value.real();
-            response(row + 1, lapackSize(channel)) = value.imag();
-        }
-    }
-    const double floor = std::max(1e-3 * *std::max_element(channelScales.begin(), channelScales.end()),
-                                  std::numeric_limits<double>::min());
-    for (lapack_int channel = 0; channel < response.columns; ++channel) {
-        auto& scale = channelScales[static_cast<std::size_t>(channel)];
-        scale = std::max(scale, floor);
-        for (lapack_int row = 0; row < response.rows; ++row) response(row, channel) /= scale;
-    }
-
-    model.poles = startPoles(options.poleCount, ordered.front(), ordered.back());
-    const double derivativeScale = derivativeLengthHz / model.frequencyScaleHz_;
+    auto [response, channelScales] = scaledResponse(grid, samples, dSdfPerHz, derivativeLengthHz);
+    model.poles = startPoles(options.poleCount, grid.minimum, 1.0);
     for (int iteration = 0; iteration < options.maxIterations; ++iteration) {
-        const auto basis = numeratorBasis(frequencies, model.poles, derivativeSamples, derivativeScale);
+        const auto basis = numeratorBasis(grid, model.poles);
         auto relocated = relocatePoles(model.poles,
-            denominatorCoefficients(basis, response, model.denominatorRank, derivativeSamples, valueRows));
+            denominatorCoefficients(basis, response, model.denominatorRank, grid));
         model.converged = samePoles(model.poles, relocated);
         model.poles = std::move(relocated);
         ++model.iterations;
         if (model.converged) break;
     }
 
-    const auto coefficients = leastSquares(numeratorBasis(frequencies, model.poles, derivativeSamples, derivativeScale),
+    const auto coefficients = leastSquares(numeratorBasis(grid, model.poles),
                                            std::move(response), model.residueRank);
     model.residues_.resize(model.poles.size() * channels);
     for (std::size_t channel = 0; channel < channels; ++channel) {

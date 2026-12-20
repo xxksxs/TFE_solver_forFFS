@@ -1,4 +1,5 @@
 #include "WaveguideFixture.hpp"
+#include "VtuFields.hpp"
 
 #include "bpfem/bc/WavePortBC.hpp"
 #include "bpfem/fastsweep/FastSweepDiagnostics.hpp"
@@ -12,6 +13,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -78,6 +80,25 @@ struct InMemoryOutput final : fem::sweep::SweepOutputSink {
 };
 
 void testSweepOutputIsolation() {
+    {
+        DiagnosticDirectory blocked;
+        const auto sink = fem::sweep::directoryOutput(blocked.path);
+        fem::fastsweep::FastSweepDiagnostics report;
+        report.algorithm = "alps";
+        for (const auto incident : {std::optional<std::size_t>{}, std::optional<std::size_t>{0}}) {
+            const auto folder = incident ? blocked.path / "incident_1" : blocked.path;
+            std::filesystem::create_directories(folder / "diagnostics.json");
+            bool named = false;
+            try {
+                sink->diagnostics(report, incident, nullptr);
+            } catch (const std::runtime_error& error) {
+                const std::string text = error.what();
+                named = text.find("ALPS") != std::string::npos &&
+                        text.find("diagnostics.json") != std::string::npos;
+            }
+            require(named, "Blocked ALPS diagnostics did not identify the algorithm and file");
+        }
+    }
     DiagnosticDirectory scratch;
     struct RestoreWorkingDirectory {
         std::filesystem::path saved = std::filesystem::current_path();
@@ -176,6 +197,61 @@ void testDiagnosticStatesAndColumnSummary() {
             "Unassessed residual reported as an acceptance decision");
     require(output.value("maximum_relative_residual") == "null", "Missing residual must remain null");
     require(output.value("max_power_deviation") == "null", "Missing power must remain null");
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    const auto rejects = [](auto action) {
+        try { action(); } catch (const std::exception&) { return true; }
+        return false;
+    };
+    require(rejects([&] { requireNear(nan, 0., 1.e-8, "invalid comparison"); }) &&
+            rejects([&] { requireNear(Complex(0., nan), Complex{}, 1.e-8, "invalid comparison"); }),
+            "NaN masked a failed comparison in the test harness");
+    const auto compact = modalResidualSample(1.e9, true, {4., 4.}, {3., 4.});
+    require(compact.trueAbsolute == 1. && compact.trueRelative == .25 && compact.nearCutoff,
+            "Modal diagnostic must use an infinity norm on the compact equation");
+    const auto unloaded = modalResidualSample(1.e9, false, {1.}, {0.});
+    require(unloaded.zeroRhs && !unloaded.trueRelative && unloaded.trueAbsolute == 1.,
+            "Zero modal RHS has no relative residual");
+    require(rejects([&] { modalResidualSample(1.e9, false, {}, {1.}); })
+            && rejects([&] { modalResidualSample(1.e9, false, {nan}, {1.}); }),
+            "Modal residual accepted a missing or non-finite field");
+    FastSweepDiagnostics invalid;
+    require(rejects([&] { invalid.observeColumnPower({1., nan}, 2); }),
+            "NaN in a column was reported as zero power error");
+    require(rejects([&] { invalid.observeFullMatrix({1.e9, {1., 0., nan, 1.}}, 2); }),
+            "Nonfinite matrix silently entered the physical diagnostics");
+    require(!invalid.maxReciprocityError && !invalid.maxPowerDeviation, "Invalid sample left a partial metric");
+    invalid.residualSamples = {{1.e9, 0.1, 0.1, {}, false, false}};
+    require(rejects([&] { assessTrueResidual(invalid, {1.e9}, nan); }),
+            "An invalid residual tolerance was accepted");
+    invalid.residualSamples.front().trueAbsolute = -0.1;
+    assessTrueResidual(invalid, {1.e9}, 1.0);
+    require(invalid.trueResidualWithinTolerance == false, "Negative absolute residual passed");
+    FastSweepDiagnostics malformed;
+    malformed.algorithm = "test\tcontrol\r\x01";
+    malformed.basisOrthogonalityError = nan;
+    require(writeDiagnosticsJson(path, malformed), "Cannot write escaped diagnostics");
+    require(output.value("algorithm") == "\"test\\tcontrol\\r\\u0001\""
+            && output.value("basis_orthogonality_error") == "null",
+            "Diagnostics emitted invalid JSON for control characters or nonfinite values");
+    FastSweepDiagnostics fallback;
+    auto& report = fallback.alpsEigenSelection.emplace();
+    report.preflightError = 2.;
+    report.firstMismatchFrequencyHz = 1.e9;
+    report.firstMismatchResponse = 1;
+    report.firstMismatchIncident = 2;
+    report.preflightFactorizationCount = 3;
+    report.preflightRhsSolveCount = 6;
+    require(writeDiagnosticsJson(path, fallback), "Cannot write fallback record");
+    std::ifstream in(path);
+    std::ostringstream record;
+    record << in.rdbuf();
+    for (const auto* expected : {"\"preflight_vs_prefix_max_abs\":2", "\"online_vs_prefix_max_abs\":0",
+                                 "\"first_mismatch_frequency_hz\":1000000000", "\"first_mismatch_response\":1",
+                                 "\"first_mismatch_incident\":2", "\"preflight_factorization_count\":3",
+                                 "\"preflight_rhs_solve_count\":6"}) {
+        require(record.str().find(expected) != std::string::npos,
+                "ALPS fallback lost preflight data or combined it with the final online response");
+    }
     FastSweepDiagnostics loss;
     loss.observeColumnPower({0.0, 0.5}, 2);
     require(writeDiagnosticsJson(path, loss) && output.value("max_power_deviation") == "0.75"
@@ -197,6 +273,17 @@ void testDiagnosticStatesAndColumnSummary() {
     require(writeDiagnosticsJson(path, summary), "Cannot write diagnostic-only summary");
     require(output.value("true_residual_acceptance") == "\"diagnostic_only\"", "Reporting changed acceptance");
     assessTrueResidual(summary, {1.0e9}, 0.015);
+    require(summary.maximumSampledTrueRelative() == 0.02 && summary.maximumRelativeResidual < 0.,
+            "Physical peak should not change a strategy-specific residual");
+    auto repeated = summary;
+    repeated.residualSamples[0].trueRelative = 0.001;
+    assessTrueResidual(repeated, {1.e9}, 0.015);
+    require(repeated.maximumSampledTrueRelative() == 0.001 && repeated.trueResidualWithinTolerance == true,
+            "Residual peak or acceptance was reused after a new measurement");
+    repeated.residualSamples[0].trueRelative.reset();
+    assessTrueResidual(repeated, {1.e9}, 0.015);
+    require(!repeated.maximumSampledTrueRelative() && repeated.trueResidualWithinTolerance == false,
+            "Missing relative residual was reported as zero");
     require(writeDiagnosticsJson(path, summary), "Unmet reporting tolerance should still write results");
     require(output.value("true_residual_acceptance") == "\"unmet\"", "Unmet residual reported as passed");
     summary.reducedSolveSucceeded = false;
@@ -252,6 +339,8 @@ void testMatrixDiagnostics() {
         worst = std::max(worst, excess);
     }
     requireNear(std::stod(output.value("max_passivity_error")), worst, 1.0e-12, "Direct root missed column power");
+    require(output.value("max_power_deviation") != "null", "Direct lost column deviations in the root");
+    requireNear(std::stod(output.value("max_power_deviation")), worst, 1.0e-12, "Direct root missed absolute power deviation");
 }
 
 void testSelectedMatrixFieldsMatchTheirScatteringColumns() {
@@ -362,6 +451,13 @@ void testSelectedMatrixFieldsMatchTheirScatteringColumns() {
     mgaweOptions.adaptiveTrueResidual = true;
     fem::sweep::MgaweSweep trueResidualMgawe(project, assembler, modes, mgaweOptions);
     verify(trueResidualMgawe);
+
+    DiagnosticDirectory scratch;
+    const auto fieldPath = scratch.path / "reference.vtu";
+    vtu::testPolynomialFields(fieldPath);
+    vtu::testSharedFace(fieldPath);
+    vtu::testInvalidFields(fieldPath);
+    vtu::testVertexIndex(fieldPath);
 }
 
 }  // namespace fastsweep_tests

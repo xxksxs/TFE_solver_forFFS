@@ -434,7 +434,9 @@ fs.writeFileSync(detachedMesh, fs.readFileSync(mesh, "utf8") + "\n" + [
 for (const algorithm of ["direct", "wcawe", "mgawe"]) {
   for (const [label, project, args, diagnostic] of [
     ["blocked-lumped", blockedLumped, [], /Lumped port.*constrained by PEC/],
-    ["detached-lumped", detachedLumped, ["--mesh", detachedMesh], /Lumped port.*one or two adjacent volume/],
+    // RetainVolumeSurfaces rejects the assigned orphan before port construction.
+    ["detached-lumped", detachedLumped, ["--mesh", detachedMesh],
+      /Surface triangle 1001, facet 1000, face 100 has no adjacent volume cell/],
   ]) {
     const failed = run(label + "-" + algorithm, algorithm, ["--s-output", "matrix", ...args], project);
     assert.equal(failed.status, 1, label);

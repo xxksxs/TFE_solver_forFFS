@@ -30,4 +30,9 @@ void AbsorbingBC::declareSparsity(SparsePatternBuilder& /*builder*/,
     // matrix entry is ever needed.
 }
 
+std::vector<AffinePortContribution> AbsorbingBC::affineContributions(
+    const AssemblyContext& /*ctx*/) const {
+    throw std::runtime_error("AbsorbingBC is not implemented yet");
+}
+
 }  // namespace fem::bc

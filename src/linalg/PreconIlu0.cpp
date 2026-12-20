@@ -1,9 +1,9 @@
 #include "bpfem/linalg/PreconIlu0.hpp"
+#include "bpfem/linalg/detail/CsrIndex.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <stdexcept>
-#include <unordered_map>
+#include <utility>
 
 namespace fem::linalg {
 
@@ -46,14 +46,16 @@ FullCsr expandSymmetricUpperToFull(const SparseMatrix& A) {
     out.n = n;
     out.rowOffsets.assign(n + 1, 0);
     for (std::size_t r = 0; r < n; ++r) {
-        out.rowOffsets[r + 1] = out.rowOffsets[r] + rowCount[r];
+        // A representable upper triangle can overflow the expanded CSR.
+        out.rowOffsets[r + 1] = detail::csrIndex(static_cast<std::size_t>(out.rowOffsets[r]) + rowCount[r]);
     }
     const std::size_t totalNnz = static_cast<std::size_t>(out.rowOffsets[n]);
     out.columnIndices.assign(totalNnz, 0);
     out.values.assign(totalNnz, std::complex<double>(0.0, 0.0));
     out.diagPos.assign(n, -1);
 
-    // Second pass: emit unsorted entries into per-row scratch, then sort.
+    // Each row first receives the mirrored entries from earlier source
+    // rows, in increasing order. Its own sorted upper slice follows them.
     std::vector<int> writeCursor(n, 0);
     for (std::size_t r = 0; r < n; ++r) {
         const int begin = upperRowOffsets[r];
@@ -64,35 +66,13 @@ FullCsr expandSymmetricUpperToFull(const SparseMatrix& A) {
             const int slotR = out.rowOffsets[r] + writeCursor[r]++;
             out.columnIndices[static_cast<std::size_t>(slotR)] = c;
             out.values[static_cast<std::size_t>(slotR)] = v;
-            if (c != static_cast<int>(r)) {
+            if (c == static_cast<int>(r)) {
+                out.diagPos[r] = slotR;
+            } else {
                 const std::size_t cc = static_cast<std::size_t>(c);
                 const int slotC = out.rowOffsets[cc] + writeCursor[cc]++;
                 out.columnIndices[static_cast<std::size_t>(slotC)] = static_cast<int>(r);
                 out.values[static_cast<std::size_t>(slotC)] = v;  // symmetric
-            }
-        }
-    }
-
-    // Sort each row by column ascending and find the diagonal slot.
-    for (std::size_t r = 0; r < n; ++r) {
-        const int begin = out.rowOffsets[r];
-        const int end = out.rowOffsets[r + 1];
-        const std::size_t len = static_cast<std::size_t>(end - begin);
-        // Build (col, value) pairs, sort, write back.
-        std::vector<std::pair<int, std::complex<double>>> entries(len);
-        for (int k = 0; k < end - begin; ++k) {
-            entries[static_cast<std::size_t>(k)] = {
-                out.columnIndices[static_cast<std::size_t>(begin + k)],
-                out.values[static_cast<std::size_t>(begin + k)]
-            };
-        }
-        std::sort(entries.begin(), entries.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
-        for (std::size_t k = 0; k < len; ++k) {
-            out.columnIndices[static_cast<std::size_t>(begin + static_cast<int>(k))] = entries[k].first;
-            out.values[static_cast<std::size_t>(begin + static_cast<int>(k))] = entries[k].second;
-            if (entries[k].first == static_cast<int>(r)) {
-                out.diagPos[r] = begin + static_cast<int>(k);
             }
         }
     }
@@ -204,10 +184,6 @@ void PreconIlu0::setup(const SparseMatrix& A) {
 
 void PreconIlu0::apply(const std::vector<std::complex<double>>& x,
                        std::vector<std::complex<double>>& y) const {
-    if (n_ == 0) {
-        y = x;
-        return;
-    }
     if (x.size() != n_) {
         throw std::invalid_argument("ILU(0) input size does not match the prepared matrix");
     }
@@ -216,8 +192,8 @@ void PreconIlu0::apply(const std::vector<std::complex<double>>& x,
     }
     // Forward substitution: solve (L + I) z = x, with L stored in the
     // strictly-lower entries of `values_` (implicit unit diagonal of L).
-    // Reusing `y` as scratch for z, then overwriting with the upper solve.
-    std::vector<std::complex<double>> z(n_, std::complex<double>(0.0, 0.0));
+    // Store z in y. Even for x == y, each x[i] is read before overwriting
+    // that entry, and the lower solve only needs earlier entries of z.
     for (std::size_t i = 0; i < n_; ++i) {
         const int rowStart = rowOffsets_[i];
         const int rowEnd = rowOffsets_[i + 1];
@@ -225,16 +201,16 @@ void PreconIlu0::apply(const std::vector<std::complex<double>>& x,
         for (int idx = rowStart; idx < rowEnd; ++idx) {
             const int j = columnIndices_[static_cast<std::size_t>(idx)];
             if (j >= static_cast<int>(i)) break;  // sorted ascending; remaining are upper
-            sum -= values_[static_cast<std::size_t>(idx)] * z[static_cast<std::size_t>(j)];
+            sum -= values_[static_cast<std::size_t>(idx)] * y[static_cast<std::size_t>(j)];
         }
-        z[i] = sum;
+        y[i] = sum;
     }
     // Backward substitution: solve (D + U) y = z, with U_ii on diagPos and
     // strictly-upper entries holding U_ij for j > i.
     for (std::ptrdiff_t i = static_cast<std::ptrdiff_t>(n_) - 1; i >= 0; --i) {
         const int rowStart = rowOffsets_[static_cast<std::size_t>(i)];
         const int rowEnd = rowOffsets_[static_cast<std::size_t>(i) + 1];
-        std::complex<double> sum = z[static_cast<std::size_t>(i)];
+        std::complex<double> sum = y[static_cast<std::size_t>(i)];
         for (int idx = rowStart; idx < rowEnd; ++idx) {
             const int j = columnIndices_[static_cast<std::size_t>(idx)];
             if (j <= i) continue;

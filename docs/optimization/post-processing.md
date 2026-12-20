@@ -1,14 +1,12 @@
-# 后处理与结果
+# 后处理与结果扩展方案
 
-本文给出从"S11 / S21 + VTU"演进到商业级后处理体系的完整方案。
+## 1. 已有实现和草案的分界
 
-## 1. 现状
+- [结果发布](../../src/app/RunPublisher.cpp)区分首列双通道和完整矩阵。完整矩阵用 `s_matrix.csv` 与 `s_matrix_ports.json`。对每个频率先遍历入射列，再遍历接收行。若同时输出 `s_parameters.csv`，其中仅含第一列的 S11、S21。单端口没有这张兼容表。
+- [参考变换](../../src/post/SMatrixCalibration.cpp)已按支持的工程设置处理参考面和正实阻抗，另存校准矩阵。变换前提见[端口读出](../algorithms/ports.md#信号读出和校准)。[Touchstone 比较](../engineering-reference.md#完整矩阵幅值)读取 HFSS 参考文件，不能据此认定支持下文的通用导出参数。
+- [VTU 写出](../../src/post/VtuWriter.cpp)按构建选项和采样阶次使用 10、24 或 71 类单元。三阶采样需要 `BPFEM_OUTPUT_PARAVIEW=ON`。场阶次与求解基阶分别设置，见[场验证](../validation/field-visualization.md)。
 
-- `ResultExtractor::extract` 输出 `SParameterPoint{ frequencyHz, s11, s21 }`。
-- `OutputWriter::writeSParameters` 输出含 `S11_dB / S11_real / S11_imag / S21_*` 的 CSV。
-- `OutputWriter::writeVTU` 按 *VTK Lagrange Tetrahedron*（cell type 71）输出 `E_real / E_imag / H_real / H_imag` 四个矢量场。可选 `--field-output-order 1|2|3` 控制每个四面体的 Lagrange 节点数（4 / 10 / 20）。一阶基函数下默认 p_out=2，可看见 EdgeFirst 边中点；显式 p_out=3 可看见 FaceFirst 面贡献。模值 / 切向分量 / dB 等派生量交给 ParaView Calculator 现场计算，不再写入 VTU。
-
-距离商业级：缺 Touchstone、Y/Z 参数、群时延、远场、近场、增益、轴比、RCS、Q 值、表面电流、端口去嵌、端口重归一化、多端口/多模 S 矩阵。
+以下保留早期扩展方案。候选命令和结构体见第 7、8 节，现行字段以[输出约定](../primitives/output.md)为准。
 
 ## 2. S 参数与电路兼容输出
 
@@ -31,7 +29,7 @@
 | **增益 / 方向性 / 效率** | `D = 4π U(θ,φ) / P_rad`；`G = 4π U / P_in` |
 | **极化分量 / 轴比 (AR)** | 圆极化天线分析 |
 | **EIRP / SLL / HPBW** | 派生量 |
-| **RCS (单/双站)** | 入射平面波 + 远场积分；`σ = lim 4π r² |E_s|² / |E_inc|²` |
+| **RCS (单/双站)** | 入射平面波与远场积分，`σ = lim 4π r² \|E_s\|² / \|E_inc\|²` |
 | **球面/笛卡尔 / UV 切片** | 输出格式：`farfield.csv`、`farfield.ffe`（FEKO 格式）、`farfield.ffs`（CST 格式） |
 
 模块新增：
@@ -50,9 +48,9 @@ src/post/
 
 | 输出 | 实现要点 |
 |------|---------|
-| **近场 (E, H, S, J_d, J_s)** | 在用户指定的点 / 线 / 面 / 体上采样；`H = (1/jωμ) ∇ × E` |
+| **近场 (E, H, S, J_d, J_s)** | 可研究指定位置的采样。按[当前相量约定](../primitives/physical.md#相量与单位)和[场恢复实现](../../src/post/FieldReconstruction.cpp)取 $\mathbf H=j\nabla\times\mathbf E/(\omega\mu)$，使用各单元的复磁导率 |
 | **表面电流 J_s = n × H** | PEC / SIBC 表面 |
-| **体损耗密度 P_v = ½ σ |E|²** | 用于热-电耦合 RHS |
+| **电导损耗密度 P_v = ½ σ \|E\|²** | 仅含体电导率项，其他材料损耗另核算 |
 | **能量密度 / 能流 (Poynting)** | 物理诊断 |
 | **场探针 (Field probe)** | 频率点 / 时间点 / 任意位置点列 |
 
@@ -77,7 +75,9 @@ src/post/
 - 在求解后做 `S_meas → S_ref` 的相位补偿。
 - 支持参考面跨越色散介质（需要本征模 β(f)）。
 
-## 7. 数据契约
+## 7. 原拟数据结构
+
+下方草案的行优先 `data` 与现行 [SParameterMatrixPoint](../../include/bpfem/core/Types.hpp) 不同。读当前结果使用零基下标 `values[incident * portCount + receive]`，CSV 行列号从 1 开始。
 
 ```cpp
 struct PortReference {
@@ -105,7 +105,9 @@ struct FarFieldPoint {
 };
 ```
 
-## 8. CLI / 配置升级
+## 8. 候选命令行参数
+
+以下开关没有进入[当前参数表](../cli-reference.md)。
 
 ```
 --write-touchstone result/device.s2p

@@ -1,4 +1,6 @@
-# Step 1：引入 `ISparseSolver` 抽象
+# 第一步的原始任务书 · 稀疏求解器
+
+本页保留首次拆分时的预期。下方未指定配对工程的命令及 BiCGSTAB 收敛目标不能作为当前测试。核对[求解器工厂](../../src/factory/SparseSolverFactory.cpp)、[后端能力](../architecture/solver-selection.md)和[实际回归](solver-tasks.md)，先看原始方程残差与状态，再比较复 S。
 
 > Phase 1 / Step 1 of `docs/optimization/strategy-interfaces/plan.md`。最小 PR、零行为变更。后续步骤依赖此 PR。
 

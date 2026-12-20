@@ -1,170 +1,97 @@
-#include "bpfem/post/OutputWriter.hpp"
+#include "VtuGrid.hpp"
 
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/core/Math.hpp"
+#include "bpfem/core/MeshValidation.hpp"
 #include "bpfem/fem/MaterialAssignment.hpp"
+#include "bpfem/fem/TetraBasis.hpp"
 
-namespace fem {
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+namespace fem::vtu {
 namespace {
 
-struct BasisValue {
-    Vec3 value;
-    Vec3 curl;
-};
+bool finite(std::complex<double> z) {
+    return std::isfinite(z.real()) && std::isfinite(z.imag());
+}
 
-// H(curl) hierarchical basis on a tetrahedron, evaluated at barycentric
-// coordinates lambda. Returns both the vector value (for E reconstruction) and
-// the curl (for H = j curl(E) / (omega mu_r mu_0)). The forms here must match
-// FEMAssembler::evaluateBasis exactly so that the visualization is consistent
-// with the assembled system.
-BasisValue evaluateBasis(const LocalDofRef& ref, const std::array<double, 4>& lambda, const std::array<Vec3, 4>& grad) {
-    const int a = ref.localNodes[0];
-    const int b = ref.localNodes[1];
-    const int c = ref.localNodes[2];
-    if (a < 0 || b < 0) {
-        return {};
+std::complex<double> magneticScale(const Mesh& mesh, const ProjectDefinition& project,
+                                   const Tetrahedron& tet, double omega) {
+    const auto muR = complexRelativePermeability(resolveBodyMaterial(mesh, project, tet.bodyId));
+    // e^{+j omega t}: -j omega mu H = curl(E). Apply each cell's own
+    // complex permeability before averaging any values at shared points.
+    const auto denominator = omega * muR * mu0;
+    if (finite(denominator) && denominator != 0.) {
+        const auto scale = std::complex<double>{0., 1.} / denominator;
+        if (finite(scale)) return scale;
     }
+    throw std::runtime_error("writeVTU: invalid magnetic scale in tetrahedron " + std::to_string(tet.id));
+}
 
-    const Vec3 zeroValue = lambda[static_cast<std::size_t>(a)] * grad[static_cast<std::size_t>(b)]
-                         - lambda[static_cast<std::size_t>(b)] * grad[static_cast<std::size_t>(a)];
-    const Vec3 zeroCurl = 2.0 * cross(grad[static_cast<std::size_t>(a)], grad[static_cast<std::size_t>(b)]);
-
-    if (ref.kind == LocalDofKind::EdgeZero) {
-        return {ref.sign * zeroValue, ref.sign * zeroCurl};
+void average(Grid& grid, const std::vector<std::size_t>& incidence) {
+    // H(curl) enforces the tangential trace of E. Normal E and H may jump.
+    // These arithmetic means are for visualization, not one-sided traces.
+    for (std::size_t i = 0; i < grid.points.size(); ++i) {
+        const auto count = incidence[i];
+        const double inverse = count > 1 ? 1. / static_cast<double>(count) : 1.;
+        const auto& p = grid.points[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+            throw std::runtime_error("writeVTU: non-finite coordinates at output point " + std::to_string(i));
+        for (std::size_t j = 0; j < 3; ++j) {
+            auto& e = grid.electric[i][j];
+            auto& h = grid.magnetic[i][j];
+            if (!finite(e) || !finite(h))
+                throw std::runtime_error("writeVTU: non-finite E or H at output point " + std::to_string(i));
+            if (count > 1) {
+                e *= inverse;
+                h *= inverse;
+            }
+        }
     }
-    if (ref.kind == LocalDofKind::EdgeFirst) {
-        const double factor = lambda[static_cast<std::size_t>(a)] - lambda[static_cast<std::size_t>(b)];
-        const Vec3 factorGrad = grad[static_cast<std::size_t>(a)] - grad[static_cast<std::size_t>(b)];
-        return {factor * zeroValue, cross(factorGrad, zeroValue) + factor * zeroCurl};
-    }
-    if (c < 0) {
-        return {};
-    }
-
-    const Vec3 bcValue = lambda[static_cast<std::size_t>(b)] * grad[static_cast<std::size_t>(c)]
-                       - lambda[static_cast<std::size_t>(c)] * grad[static_cast<std::size_t>(b)];
-    const Vec3 bcCurl = 2.0 * cross(grad[static_cast<std::size_t>(b)], grad[static_cast<std::size_t>(c)]);
-    if (ref.kind == LocalDofKind::FaceFirst0) {
-        // FaceFirst0 = lambda_c * N_ab
-        const double factor = lambda[static_cast<std::size_t>(c)];
-        const Vec3 factorGrad = grad[static_cast<std::size_t>(c)];
-        return {factor * zeroValue, cross(factorGrad, zeroValue) + factor * zeroCurl};
-    }
-    // FaceFirst1 = lambda_a * N_bc (linearly independent from FaceFirst0; see
-    // PortModeSolver / FEMAssembler for the matching definition).
-    const double factor = lambda[static_cast<std::size_t>(a)];
-    const Vec3 factorGrad = grad[static_cast<std::size_t>(a)];
-    return {factor * bcValue, cross(factorGrad, bcValue) + factor * bcCurl};
 }
 
 }  // namespace
 
-std::vector<OutputWriter::ComplexVec3> OutputWriter::reconstructLagrangePointField(
-    const Mesh& mesh,
-    const EdgeTopology& topology,
-    const std::vector<std::complex<double>>& edgeDofs,
-    const LagrangeTetTable& table) {
-    const std::size_t nodesPerCell = table.lambda.size();
-    std::vector<ComplexVec3> values(mesh.tetrahedra.size() * nodesPerCell);
+void reconstruct(Grid& grid, const Mesh& mesh, const ProjectDefinition& project,
+                 const EdgeTopology& topology, const std::vector<std::complex<double>>& edgeDofs,
+                 double omega) {
+    grid.electric.resize(grid.points.size());
+    grid.magnetic.resize(grid.points.size());
+    std::vector<std::size_t> incidence(grid.points.size());
     const auto& elementDofs = topology.elementDofs();
-
-    for (std::size_t elementIndex = 0; elementIndex < mesh.tetrahedra.size(); ++elementIndex) {
-        const auto& tet = mesh.tetrahedra[elementIndex];
-        std::array<Vec3, 4> p{};
-        bool valid = true;
-        for (int i = 0; i < 4; ++i) {
-            const auto pit = mesh.pointsById.find(tet.vertexIds[static_cast<std::size_t>(i)]);
-            if (pit == mesh.pointsById.end()) {
-                valid = false;
-                break;
-            }
-            p[static_cast<std::size_t>(i)] = pit->second;
-        }
-        if (!valid || tetraVolume(p[0], p[1], p[2], p[3]) <= 1.0e-24) {
-            continue;
-        }
-
+    for (std::size_t cell = 0; cell < mesh.tetrahedra.size(); ++cell) {
+        const auto& tet = mesh.tetrahedra[cell];
+        const auto p = checkedTetrahedron(mesh, tet).points;
         const auto grad = tetraGradients(p);
-        const std::size_t base = elementIndex * nodesPerCell;
-        for (std::size_t n = 0; n < nodesPerCell; ++n) {
-            const auto& lambda = table.lambda[n];
-            ComplexVec3 cell{};
-            for (const auto& ref : elementDofs[elementIndex]) {
-                if (ref.globalIndex < 0 || static_cast<std::size_t>(ref.globalIndex) >= edgeDofs.size()) {
-                    continue;
-                }
-                const BasisValue basis = evaluateBasis(ref, lambda, grad);
-                const std::complex<double> coeff = edgeDofs[static_cast<std::size_t>(ref.globalIndex)];
-                cell[0] += coeff * basis.value.x;
-                cell[1] += coeff * basis.value.y;
-                cell[2] += coeff * basis.value.z;
+        const auto hScale = magneticScale(mesh, project, tet, omega);
+        for (std::size_t n = 0; n < grid.lambda.size(); ++n) {
+            const auto& lambda = grid.lambda[n];
+            const auto g = grid.connectivity[cell * grid.lambda.size() + n];
+            grid.points[g] = lambda[0] * p[0] + lambda[1] * p[1] + lambda[2] * p[2] + lambda[3] * p[3];
+
+            // Keep the original local summation order. Only two complex
+            // vectors are live per sample, instead of two full cell arrays.
+            ComplexVec3 electric{}, curl{};
+            for (const auto& ref : elementDofs[cell]) {
+                const auto basis = detail::evaluateTetraBasis(ref, lambda, grad);
+                const auto coeff = edgeDofs[static_cast<std::size_t>(ref.globalIndex)];
+                electric[0] += coeff * basis.value.x;
+                electric[1] += coeff * basis.value.y;
+                electric[2] += coeff * basis.value.z;
+                curl[0] += coeff * basis.curl.x;
+                curl[1] += coeff * basis.curl.y;
+                curl[2] += coeff * basis.curl.z;
             }
-            values[base + n] = cell;
+            for (std::size_t j = 0; j < 3; ++j) {
+                grid.electric[g][j] += electric[j];
+                grid.magnetic[g][j] += hScale * curl[j];
+            }
+            ++incidence[g];
         }
     }
-
-    return values;
+    average(grid, incidence);
 }
 
-std::vector<OutputWriter::ComplexVec3> OutputWriter::reconstructLagrangeMagneticField(
-    const Mesh& mesh,
-    const ProjectDefinition& project,
-    const EdgeTopology& topology,
-    const std::vector<std::complex<double>>& edgeDofs,
-    const LagrangeTetTable& table,
-    double frequencyHz) {
-    const std::size_t nodesPerCell = table.lambda.size();
-    std::vector<ComplexVec3> values(mesh.tetrahedra.size() * nodesPerCell);
-    const auto& elementDofs = topology.elementDofs();
-    const double omega = 2.0 * pi * frequencyHz;
-    if (omega <= 0.0) {
-        return values;
-    }
-    const std::complex<double> jUnit(0.0, 1.0);
-
-    for (std::size_t elementIndex = 0; elementIndex < mesh.tetrahedra.size(); ++elementIndex) {
-        const auto& tet = mesh.tetrahedra[elementIndex];
-        std::array<Vec3, 4> p{};
-        bool valid = true;
-        for (int i = 0; i < 4; ++i) {
-            const auto pit = mesh.pointsById.find(tet.vertexIds[static_cast<std::size_t>(i)]);
-            if (pit == mesh.pointsById.end()) {
-                valid = false;
-                break;
-            }
-            p[static_cast<std::size_t>(i)] = pit->second;
-        }
-        if (!valid || tetraVolume(p[0], p[1], p[2], p[3]) <= 1.0e-24) {
-            continue;
-        }
-
-        const auto grad = tetraGradients(p);
-        const Material material = resolveBodyMaterial(mesh, project, tet.bodyId);
-        const auto muR = complexRelativePermeability(material);
-        // Faraday law (e^{+j omega t} convention): -j omega mu_r mu_0 H = curl(E)
-        // => H = j curl(E) / (omega mu_r mu_0)
-        const std::complex<double> hScale = jUnit / (omega * muR * mu0);
-        const std::size_t base = elementIndex * nodesPerCell;
-        for (std::size_t n = 0; n < nodesPerCell; ++n) {
-            const auto& lambda = table.lambda[n];
-            ComplexVec3 curlE{};
-            for (const auto& ref : elementDofs[elementIndex]) {
-                if (ref.globalIndex < 0 || static_cast<std::size_t>(ref.globalIndex) >= edgeDofs.size()) {
-                    continue;
-                }
-                const BasisValue basis = evaluateBasis(ref, lambda, grad);
-                const std::complex<double> coeff = edgeDofs[static_cast<std::size_t>(ref.globalIndex)];
-                curlE[0] += coeff * basis.curl.x;
-                curlE[1] += coeff * basis.curl.y;
-                curlE[2] += coeff * basis.curl.z;
-            }
-            values[base + n][0] = hScale * curlE[0];
-            values[base + n][1] = hScale * curlE[1];
-            values[base + n][2] = hScale * curlE[2];
-        }
-    }
-
-    return values;
-}
-
-}  // namespace fem
+}  // namespace fem::vtu

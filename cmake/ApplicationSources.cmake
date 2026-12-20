@@ -5,6 +5,7 @@ target_sources(bpfem_application PRIVATE
     src/app/CommandLineSweep.cpp
     src/app/CommandLineValidation.cpp
     src/app/ModelBuilder.cpp
+    src/app/PortSetup.cpp
     src/app/RunPublisher.cpp
     src/app/SimulationRunner.cpp
     src/factory/SparseSolverFactory.cpp

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <stdexcept>
 
 namespace fem::fastsweep {
 
@@ -31,6 +32,7 @@ std::vector<Complex> liftRealSparseVector(const std::vector<std::pair<int, doubl
 
 // 计算不取共轭的双线性内积，匹配复对称 FEM/Galerkin 投影约定。
 Complex bilinear(const std::vector<Complex>& a, const std::vector<Complex>& b) {
+    if (a.size() != b.size()) throw std::invalid_argument("Transpose product dimension mismatch");
     Complex s(0.0, 0.0);
     for (std::size_t i = 0; i < a.size(); ++i) {
         s += a[i] * b[i];
@@ -40,6 +42,7 @@ Complex bilinear(const std::vector<Complex>& a, const std::vector<Complex>& b) {
 
 // 计算标准 Hermitian 内积，用于正交化、范数和稳定性诊断。
 Complex hdot(const std::vector<Complex>& a, const std::vector<Complex>& b) {
+    if (a.size() != b.size()) throw std::invalid_argument("Hermitian product dimension mismatch");
     Complex s(0.0, 0.0);
     for (std::size_t i = 0; i < a.size(); ++i) {
         s += std::conj(a[i]) * b[i];
@@ -53,7 +56,14 @@ double norm2(const std::vector<Complex>& a) {
     for (const auto& z : a) {
         s += std::norm(z);
     }
-    return std::sqrt(s);
+    // Keep the usual reduction order. A representable length need not have a
+    // representable square. Recompute only the exceptional range with scaling.
+    if (std::isfinite(s) && s >= (std::numeric_limits<double>::min)()) return std::sqrt(s);
+    double length = 0.;
+    for (const auto& z : a) {
+        if (z != Complex{}) length = std::hypot(length, std::abs(z));
+    }
+    return length;
 }
 
 // 对候选向量执行改进 Gram-Schmidt 正交化，并返回剩余向量范数。
@@ -79,7 +89,9 @@ double orthogonalityError(const std::vector<std::vector<Complex>>& basis) {
     for (std::size_t i = 0; i < basis.size(); ++i) {
         for (std::size_t j = i; j < basis.size(); ++j) {
             const Complex expected = (i == j) ? Complex(1.0, 0.0) : Complex(0.0, 0.0);
-            err = std::max(err, std::abs(hdot(basis[i], basis[j]) - expected));
+            const double deviation = std::abs(hdot(basis[i], basis[j]) - expected);
+            if (!std::isfinite(deviation)) return (std::numeric_limits<double>::infinity)();
+            err = std::max(err, deviation);
         }
     }
     return err;

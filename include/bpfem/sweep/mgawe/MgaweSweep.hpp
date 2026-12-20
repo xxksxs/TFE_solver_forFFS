@@ -9,6 +9,7 @@
 #include "bpfem/sweep/ISweepStrategy.hpp"
 
 #include <complex>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -64,7 +65,7 @@ public:
     int dimension() const { return romDim_; }
     int retainedColumns() const { return retainedColumns_; }
     int deflatedColumns() const { return deflatedColumns_; }
-    bool ready() const { return ready_; }
+    bool ready() const { return ready_ && affine_ != nullptr; }
     double basisOrthogonalityError() const { return model_.basisOrthogonalityError(); }
     bool reducedSolveSucceeded() const { return model_.lastSolveSucceeded(); }
     double lastOrthogonalizationSec() const { return orthogonalizationSec_; }
@@ -97,7 +98,10 @@ private:
     double orthogonalizationSec_ = 0.0;
     double romProjectionSec_ = 0.0;
 
-    FEMAssembler::AffineSystem affine_;
+    // GalerkinReducedModel borrows the affine system. Give each build a
+    // stable address across sweep copies and moves. A rebuild replaces this
+    // handle rather than modifying a system used by an older projection.
+    std::shared_ptr<const FEMAssembler::AffineSystem> affine_;
     fastsweep::GalerkinReducedModel model_;
     std::vector<PortTaylorSeries> polynomials_;
     std::vector<int> localOrders_;

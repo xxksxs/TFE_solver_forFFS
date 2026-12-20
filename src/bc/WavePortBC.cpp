@@ -33,6 +33,17 @@ std::complex<double> unitPowerWavePortCoefficient(const PortMode& mode, double f
 
 namespace {
 
+// Precomputed modes may come from an algebraic problem with no mesh.
+// Check the actual operator dimension before declaring or writing any row.
+void checkCoupling(const PortMode& mode, std::size_t dimension) {
+    for (const auto& [dof, value] : mode.couplingWeights) {
+        if (dof < 0 || static_cast<std::size_t>(dof) >= dimension || !std::isfinite(value)) {
+            throw std::invalid_argument("Wave port face " + std::to_string(mode.faceId)
+                + " has invalid coupling at DOF " + std::to_string(dof));
+        }
+    }
+}
+
 std::complex<double> outgoingTeCoefficient(double k0Squared, const PortMode& mode) {
     const double delta = k0Squared - mode.effectiveCutoffWavenumberSquared();
     const double scale = mode.boundaryAdmittanceScale();
@@ -56,6 +67,7 @@ void applyOneMode(SparseMatrix& matrix,
     if (mode.empty()) {
         return;
     }
+    checkCoupling(portMode, rhs.size());
     const double k0 = 2.0 * pi * frequencyHz / c0;
     const double s = excited ? powerNormalizationFactor(portMode, frequencyHz) : 0.0;
     const std::complex<double> incident = (excited && s > 0.0)
@@ -82,19 +94,27 @@ void applyOneMode(SparseMatrix& matrix,
 }  // namespace
 
 WavePortBC::WavePortBC(std::vector<PortMode> terminationModes, bool outgoingHigherModes)
-    : terminationModes_(std::move(terminationModes)), outgoingHigherModes_(outgoingHigherModes) {}
+    : terminationModes_(std::move(terminationModes)), outgoingHigherModes_(outgoingHigherModes) {
+    for (const auto& mode : terminationModes_) mode.validateSparseTrace();
+}
 
 void WavePortBC::apply(SparseMatrix& matrix,
                        std::vector<std::complex<double>>& rhs,
                        const AssemblyContext& ctx) const {
+    if (rhs.size() != matrix.size()) {
+        throw std::invalid_argument("Wave-port matrix and RHS dimensions differ");
+    }
+    if (ctx.unitIncidentPort && *ctx.unitIncidentPort >= ctx.project.ports.size()) {
+        throw std::invalid_argument("Wave-port incident index is outside the project port list");
+    }
     for (std::size_t portIndex = 0; portIndex < ctx.project.ports.size(); ++portIndex) {
         const auto& port = ctx.project.ports[portIndex];
         const bool excited = ctx.unitIncidentPort ? *ctx.unitIncidentPort == portIndex : port.excited;
         const double power = ctx.unitIncidentPort ? 1.0 : port.magnitudeW;
         const double phase = ctx.unitIncidentPort ? 0.0 : port.phaseDeg;
-        // TFE multi-mode path: each analytic mode contributes a rank-1 port
-        // operator. Only the excitation mode of an excited project port
-        // carries an incident amplitude; the other modes terminate the field.
+        // Legacy multi-mode loading uses one rank-one term per numerical
+        // TE mode. Only the selected mode carries an incident amplitude.
+        // Explicit trace substitution is handled separately by ModalSystem.
         if (const auto* multi = ctx.portModeSolver.multiMode(port.faceId); multi != nullptr) {
             for (std::size_t mIdx = 0; mIdx < multi->modes.size(); ++mIdx) {
                 const bool primary = static_cast<int>(mIdx) == multi->excitationModeIndex;
@@ -116,7 +136,9 @@ void WavePortBC::apply(SparseMatrix& matrix,
 
 void WavePortBC::declareSparsity(SparsePatternBuilder& builder,
                                  const AssemblyContext& ctx) const {
-    auto declareCoupling = [&](const std::vector<std::pair<int, double>>& mode) {
+    auto declareCoupling = [&](const PortMode& portMode) {
+        checkCoupling(portMode, builder.dimension());
+        const auto& mode = portMode.couplingWeights;
         for (std::size_t rowIndex = 0; rowIndex < mode.size(); ++rowIndex) {
             const int row = mode[rowIndex].first;
             for (std::size_t colIndex = rowIndex; colIndex < mode.size(); ++colIndex) {
@@ -127,14 +149,14 @@ void WavePortBC::declareSparsity(SparsePatternBuilder& builder,
     for (const auto& port : ctx.project.ports) {
         if (const auto* multi = ctx.portModeSolver.multiMode(port.faceId); multi != nullptr) {
             for (const auto& m : multi->modes) {
-                declareCoupling(m.couplingWeights);
+                declareCoupling(m);
             }
         } else {
-            declareCoupling(ctx.portModeSolver.solve(port.faceId).couplingWeights);
+            declareCoupling(ctx.portModeSolver.solve(port.faceId));
         }
     }
     for (const auto& mode : terminationModes_) {
-        declareCoupling(mode.couplingWeights);
+        declareCoupling(mode);
     }
 }
 
@@ -148,6 +170,7 @@ std::vector<AffinePortContribution> WavePortBC::affineContributions(
     for (std::size_t projectIdx = 0; projectIdx < ctx.project.ports.size(); ++projectIdx) {
         const auto& port = ctx.project.ports[projectIdx];
         auto pushOneMode = [&](const PortMode& portMode, bool excited) {
+            checkCoupling(portMode, ctx.topology.edgeCount());
             AffinePortContribution c;
             c.coupling.reserve(portMode.couplingWeights.size());
             for (const auto& [dof, weight] : portMode.couplingWeights) {

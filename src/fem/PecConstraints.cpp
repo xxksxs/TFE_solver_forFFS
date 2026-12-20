@@ -6,6 +6,8 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace fem {
 
@@ -45,7 +47,7 @@ std::unordered_set<int> FEMAssembler::collectPecConstrainedDofs() const {
         return std::array<TriangleEdge, 3>{{{nodes[0], nodes[1]}, {nodes[0], nodes[2]}, {nodes[1], nodes[2]}}};
     };
     std::set<TriangleEdge> portEdges;
-    std::set<Triangle> portTriangles;
+    std::vector<std::pair<Triangle, int>> portTriangles;
     auto unmatchedPec = explicitPec;
     std::unordered_set<int> matchedPerfectHFaces;
     // NGMesh also lists interfaces shared by two meshed dielectric bodies.
@@ -61,12 +63,10 @@ std::unordered_set<int> FEMAssembler::collectPecConstrainedDofs() const {
         if (facet == mesh_.facets.end()) continue;
         const int faceId = facet->second.faceId;
         const bool isPort = portFaces.count(faceId) != 0;
-        if (isPort && perfectHByFace.empty() && explicitPec.empty()) continue;
         auto key = triangle.vertexIds;
         std::sort(key.begin(), key.end());
         if (isPort) {
-            // A PEC wall may meet a port along an edge but not cover the port itself.
-            if (!explicitPec.empty()) portTriangles.insert(key);
+            portTriangles.emplace_back(key, faceId);
             if (!perfectHByFace.empty()) {
                 const auto edges = triangleEdges(key);
                 portEdges.insert(edges.begin(), edges.end());
@@ -101,6 +101,20 @@ std::unordered_set<int> FEMAssembler::collectPecConstrainedDofs() const {
             if (entry != faces.end()) ++entry->second.adjacentTets;
         }
     }
+    // A second label on a port triangle can ground part of its trace even
+    // without a named PEC. Unassigned two-sided interfaces remain continuous
+    // and may coincide with an internal lumped sheet. Shared edges are legal.
+    for (const auto& [nodes, port] : portTriangles) {
+        const auto entry = faces.find(nodes);
+        if (entry == faces.end()) continue;
+        const auto& face = entry->second;
+        if (face.perfectEFaceId >= 0) rejectPerfectE(face.perfectEFaceId, "overlaps a port triangle");
+        if (face.perfectHFaceId < 0 && face.adjacentTets == 1) {
+            throw std::runtime_error("Default exterior PEC overlaps port face " + std::to_string(port)
+                + " at triangle nodes " + std::to_string(nodes[0]) + ", "
+                + std::to_string(nodes[1]) + ", " + std::to_string(nodes[2]));
+        }
+    }
     for (const auto& [nodes, face] : faces) {
         if (face.perfectHFaceId >= 0) {
             const auto& boundary = *perfectHByFace.at(face.perfectHFaceId);
@@ -115,7 +129,6 @@ std::unordered_set<int> FEMAssembler::collectPecConstrainedDofs() const {
             continue; // A natural magnetic wall adds no terms or constraints to the weak form.
         }
         if (face.perfectEFaceId >= 0) {
-            if (portTriangles.count(nodes)) rejectPerfectE(face.perfectEFaceId, "overlaps a port triangle");
             if (face.adjacentTets == 0 || face.adjacentTets > 2) {
                 rejectPerfectE(face.perfectEFaceId, "expected one or two adjacent tetrahedra");
             }
@@ -135,18 +148,35 @@ std::unordered_set<int> FEMAssembler::collectPecConstrainedDofs() const {
 }
 
 const std::unordered_set<int>& FEMAssembler::cachedConstrainedDofs() const {
-    if (!constrainedDofsCached_) {
-        constrainedDofsCache_ = collectPecConstrainedDofs();
+    const auto revision = portModeSolver_.couplingRevision();
+    if (!constrainedDofsCached_ || cachedCouplingRevision_ != revision) {
+        // PEC geometry is unchanged by a trace replacement. Its intersection
+        // with a lumped drive and the sparsity of wave-port terms can change.
+        if (!constrainedDofsCached_) constrainedDofsCache_ = collectPecConstrainedDofs();
+        sparsityPattern_.reset();
         for (const auto& port : project_.ports) {
-            if (!port.parameters.lumpedResistanceOhm) continue;
+            const bool lumped = port.parameters.lumpedResistanceOhm.has_value();
+            if (!lumped && bcs_.empty()) continue;
             const auto& trace = portModeSolver_.solve(port.faceId).couplingWeights;
+            // A trace can be valid before PEC elimination and identically
+            // zero afterwards, e.g. an internal sheet on its only free edge.
+            // Algebra-only fixtures can omit a wave trace. The application
+            // separately rejects missing signal modes during port setup.
+            if (!lumped && std::none_of(trace.begin(), trace.end(), [](const auto& term) {
+                return term.second != 0.0;
+            })) continue;
             if (std::none_of(trace.begin(), trace.end(), [this](const auto& term) {
                 return term.second != 0.0 && constrainedDofsCache_.count(term.first) == 0;
             })) {
+                if (!lumped) {
+                    throw std::runtime_error("Wave port AEDT ID " + std::to_string(port.id)
+                        + " on face " + std::to_string(port.faceId) + " is fully constrained by PEC");
+                }
                 throw std::runtime_error("Lumped port AEDT ID " + std::to_string(port.id)
                     + " integration line is fully constrained by PEC");
             }
         }
+        cachedCouplingRevision_ = revision;
         constrainedDofsCached_ = true;
     }
     return constrainedDofsCache_;

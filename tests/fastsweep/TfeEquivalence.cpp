@@ -1,4 +1,5 @@
 #include "WaveguideFixture.hpp"
+#include "ReferenceTetrahedron.hpp"
 
 #include "bpfem/bc/WavePortBC.hpp"
 #include "bpfem/core/Constants.hpp"
@@ -329,6 +330,7 @@ void checkModalPortMap() {
 }  // namespace
 
 void testTfeEquivalence() {
+    checkReferenceTetrahedron();
     checkIntegrationBlocks();
     checkTraceRestriction();
     const auto mesh = makeTfeGuide();

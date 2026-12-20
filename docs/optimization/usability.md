@@ -2,11 +2,12 @@
 
 本文给出从 CLI 原型走向商业级可用性的完整方案。
 
-## 1. 现状
+## 1. 当前可调用入口
 
-- 仅 CLI：`bp_fem_solver --aedt ... --mesh ... --out ... --basis-order ... --max-sweep-points ... --write-all-fields`。
-- 无脚本 API、无 GUI、无工程文件、无作业管理、无许可机制。
-- 日志直接打印到 stdout，结构化困难。
+- [命令行参考](../cli-reference.md)给出实际参数和约束。[应用入口](../../src/app/Application.cpp)正常完成返回 0，捕获标准异常后返回 1。原设想的细分错误码未采用。核对精度还要读诊断与残差。
+- [输出约定](../primitives/output.md)说明 `run.json`、`timing.json`、`diagnostics.json`、矩阵和场的实际布局。自动化比较和归档见[工程参考](../engineering-reference.md#同网格复核)。
+
+后续章节保留候选的配置文件、目录、接口和调度功能。`--config`、`--dry-run`、`--resume` 等均属早期提案。仓库自带的 Python 比较工具不提供下文设想的 `bpfem.Solver` 绑定。
 
 ## 2. CLI 升级
 

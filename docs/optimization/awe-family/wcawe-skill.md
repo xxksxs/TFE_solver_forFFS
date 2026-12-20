@@ -1,95 +1,70 @@
-# WCAWE Skill：论文一致的良条件 AWE
+# WCAWE 良条件矩递推
 
-## 权威文档
+Slone、Lee 与 Lee 的 [Well-Conditioned Asymptotic Waveform Evaluation for Finite Elements](https://doi.org/10.1109/TAP.2003.816321)（2003，pp. 2443–2444）式 (7)–(9)、Algorithm 1 给出带校正的矩递推。W 代表 well-conditioned。普通矩生成后再做 QR 可以作为独立对照，但不能替代递推中使用的校正。论文式 (6) 正是一个丢失此校正的反例。
 
-- [中文数学推导 LaTeX](wcawe-theory-cn.tex)
-- [中文数学推导 PDF](wcawe-theory-cn.pdf)
-- [C++ 代码实现规范](wcawe-implementation-skill.md)
-- 论文：R. D. Slone, R. Lee, J.-F. Lee, Well-conditioned asymptotic waveform evaluation for finite elements, IEEE TAP, 2003, DOI 10.1109/TAP.2003.816321。
+## 由公式定位到源码
 
-LaTeX/PDF 是数学定义和代码验收的权威版本；本文件是工程入口。
+以 $t=f/f_*-1$ 写 $A(t)x=b(t)$。$A_r\in\mathbb C^{N\times N}$，$b_r\in\mathbb C^N$ 的无损频率律见[公共展开](paper-reproduction.md)。使用论文的一基列号，$n$ 为即将构造的列。已知 $V_{n-1}$ 与上三角 $U_{n-1}$，对 $1\le w\le m<n$ 定义长度 $\ell=n-m$ 的连续主子块与校正向量
 
-在本机进入该目录后，使用以下 MiKTeX XeLaTeX 命令运行两次，可重建目录、引用和 PDF：
+$$
+B_j=U[j:j+\ell-1,\ j:j+\ell-1],\qquad
+p_w(n,m)=B_w^{-1}\cdots B_m^{-1}e_\ell .
+$$
 
-```powershell
-$xelatex = 'C:\Users\30297\AppData\Local\Programs\MiKTeX\miktex\bin\x64\xelatex.exe'
-& $xelatex -interaction=nonstopmode -halt-on-error wcawe-theory-cn.tex
-& $xelatex -interaction=nonstopmode -halt-on-error wcawe-theory-cn.tex
+[UpperTriangularBlockAction::applyToLastUnitVector](../../../src/sweep/wcawe/UpperTriangularBlockAction.cpp) 从末单位向量开始，按 $j=m,m-1,\ldots,w$ 逆序回代，C++ 首下标为 $j-1$，不显式求逆。子块一般不交换。
+
+首列 $A_0\tilde v_1=b_0$。对 $n\ge2$，[assembleCorrectedRhs](../../../src/sweep/wcawe/PolynomialWcaweRecurrence.cpp) 实现
+
+$$
+A_0\tilde v_n=
+\sum_{m=1}^{\min(d_b,n-1)} b_m e_1^T p_1(n,m)
+-A_1v_{n-1}
+-\sum_{m=2}^{\min(d_A,n-1)} A_m V_{n-m}p_2(n,m).
+$$
+
+RHS 校正取 $p_1$ 的首元素，矩阵校正取整个 $p_2$。系数 $A_1$ 单独作用于上一列。若手工把 $U$ 换为单位矩阵，并传入未归一化的普通矩历史，则公式还原普通 AWE 卷积。不应把已归一化历史当作原始矩。高阶质量项为零时，[稀疏校正](../../../src/sweep/wcawe/WcawePortCorrection.hpp)只组合端口迹，其余阶使用完整算子。
+
+[WellConditionedBasisBuilder::appendCandidate](../../../src/sweep/wcawe/WellConditionedBasisBuilder.cpp) 做两遍 Hermitian MGS，累加两次内积并以剩余二范数填对角，得到 $\widetilde V_n=V_n U_n$。这使 $V_n^H V_n\approx I$。在线按原文式 (5) 和 Algorithm 1 使用普通转置，[projectPolynomial 与 solveReduced](../../../src/sweep/wcawe/WcaweProjection.cpp) 解
+
+$$
+\left[\sum_{m=0}^{d_A}t^m V^TA_mV\right]z
+=\sum_{m=0}^{d_b}t^m V^Tb_m .
+$$
+
+逐阶预投影，在线 Horner 求值。使用 `max(3,q)` 个系数以保留二次体项。检查每个保留模是否与展开点在同一截止分支，缺少该分支时拒绝求值。目标频率的观察投影按真实功率因子归一化。
+
+```text
+在首末输出频率中点装配 A0，建立一个可复用的求解会话
+对每个活动入射列，准备该列的 b0 和高阶 RHS 系数
+对 n = 1 … q
+    从已接受的 U、V 组装校正 RHS，求解并核对原始展开点方程
+    检查式 (7) 残差，做两遍 MGS，检查式 (8) 及 Gram 偏差
+    出现相关方向时停止该列，其他活动列可继续
+按列预投影同一多项式，逐频解小系统并恢复 S
 ```
 
-其他机器若已将 XeLaTeX 加入 `PATH`，可直接把 `$xelatex` 替换为 `xelatex`。
+## 端口坐标与求解统计
 
-## 核心结论
+[WcaweSweep::run](../../../src/sweep/wcawe/WcaweSweep.cpp) 默认 `--wcawe-order 12`、`--wcawe-drop-tolerance 1e-12`。首末输出频率算术平均为唯一展开点，即使该中心不在输出网格上。旧 `--wcawe-expansion` 只作兼容记录。无损外积可用双通道或全矩阵。显式 TFE 要求 `--s-output matrix --tfe-modes-per-port 1`、传播信号模和原生参考面。
 
-WCAWE 直接处理展开点附近的多项式系统
+[WcaweMatrix.cpp](../../../src/sweep/wcawe/WcaweMatrix.cpp) 的 `electricExpansion` 使用未按功率缩放的电场迹。令 $x=\sqrt2 D(f)y$，$y$ 为显式[紧凑系统](../transfinite-element/README.md)解，$D$ 内部为 1，端口行尺度 $s_p=\sqrt{\omega\mu_0/Y_p}$。将紧凑方程左乘 $\sqrt2 D^{-1}$ 后，端口对角为 $\mathrm iY_p$，单位入射驱动为 $2\mathrm iY_p\sqrt2 s_p$。由此可直接复用外积 Taylor 系数，耦合取端口坐标单位向量。恢复时信号行除以 $\sqrt2 s_p$ 再扣单位入射。真实残差按该电场迹方程计算。它与功率坐标残差相差行缩放，不能逐值当成同一范数。
 
-$$
-\left(\sum_{i=0}^{d_A}\sigma^i A_i\right)x(s)
-=\sum_{k=0}^{d_b}\sigma^k b_k,\qquad \sigma=s-s_0.
-$$
+- 默认按列求解。`BPFEM_WCAWE_BATCH_WIDTH` 只识别 2、4 的批宽请求。后端须支持带校验的批量求解，开启独立矩检查时宽度固定 1。[batchWidth](../../../src/sweep/wcawe/WcaweExpansion.hpp) 对每个额外入射列估计 $N(q+7)+2q^2$ 个复数，额外列预算共 640 MiB。该数不含共享矩阵、因子和后端工作区。剩余 3 列拆为 2+1。批量回代仍按列构造各自的 $V,U$。
+- [离线校验](../../../src/sweep/wcawe/WcaweOffline.cpp) 将原始方程求解容差取用户值与 $10^{-10}$ 中较严者。支持残差修正的后端在 `ResidualTooLarge` 时通过 [refineResidual](../../../include/bpfem/linalg/FactorizedSolveSession.hpp) 最多追加两次标量回代 $A_0\Delta x=b-A_0x$，每次重新核验原方程。该修正和库内部精化分开。超限不得发布为成功。
+- 逐步递推检查 $\|A_0\tilde v_n-r_n\|_2/\max(\|r_n\|_2,10^{-300})\le10^{-10}$，$r_n$ 为校正右端。Gram 元素最大偏差上限 $10^{-10}$。MGS 余量不超过 $\tau\max(\|\tilde v_n\|_2,1)$ 时停止，子块回代也有带绝对下限的对角保护。检查 `wcawe_termination_reason`、`wcawe_breakdown_order` 和实际维数。非有限、超差或空基是错误，相关性导致的合法非空前缀可以发布。
+- `--wcawe-check-moments` 额外求当前保留维数个普通矩并逐个检查 $\|(I-VV^H)x_k\|_2/\max(\|x_k\|_2,10^{-300})$，超过 $10^{-8}$ 报错。`full_moment_projection_error` 记录该值。`wcawe_moment_matching_error` 反映内部递推与基关系，两者都不能代替逐频误差。`--wcawe-residual-diagnostics` 和 `--report-true-residual` 见[残差报告](paper-reproduction.md#论文模式的真实残差报告)。
+- 根级回代调用按批次去重，矩阵 `local_orders` 为各列实际保留维数。`wcawe_linear_solves` 有跟踪记录时，分别统计原始 RHS、独立矩 RHS 和额外精化量。后端调用数、全阶 RHS 数、小块三角回代数和在线求解数是不同量。显式 TFE 矩阵路径在最后一组构基后释放分解，投影和场恢复仍保留所需算子。
 
-它不对多项式系统做扩维线性化。真正的 WCAWE 也不是先生成完整传统 AWE 矩再做 QR，而是在生成第 n 个候选向量时，使用已经形成的正交基 V 和上三角矩阵 U 构造校正项。
+## 代价与复核
 
-论文的三个核心关系是：
+一个入射列、目标 $q$、实际 $r$、多项式次数 $d$。主存储含基 $O(Nq)$、上三角缓冲 $O(q^2)$ 和降阶矩阵 $O(dr^2)$。MGS 为 $O(Nq^2)$。第 $n$ 列对每个 $m$ 的 $p_w$ 要做 $m-w+1$ 次、大小 $n-m$ 的三角求解，另计稀疏矩阵作用与校正组合。在线每点每列约 $O(dr^2+r^3)$。扩大阶数同时提高局部多项式次数，无法保证全带误差单调下降。
 
-1. 候选矩阵、正交基与上三角矩阵满足 V_n = Vtilde_n U_n^{-1}。
-2. 校正项 P_Uw(n,m) 是 U 的连续主子块逆的有序乘积。
-3. 第 n 阶候选向量必须按论文式 (7) 读取 U_{n-1} 和 V_{n-1}，随后用 MGS 更新 U 的第 n 列。
+沿用[公共变量](../../algorithms/README.md#最小配对算例)。第一条增加了矩核验，计时不可与普通基线直接比较。第二条对应 W_5_0，基线 20 个复数相对同网格显式 Direct 的最大差 1.45e-12。第三条另需 MUMPS 支持。
 
-当 U=I 时，校正递推退化为传统 AWE；论文实际选择 MGS 系数作为 U。W 表示 well-conditioned，不是频率权重或端口权重。
+```powershell
+& $exe @io @pd @outer --sweep wcawe --s-output legacy --sweep-points 5 --wcawe-order 16 --wcawe-check-moments
+& $exe @io @pd @modal --sweep wcawe --s-output matrix --sweep-points 5 --wcawe-order 16
+& $exe @io @modal --sweep wcawe --s-output matrix --sweep-points 5 --wcawe-order 16 --linear-solver mumps --mumps-mode incore
+```
 
-## 禁止实现
-
-以下路径不能宣称为 Slone 2003 WCAWE：
-
-- 先完整生成传统 AWE 矩，再统一做 QR/MGS。
-- 在传统递推中直接使用归一化历史向量，却没有 U 子块逆乘积校正。
-- 只用 X≈VR、cond(V)≈1 或基正交性作为论文一致性证明。
-- 将 MGS 的 Hermitian 内积与论文复对称 Galerkin 的 transpose 投影混为同一运算。
-
-## 模块输入
-
-- 多项式矩阵系数 A_0...A_dA，按同一 σ 约定构造。
-- 激励系数 b_0...b_db，包含频变端口激励导数。
-- 展开点 s_0 和目标阶数 q。
-- 支持 A_0 一次分解、多 RHS 回代的稀疏求解器。
-- MGS、再正交和 breakdown 阈值。
-- 明确的复对称 Galerkin 投影约定及端口观测接口。
-
-## 模块输出
-
-- 良条件基 V_q，列长度保持为原 FEM DOF。
-- 论文式 (8) 的上三角矩阵 U_q。
-- 每阶 P_U1/P_U2 三角回代和校正来源记录。
-- 投影后的多项式 reduced model。
-- 复数 S11/S21 和按需场重构。
-- 式 (7) 递推残差、式 (8) 关系残差、正交性、矩匹配、条件数、时间和峰值内存诊断。
-
-## 推荐模块边界
-
-- PolynomialWcaweRecurrence：按论文式 (7)–(9)逐阶生成候选向量。
-- UpperTriangularBlockAction：以三角回代计算校正乘积作用，禁止显式求逆。
-- WellConditionedBasisBuilder：执行 MGS、再正交、U 更新和 breakdown。
-- GalerkinReducedModel：统一投影、在线求解、S 参数和场重构。
-- WcaweDiagnostics：记录论文关系残差和性能数据。
-
-## 历史 P1 代码审计结论
-
-本节记录旧 P1 配置。现行 WCAWE CLI 使用高阶 Taylor 系数构基，在线投影同一组多项式，见[公式复现](paper-reproduction.md)。
-
-当前 `WcaweSweep` 已不再调用 `generateLosslessMoments()` 或保存完整传统 AWE 矩。它通过 `PolynomialWcaweRecurrence` 逐阶组装论文式 (7)，用 `UpperTriangularBlockAction` 对式 (9) 的连续主子块执行逆序三角回代，并在每次 MGS 后立即把系数写入固定步长 `U`，供下一阶候选使用。
-
-当前实现已通过非单位复杂 `U` 的乘积顺序、`U=I` 退化、式 (7)、式 (8)、矩子空间匹配、朴素归一化递推反例和 breakdown 停止测试，可以标记为论文一致的单展开点 P1 WCAWE。当前限制仍是无损材料、P1 端口色散和单展开点；在线阶段使用精确投影后的 K/M/端口频率律，属于论文基上的工程扩展。
-
-30 万四面体网格、90–100 GHz、101 点、q=12、numerical port 的工程结果为：S11/S21 对 HFSS 幅值相对 L2 约 0.774%/0.990%，95 GHz 复数 direct 相对误差约 7.9e-13/9.2e-14，1 次数值分解和 12 次回代。q=20/30/40 均保持递推与正交稳定，但宽带误差没有单调改善，因此该算例尚不足以宣称 WCAWE 相对 GAWE/MGAWE 有精度优势。
-
-## 可靠性验证
-
-- U=I 退化测试：逐列恢复传统 AWE，误差不高于 1e-12。
-- Vtilde≈VU：Frobenius 相对误差不高于 1e-12。
-- 式 (7) 递推残差不高于 1e-11。
-- V^H V≈I：正交误差不高于 1e-11。
-- 小型多项式系统至少前 q 个系统矩相对误差不高于 1e-10。
-- 必须包含一个能区分论文 WCAWE 与无校正朴素递推的反例。
-- 基向量不得扩维；复对称 T 投影与 Hermitian H 投影必须分别验证。
-- 工程验收比较 direct FEM 与 HFSS `IOStructure_S_parameters.csv` 的复数 S11/S21，以相对 L2 误差为主，深零点另报绝对幅值误差。
+[WcaweRecurrence.cpp](../../../tests/fastsweep/WcaweRecurrence.cpp) 检查非对角子块次序、普通矩子空间、朴素递推反例、稀疏校正和击穿。[详细实现设计](wcawe-implementation-skill.md)、[数学推导](wcawe-theory-cn.tex)及 [PDF](wcawe-theory-cn.pdf) 保留原设计依据。早期 P1 的历史实测见[校验记录](validation.md)，与高阶 Taylor、显式 TFE 和按需精化路径应分别报告。

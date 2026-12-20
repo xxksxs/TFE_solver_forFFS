@@ -1,5 +1,5 @@
 #include "ModalDirect.hpp"
-#include "PortBatch.hpp"
+#include "../PortBatch.hpp"
 
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/fastsweep/FastSweepDiagnostics.hpp"
@@ -71,6 +71,7 @@ SweepResult runModalDirect(const std::vector<double>& frequencies, const SweepCo
             worst.absoluteResidual = std::max(worst.absoluteResidual, solved.absoluteResidual);
             fastsweep::SweepResidualSample sample;
             sample.frequencyHz = f;
+            sample.nearCutoff = system.nearCutoff(f);
             sample.trueRelative = solved.residual;
             sample.trueAbsolute = solved.absoluteResidual;
             columns[k].residualSamples.push_back(sample);
@@ -107,6 +108,7 @@ SweepResult runModalDirect(const std::vector<double>& frequencies, const SweepCo
     if (ctx.hasOutput()) {
         const auto sink = ctx.output();
         if (ctx.fullSMatrix) {
+            for (const auto& column : columns) diag.mergeResiduals(column);
             sink->diagnostics(diag);
             for (std::size_t i = 0; i < n; ++i) sink->diagnostics(columns[i], i);
         } else {

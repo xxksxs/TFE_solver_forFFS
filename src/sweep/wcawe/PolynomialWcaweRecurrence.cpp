@@ -67,18 +67,15 @@ double recurrenceResidual(const PolynomialWcaweModel& model,
     for (std::size_t i = 0; i < residual.size(); ++i) {
         residual[i] -= rhs[i];
     }
-    return norm2(residual) / std::max(norm2(rhs), 1.0e-300);
+    const double rhsNorm = norm2(rhs);
+    if (!std::isfinite(rhsNorm)) {
+        throw std::runtime_error("WCAWE: non-finite corrected RHS norm");
+    }
+    return norm2(residual) / std::max(rhsNorm, 1.0e-300);
 }
 
-// 校验通用多项式模型和构建选项的基本契约。
-void validateInputs(const PolynomialWcaweModel& model,
-                    const WcaweBuildOptions& options) {
-    if (model.fullDimension == 0 || model.matrixDegree < 1
-        || !model.applyA0 || !model.rhsCoefficientAt) {
-        throw std::invalid_argument(
-            "PolynomialWcaweRecurrence: incomplete polynomial model");
-    }
-    if (model.applyHigherOrder.size() != model.matrixDegree) {
+void validateMatrixOperators(const PolynomialWcaweModel& model) {
+    if (model.matrixDegree < 1 || model.applyHigherOrder.size() != model.matrixDegree) {
         throw std::invalid_argument(
             "PolynomialWcaweRecurrence: matrix degree does not match operator count");
     }
@@ -88,6 +85,16 @@ void validateInputs(const PolynomialWcaweModel& model,
                 "PolynomialWcaweRecurrence: matrix coefficient operator is empty");
         }
     }
+}
+
+// 校验通用多项式模型和构建选项的基本契约。
+void validateInputs(const PolynomialWcaweModel& model,
+                    const WcaweBuildOptions& options) {
+    if (model.fullDimension == 0 || !model.applyA0 || !model.rhsCoefficientAt) {
+        throw std::invalid_argument(
+            "PolynomialWcaweRecurrence: incomplete polynomial model");
+    }
+    validateMatrixOperators(model);
     if (options.requestedOrder < 1
         || !std::isfinite(options.breakdownTolerance)
         || options.breakdownTolerance <= 0.0
@@ -133,9 +140,16 @@ std::vector<Complex> PolynomialWcaweRecurrence::assembleCorrectedRhs(
     double singularTolerance,
     std::uint64_t* triangularSolveCount) {
     const StageTimer timer(&RunProfile::wcaweCorrectedRhs);
-    if (n < 1 || n > stride || static_cast<int>(basis.size()) != n - 1) {
+    if (n < 1 || n > stride || basis.size() != static_cast<std::size_t>(n - 1)
+        || model.fullDimension == 0
+        || std::any_of(basis.begin(), basis.end(), [&](const auto& v) {
+               return v.size() != model.fullDimension;
+           })) {
         throw std::invalid_argument(
             "PolynomialWcaweRecurrence: inconsistent order in corrected RHS");
+    }
+    if ((n == 1 || (model.rhsDegree && !model.addSparseRhs)) && !model.rhsCoefficientAt) {
+        throw std::invalid_argument("PolynomialWcaweRecurrence: missing RHS coefficient operator");
     }
     if (n == 1) {
         std::vector<Complex> rhs = model.rhsCoefficientAt(0);
@@ -143,15 +157,21 @@ std::vector<Complex> PolynomialWcaweRecurrence::assembleCorrectedRhs(
         return rhs;
     }
 
+    validateMatrixOperators(model);
     std::vector<Complex> rhs(model.fullDimension, Complex(0.0, 0.0));
-    const int maxRhsOrder =
-        std::min(static_cast<int>(model.rhsDegree), n - 1);
+    const auto checkAccumulator = [&] {
+        if (rhs.size() != model.fullDimension) {
+            throw std::runtime_error("WCAWE sparse accumulator changed the corrected RHS dimension");
+        }
+    };
+    const int maxRhsOrder = static_cast<int>(std::min<std::size_t>(model.rhsDegree, n - 1));
     for (int m = 1; m <= maxRhsOrder; ++m) {
         const auto action = UpperTriangularBlockAction::applyToLastUnitVector(
             upperTriangularU, stride, n - 1, n, m, 1,
             singularTolerance, triangularSolveCount);
-        if (model.addSparseRhs && std::isfinite(action.front().real()) && std::isfinite(action.front().imag())) {
+        if (model.addSparseRhs) {
             model.addSparseRhs(static_cast<std::size_t>(m), action.front(), rhs);
+            checkAccumulator();
             continue;
         }
         std::vector<Complex> coefficient =
@@ -166,15 +186,15 @@ std::vector<Complex> PolynomialWcaweRecurrence::assembleCorrectedRhs(
     validateVector(combination, model.fullDimension, "WCAWE A1 operator");
     addScaled(rhs, combination, Complex(-1.0, 0.0));
 
-    const int maxMatrixOrder =
-        std::min(static_cast<int>(model.matrixDegree), n - 1);
+    const int maxMatrixOrder = static_cast<int>(std::min<std::size_t>(model.matrixDegree, n - 1));
     for (int m = 2; m <= maxMatrixOrder; ++m) {
         const auto action = UpperTriangularBlockAction::applyToLastUnitVector(
             upperTriangularU, stride, n - 1, n, m, 2,
             singularTolerance, triangularSolveCount);
-        if (model.subtractSparseCombination &&
-            model.subtractSparseCombination(static_cast<std::size_t>(m), basis, action, rhs)) {
-            continue;
+        if (model.subtractSparseCombination) {
+            const bool applied = model.subtractSparseCombination(static_cast<std::size_t>(m), basis, action, rhs);
+            checkAccumulator();
+            if (applied) continue;
         }
         if (model.applyCombination) {
             if (const auto applied = model.applyCombination(static_cast<std::size_t>(m), basis, action)) {
@@ -193,6 +213,7 @@ std::vector<Complex> PolynomialWcaweRecurrence::assembleCorrectedRhs(
         validateVector(higherOrder, model.fullDimension, "WCAWE higher-order operator");
         addScaled(rhs, higherOrder, Complex(-1.0, 0.0));
     }
+    validateVector(rhs, model.fullDimension, "WCAWE corrected RHS");
     return rhs;
 }
 

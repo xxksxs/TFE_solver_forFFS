@@ -6,6 +6,11 @@ namespace fem::sweep::mgawe {
 
 inline constexpr double residualTolerance = 1.0e-2;
 
+// Local orders and aggregate retained/deflated counts are signed int.
+// Check the complete request before allocating the first full-order vector.
+std::size_t checkedMomentCount(const MgaweOptions& options, std::size_t points,
+                               std::size_t incidents = 1);
+
 struct ExpansionChoice {
     double frequency = 0.0;
     double maxResidual = 0.0;

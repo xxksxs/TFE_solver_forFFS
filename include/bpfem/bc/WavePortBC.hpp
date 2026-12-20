@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bpfem/bc/IBoundaryCondition.hpp"
+#include "bpfem/fem/PortModeSolver.hpp"
 
 namespace fem::bc {
 
@@ -13,18 +14,18 @@ std::complex<double> unitPowerWavePortCoefficient(const PortMode& mode, double f
 // Wave-port boundary condition.
 //
 // Reads the project's port list from AssemblyContext::project and consumes
-// either the multi-mode (TFE) or single-mode (NPM, APM) entry that the
-// caller has populated in PortModeSolver. For each retained mode it adds
+// either the legacy multi-mode TFE or single-mode entry prepared in
+// PortModeSolver. For a propagating TE mode the contributions are
 //
 //   matrix  +=  +j * (beta / mu_r) * m * m^T       // rank-1 absorber
-//   rhs     +=  2j * (beta / mu_r) * a_inc * m     // 2-way Robin source
+//   rhs     +=  2j * (beta / mu_r) * s * a_inc * m // 2-way Robin source
 //
 // On the propagating branch beta² = eps_r * mu_r * k0² - k_c².
-// Undriven outgoing TE modes use beta = -j * sqrt(-beta²) below cutoff.
-// Here m = couplingWeights, k_c² is the transverse geometry eigenvalue, and a_inc
-// is built from PortDefinition::magnitudeW / phaseDeg combined with the
-// per-frequency Poynting normalization factor `s = 1 / sqrt(P_norm)` so
-// that S parameters come out in sqrt(W).
+// Outgoing TE terminations use beta = -j * sqrt(-beta²) below cutoff.
+// Here m = couplingWeights and k_c² is the transverse geometry eigenvalue.
+// The factor s = 1 / sqrt(P_norm) converts incident power-wave amplitude
+// a_inc = sqrt(magnitudeW) * exp(j * phaseRad) to a field coefficient.
+// Power waves have units of sqrt(W). Their ratios S_ij are dimensionless.
 class WavePortBC : public IBoundaryCondition {
 public:
     WavePortBC() = default;

@@ -12,7 +12,13 @@ from pathlib import Path
 from run_output_identity import read_s_matrix
 
 
-HFSS_DATA_TYPE = re.compile(r"\s*!\s*(modal|terminal)\s+data\s+exported\s*", re.IGNORECASE)
+# ReportSetup exports may append the HFSS solution identifier to the marker.
+# Match the whole declaration so narrative comments cannot select a wave type.
+HFSS_DATA_TYPE = re.compile(
+    r"\s*!\s*(modal|terminal)\s+data\s+exported"
+    r"(?:\s+via\s+HFSS\s+ReportSetup\s+\w+\s*:\s*\w+)?\s*",
+    re.IGNORECASE,
+)
 
 
 def read_touchstone(path):

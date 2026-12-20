@@ -1,6 +1,7 @@
 #include "bpfem/sweep/alps/AlpsSweep.hpp"
 
 #include "AlpsSupport.hpp"
+#include "../BacksolveWindow.hpp"
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
 #include "bpfem/fastsweep/PolynomialPortMomentBuilder.hpp"
@@ -37,12 +38,13 @@ AlpsSweep::LocalPadeModel AlpsSweep::buildLocalModel(
     const linalg::SolverConfig& solverConfig, Logger* log) {
     const auto linearizationStarted = std::chrono::steady_clock::now();
     auto linearization = fastsweep::PolynomialPortMomentBuilder::buildLosslessLinearization(
-        project_, assembler_, portModeSolver_, affine_, expansionFrequencyHz, portVectors_);
+        project_, assembler_, portModeSolver_, *affine_, expansionFrequencyHz, portVectors_);
     portLinearizationSec_ += std::chrono::duration<double>(
         std::chrono::steady_clock::now() - linearizationStarted).count();
 
     linalg::FactorizedSolveSession solveSession(
         solver, linearization.matrixAtExpansion, solverConfig);
+    detail::BacksolveWindow work(solver);
     alps::snapshot(log, "pade_factorized");
     Vector rightStart;
     {
@@ -57,7 +59,7 @@ AlpsSweep::LocalPadeModel AlpsSweep::buildLocalModel(
     const auto rightHandSide = [&](const Vector& state) {
         const auto field = alps::fieldPart(state, static_cast<std::size_t>(fullDim_));
         auto rhs = fastsweep::PolynomialPortMomentBuilder::applyLosslessFirstOrderMatrix(
-            affine_, linearization, portVectors_, field);
+            *affine_, linearization, portVectors_, field);
         for (std::size_t i = 0; i < rhs.size(); ++i) {
             rhs[i] = -rhs[i] + linearization.rhs1[i] * state.back();
         }
@@ -85,13 +87,13 @@ AlpsSweep::LocalPadeModel AlpsSweep::buildLocalModel(
         rhsBatch.reserve(2);
         rhsBatch.push_back(std::move(rightRhs));
         rhsBatch.push_back(std::move(leftRhs));
-        auto solved = solveSession.solveBatch(rhsBatch);
+        auto solved = work.solveBatch(solveSession, rhsBatch);
         rhsBatch.clear();
         for (const auto& solution : solved) {
             linalg::requireConverged(solution, solver.name());
         }
         Vector leftImage = fastsweep::PolynomialPortMomentBuilder::applyLosslessFirstOrderMatrix(
-            affine_, linearization, portVectors_, solved[1].field);
+            *affine_, linearization, portVectors_, solved[1].field);
         for (auto& value : leftImage) {
             value = -value;
         }
@@ -131,6 +133,7 @@ AlpsSweep::LocalPadeModel AlpsSweep::buildLocalModel(
     romProjectionSec_ += poleSec;
     orthogonalizationSec_ += std::max(
         0.0, totalLanczosSec - (lanczosOperatorSec_ - operatorBefore) - poleSec);
+    work.report(backsolves_);
     return local;
 }
 

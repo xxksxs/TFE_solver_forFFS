@@ -80,7 +80,8 @@ void Parser::validate() {
         && (options.mgaweAdaptiveTrueResidual
             || (options.sweepStrategy != SweepStrategy::Mgawe && options.sweepStrategy != SweepStrategy::Wcawe
                 && !(alps && options.alpsModel != "pade")))) {
-        throw std::runtime_error("--report-true-residual requires a MGAWE or WCAWE paper mode, or projected/block/ritz ALPS");
+        throw std::runtime_error("--report-true-residual requires MGAWE, WCAWE or projected/block/ritz ALPS"
+                                 " and cannot be combined with --mgawe-adaptive-true-residual");
     }
     options.matrixFieldsRequested = (fieldWritingSpecified && options.writeAllFields)
         || options.fieldOutputOrder > 0 || options.fieldIncidentChannel.has_value();

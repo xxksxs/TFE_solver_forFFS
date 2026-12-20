@@ -1,11 +1,12 @@
 # =====================================================================
-# Build trees (CMake out-of-source). Anything called build*/ is treated
-# as throwaway. Recreate with `cmake -S . -B build_mkl ...` etc.
+# Repository-root outputs only. Ignored paths can contain hand-built
+# evidence and are not permission to delete or regenerate their contents.
 # =====================================================================
-build/
-build_*/
-cmake-build-*/
-out/
+/build/
+/build_*/
+/cmake-build-*/
+/out/
+/tmp/
 
 # CMake generated artefacts that may leak outside build/ on some setups.
 CMakeCache.txt
@@ -14,25 +15,24 @@ CMakeScripts/
 cmake_install.cmake
 CTestTestfile.cmake
 install_manifest.txt
-Testing/
-!/docs/testing/
+/Testing/
 *.cmake.in.cache
 
 # =====================================================================
 # Solver run outputs. `--out result` is the stable root, with per-sweep
 # subdirectories such as result/result_AWE regenerated on each run.
 # =====================================================================
-result/
-result_*/
-results/
-results_*/
+/result/
+/result_*/
+/results/
+/results_*/
 
 # Loose output files written next to the binary on smoke runs.
 *.crash.log
-run.log
-run.json
-field_last.vtu
-s_parameters.csv
+/run.log
+/run.json
+/field_last.vtu
+/s_parameters.csv
 
 # =====================================================================
 # IDE / editor metadata.
@@ -119,12 +119,12 @@ Thumbs.db
 # =====================================================================
 # Project specific.
 # =====================================================================
-build_log.txt
+/build_log.txt
 *_stdout.log
-*_stdout.txt
+/*_stdout.txt
 
 # Generated HFSS comparison reports. Keep the raw HFSS reference CSV files.
-hfss_*_comparison.csv
-hfss_*_comparison.svg
-hfss_*_summary.csv
-hfss_*_notes.txt
+/hfss_*_comparison.csv
+/hfss_*_comparison.svg
+/hfss_*_summary.csv
+/hfss_*_notes.txt

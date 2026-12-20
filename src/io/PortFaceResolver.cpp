@@ -191,8 +191,14 @@ std::vector<std::set<int>> PortFaceResolver::adjacentVolumeBodies(
         auto key = triangle.vertexIds;
         std::sort(key.begin(), key.end());
         const auto [entry, inserted] = portTriangles.emplace(key, PortTriangle{port->second, {}});
-        if (!inserted && entry->second.port != port->second) {
-            throw std::runtime_error("A mesh triangle is shared by different ports");
+        if (!inserted) {
+            if (entry->second.port != port->second) {
+                throw std::runtime_error("A mesh triangle is shared by different ports");
+            }
+            throw std::runtime_error("Duplicate surface triangle on AEDT port "
+                + std::to_string(project.ports[port->second].id) + " (nodes "
+                + std::to_string(key[0]) + ", " + std::to_string(key[1]) + ", "
+                + std::to_string(key[2]) + ")");
         }
         portNodes.insert(key.begin(), key.end());
     }

@@ -1,189 +1,67 @@
-# 线性求解器与扫频
+# 线性求解器与扫频优化
 
-本文给出线性求解器、本征求解器与扫频策略的完整升级方案。
+本页记录优化时应保持的约束、测量方法和待研究方向。命令行由[参数参考](../cli-reference.md)维护，后端能力查[求解器选择](../architecture/solver-selection.md)，算法定义查[扫频专题](../algorithms/README.md)。早期路线中的命令、性能目标和接口草案不能直接当作当前行为。
 
-## 1. 现状
+## 1. 先区分求解工作量
 
-- **直接求解**：`MklPardisoSolver` 复对称（`mtype = 6`），symbolic 复用，扫频时只重数值分解。
-- **迭代求解**：`BiCGStabSolver` 无预处理；`primitives/linear-algebra.md` 已经指出"高残差时结果不可信"。
-- **扫频**：`Application.cpp` 走 `buildFrequencies(...)` 均匀离散；逐频点重装、重分解、重求解。
-- **本征**：无谐振 / 端口本征 / 特征模求解。
+沿[运行调度](../../src/app/SimulationRunner.cpp)追踪[稀疏后端工厂](../../src/factory/SparseSolverFactory.cpp)与[扫频策略工厂](../../src/factory/SweepStrategyFactory.cpp)。前者决定线性系统怎么解，后者决定需要解哪些系统。比较前，先按[验证流程](../validation/validation-workflow.md)确定同一组端口方程、物理信号通道、输出频率与精度目标。
 
-## 2. 直接求解器升级
+| 路径 | 主要工作 | 优化时应分别观测 |
+|---|---|---|
+| Direct | 每个频点建立全阶系统，矩阵模式逐个单位入射 | 装配、结构分析、数值分解、回代列数与调用数。相同结构不代表相同数值因子 |
+| AWE、GAWE、MGAWE、WCAWE | 展开点处的全阶求解，随后有矩、基或 Padé 近似 | 实际展开点、每列局部阶数、保留秩、矩检查与精化。原始矩、残差矩与校正递推分别验证 |
+| Block ALPS | 初始块与后续保留方向的全阶求解，在线共享小矩阵 | 块步、块宽、Ritz 收敛、预检及回退、共享维数、逐频稠密分解与右端数。固定和自适应分开测 |
+| VF | 在实际训练、探测及验证点求全阶复数矩阵，拟合后输出 | 不同求解频率、导数成本、采样预算、盲检结果和最终输出点数。只测拟合求值不能代表全流程 |
 
-| 项 | 现状 | 目标 |
-|----|------|------|
-| 矩阵类型 | 复对称（mtype 6） | 同时支持复非对称（13）以处理各向异性/旋磁/PML/SIBC |
-| 重排序 | 默认 | 可选 METIS / nested dissection / RCM；提供 `--reorder` |
-| 多 RHS | 单 RHS | 支持 N 端口 / N 平面波一次求解（PARDISO `nrhs`） |
-| Out-of-core | 无 | 大模型时启用 OOC（PARDISO 64-bit + iparm[59]=2） |
-| Iterative refinement | 默认 | 控制 `iparm[7]` 与 `iparm[10]` 提升复对称病态系统稳定性 |
-| Pivot 控制 | 默认 | 暴露 `iparm[12]` 给 CLI / 配置 |
-| 64-bit indexing | 32-bit | 大于 ~2 ⁄ 3 亿非零元时切到 ILP64 |
-| 备选直接核 | 无 | 集成 MUMPS、SuperLU_DIST、STRUMPACK 之一作为开源后端 |
+用 `run.json` 和 `timing.json` 取真实计数。[输出约定](../primitives/output.md#时间与内存)说明计时范围和单位。完整矩阵只把共享工作计一次。两路分别启动进程时应保留逐路原始记录，并另列两路耗时之和与两次峰值中的较大值。
 
-## 3. 迭代求解器升级（Phase 1 重点）
+## 2. 直接法与存储
 
-`BiCGStabSolver` 在频域 curl-curl 系统上几乎不可用，因为这类矩阵是 *indefinite* 的（`A = K − k₀² M`），普通预处理无法使其变好。商业级求解器普遍使用 *AMS / HX 预处理 + GMRES/FGMRES*：
+PARDISO 与 MUMPS 都已接入。内存内、外存及 MUMPS 的 BLR 各有运行和精度条件。多右端分解复用、一次批量回代、逐列残差校正是三种不同能力，不能只依据调用次数推断计算减少。以[分解能力接口](../../include/bpfem/linalg/IFactorizedSparseSolver.hpp)和[会话](../../include/bpfem/linalg/FactorizedSolveSession.hpp)为准。
 
-- **AMS (Auxiliary-space Maxwell Solver, Hiptmair-Xu)**：把 H(curl) 系统通过梯度算子 G、单位插值 P 与节点 H¹ 系统耦合，再分别用 AMG 处理三个 H¹ 子系统。
-- **HX 预处理（Hiptmair-Xu 1998 ~ 2007）**：是 AMS 的更通用版本，在 H(curl) 与 H(div) 上都成立。
+- 修改稀疏结构或排序时，分别记录原矩阵行数与上三角槽数、后端提供的因子或工作区统计、进程基线和峰值。区分估算和实测。未报告的因子非零元或最大波前阶数应留空。
+- 修改缓冲区时，按时间顺序检查单元缓存、CSR、格式转换副本、分析和数值因子、回代工作区与全阶基的共存。分解后的释放不会降低分解期间已经达到的峰值。借用输入值区的范围受构建、库版本、精化与误差分析控制，参见[MUMPS 约束](../architecture/solver-selection.md#mumps-输入内存的生命周期)。
+- 换接口宽度时逐项核对全局编号、行指针、非零元数、批量向量乘积和库端整型。后端支持 64 位整数不足以证明整条链路能容纳超大矩阵。
+- 当前 [PARDISO 路径](../../src/linalg/MklPardisoSolver.cpp)使用复对称类型 6。[线性代数约定](../primitives/linear-algebra.md)中上三角按普通转置镜像。若将来支持复非对称矩阵，需要连同存储、装配、投影和场读出重新验证。更改库的矩阵类型参数无法单独完成迁移。
 
-落地路径：
+## 3. 迭代法与预条件
 
-- 引入 *hypre* 或 *PETSc + ML/AMG/GAMG* 第三方库，复用其 AMS 实现（hypre `HYPRE_AMSCreate`）。
-- 自实现轻量版本：依靠 `EdgeTopology` 提供 *离散梯度* `G : H¹ → H(curl)`、*节点位置* 与 AMG 算子；这是中长期工作。
-- Krylov 外层使用 GMRES / FGMRES，允许变预处理。
+已有重启 GMRES、BiCGSTAB 以及 Jacobi、ILU(0)、重叠 Schwarz。右预条件器按[接口](../../include/bpfem/linalg/IPreconditioner.hpp)提供 $M^{-1}x$，准备状态必须对应实际矩阵。Schwarz 可借助局部直接求解器，不能将局部因子数等同于全局直接分解次数。
 
-任务列表：
+验证预条件收益时，固定线性容差、矩阵、RHS、重启长度与迭代预算。分列记录准备成本、应用次数、矩阵乘、真实收敛状态和原方程残差。迭代次数降低时还应检查预条件器内存和总时间。靠近谐振或接近奇异时加入独立参考，见[残差判读](../validation/residual-expectations.md)。
 
-| 任务 | 优先级 | 估算 |
-|------|--------|------|
-| GMRES + Restart + ILU(0) | 高 | M |
-| FGMRES（变预处理） | 高 | M |
-| AMS 预处理（hypre 集成） | 高 | L |
-| HX 预处理 / 自实现 | 中 | XL |
-| 多重网格几何 / 代数 (GMG/AMG) | 中 | L |
-| 块 Jacobi + 局部 LU 平滑器 | 中 | M |
-| Krylov-Schur / IRA 节点降阶 | 低 | L |
+FGMRES、AMS/HX 辅助空间预条件与几何或代数多重网格仍是研究选项。若尝试这些路线，应先明确离散梯度、节点空间与边空间间的传递、约束自由度和可变预条件的迭代契约。当前 GMRES 配 Schwarz 的测量不能充当这些方案的结果。
 
-## 4. 区域分解 (DDM)
+## 4. 区域分解
 
-- **FETI-DP**：把全局问题切成多子域，子域内部 PARDISO，跨界面用 Lagrange 乘子 + 共轭梯度。
-- **IETI / 基础 OS-DDM**：商业级求解器（HFSS DDM、CST FD）的主力做法。
-- **依赖**：网格分区 (METIS/ParMETIS)、MPI、子域接口构造（界面 H(curl) 模式）。
+当前重叠 Schwarz 预条件与早期规划的 MPI、FETI-DP 或其他分布式域分解工作量不同。将来评估分布式方法时，至少需要明确分区、界面切向迹及方向、跨区端口、粗空间、通信和全局残差。参照单域同网格复数解，并按进程记录峰值、并发峰值和通信开销。不能用各进程历史峰值的简单和替代同一时刻的总占用。
 
-任务列表：
+## 5. 本征问题
 
-| 任务 | 优先级 | 估算 |
-|------|--------|------|
-| 网格分区（METIS） | 中 | M |
-| MPI 通信骨架 | 中 | L |
-| FETI-DP 内核 | 中 | XL |
-| 跨子域端口与 S 参数一致性 | 中 | L |
+[数值端口](../algorithms/ports.md)已有截面广义本征求解、两种基阶和多模准备。[ALPS](alps-sweep/README.md)中的近似谱用于选基，须另看[带内判据与预检](../algorithms/alps-adaptive.md)。这两处都没有提供独立的三维谐振腔本征或特征模分析入口。若优化截面求解，先比较几何本征残差、质量正交、简并子空间、所需模数和耦合，再比较端口加载后的散射响应。
 
-DDM 实现拨入 Phase 3。
+## 6. 快速扫频
 
-## 5. 本征 / 谐振 / 特征模
+当前公式与源码之间的对应关系见[算法映射](../architecture/algorithm-map.md)。优化共用算子时保留展开变量、端口尺度、矩递推、正交内积与左投影的差异。即使两个程序的幅值曲线接近，也应分别对照同网格 Direct 的复数结果。
 
-商业级求解器至少提供两类本征求解：
+- MGAWE 已有固定点、两类自适应与显式模态替换下的固定 `paper` 路径。WCAWE 在当前接口使用单个中点展开。多点 WCAWE、通用自动分带与额外补点策略仍需独立定义和验证。
+- Block ALPS 的固定、仅端口拟合、仅选模和双自适应可按[配对命令](../algorithms/alps-adaptive.md#诊断与独立核验)隔离。早期双边版本见[历史方案](alps-sweep/plan.md)，旧的“约 12 倍、差异小于 $10^{-10}$”摘要缺少足以复核当前配置的配对证据，不作为验收基准。
+- [VF](../algorithms/vector-fitting.md)已实现固定、按留出点判停和按探点控制的采样。斜率与冻结后盲检各有成本。旧路线提到的独立 AAA 扫频策略和通用任意频率再求值接口不在当前 CLI 范围内。
 
-- **谐振腔本征 (Eigenmode)**：求 `(K − k² M) e = 0`，用 *Krylov-Schur* 或 *LOBPCG*。
-- **端口本征 (Port mode)**：已有 `PortModeSolver`，但仅最低阶；扩展为前 N 个 TE/TEM 模式。
-- **特征模分析 (CMA, Characteristic Mode)**：求 `X J = λ R J`，用于天线模式分解；是商业 FEKO/CST 的核心特性。
+## 7. 修改入口和复测设计
 
-任务列表：
+从[模块边界](../architecture/module-layout.md)定位 [ISparseSolver](../../include/bpfem/linalg/ISparseSolver.hpp)、[ISweepStrategy](../../include/bpfem/sweep/ISweepStrategy.hpp) 与工厂。不要在应用调度器增加一套平行的后端或选点逻辑。
 
-| 任务 | 优先级 | 估算 |
-|------|--------|------|
-| 谐振腔本征求解 (Krylov-Schur via ARPACK / SLEPc) | 中 | L |
-| 端口高阶本征 + 多模 | 高 | M |
-| 特征模 (CMA) | 中 | L |
+| 改动 | 最小区分性复核 |
+|---|---|
+| 分解或稀疏图复用 | 同结构异数值、同维异结构、准备失败后重新求解。和新会话逐列对照，查[稀疏测试](../../tests/sparse_solver_tests.cpp) |
+| 多 RHS 或批宽 | 单列、完整批、尾列、超差列单独精化。检查后端调用数与向量数、列序、原系统残差和全矩阵复 S |
+| 基存储、释放与压缩 | 相同模型比较只输出 S、指定场、逐频诊断和回退路径。检查释放后仍需执行的操作。见[快速扫频回归](../testing/README.md#快速扫频测试定位) |
+| 线程与分块 | 固定一组 MKL、OMP 预算及动态线程设置，先查[并行单元积分](../testing/README.md#并行单元积分)，再在真实工程上测量。线程上限与各阶段实际线程数分列 |
 
-## 6. 快速扫频 (Frequency Sweep Acceleration)
+## 8. 如何判断改进有效
 
-逐频点重装-重求解是商业级求解器的主要计算成本。优化方法：
-
-- **AWE (Asymptotic Waveform Evaluation)**：在中心频率求一次 + 矩阵泰勒展开，直接 Padé 外推附近频点。
-- **多点 AWE / Krylov MOR**：在 N 个频点共建立 Krylov 子空间，构造 *Padé via Lanczos* 或 *PRIMA / SyMPVL*，得到全频段降阶模型。
-- **Self-adaptive sweep**：监控 S 参数曲率，按目标精度自动加密频点。
-- **离散插值扫频 (Interpolative)**：HFSS 的 *Interpolating Sweep* 思路，对 S(f) 做 Cauchy / Stoer-Bulirsch 插值。
-- **Discrete vs Fast (Pole-residue) sweep**：为 MOR 输出 *pole-residue* 表示，可后处理时直接评估任意频点。
-
-**落地状态**：单点 Padé 风格 ALPS（PRIMA/Galerkin 路径）已经合入主干。CLI `--sweep alps` 启用，详见 `alps-sweep/plan.md`；BP filter 基准 101 点扫频加速 ~12×，与 direct 偏差 < 1e-10。
-
-AWE / GAWE / MGAWE / WCAWE 已接入 CLI：
-
-```powershell
-.\build_pardiso\Release\bp_fem_solver.exe --basis-order 1 --max-sweep-points 101 --sweep awe --awe-order 8 --no-write-all-fields --out result
-.\build_pardiso\Release\bp_fem_solver.exe --basis-order 1 --max-sweep-points 101 --sweep gawe --gawe-order 12 --no-write-all-fields --out result
-.\build_pardiso\Release\bp_fem_solver.exe --basis-order 1 --max-sweep-points 101 --sweep mgawe --mgawe-points 3 --mgawe-order 12 --no-write-all-fields --out result
-.\build_pardiso\Release\bp_fem_solver.exe --basis-order 1 --max-sweep-points 101 --sweep wcawe --wcawe-order 12 --no-write-all-fields --out result
-```
-
-其中 GAWE 是单展开点 Galerkin AWE：先生成局部 AWE 矩向量，再正交化并投影为一个 ROM；MGAWE 使用多个展开点的局部 AWE/GAWE 矩向量，统一正交化为一个 Galerkin ROM。WCAWE 在单展开点用校正递推生成正交基，并在 `basis_condition.csv` 记录 U 对角元、正交性和递推残差。下一步是多点 WCAWE 和自适应展开点。
-
-AWE / GAWE / MGAWE / WCAWE 的模块化算法 skill 与校验方法见 `awe-family/README.md`。这组文档把显式 Padé AWE、单点/多点 Galerkin AWE 和良条件 AWE 拆成可独立实现、可抽离的 fast-sweep 子模块。
-
-当前 fast-sweep 共享内核位于 `include/bpfem/fastsweep/` 与 `src/fastsweep/`：`PolynomialPortMomentBuilder` 统一端口矩递推，`GalerkinReducedModel` 统一 K/M/端口投影与在线 reduced solve，`WellConditionedBasisBuilder` 负责 WCAWE 正交基、上三角系数和 `X≈VR` 诊断。Direct、ALPS、AWE、GAWE、MGAWE、WCAWE 均输出 `diagnostics.json`；WCAWE 额外输出 `basis_condition.csv`。
-
-落地接口：
-
-```cpp
-struct SweepStrategy {
-    enum Kind { Discrete, Adaptive, AWE, KrylovMOR } kind;
-    double tolerance = 1e-3;
-    int seedPoints = 3;
-    int maxOrder = 30;
-};
-```
-
-任务列表：
-
-| 任务 | 优先级 | 估算 | 状态 |
-|------|--------|------|------|
-| 自适应频点加密 | 高 | M | 计划中 |
-| AWE 单点 Padé / ALPS Galerkin | 高 | M | **已实现 (`--sweep awe`, `--sweep alps`)** |
-| GAWE 单点 Galerkin AWE | 高 | S | **已实现 (`--sweep gawe`)** |
-| MGAWE 多点 Galerkin AWE | 高 | M | **已实现 (`--sweep mgawe`)** |
-| WCAWE 良条件 AWE | 高 | M | **已实现 (`--sweep wcawe`)** |
-| AWE / GAWE / MGAWE / WCAWE 模块化 skill 与校验 | 高 | S | **已规划并落地 (`awe-family/`)** |
-| Krylov MOR 多点 | 高 | L | 计划中 |
-| Pole-residue 输出 + 任意频评估 | 中 | M |
-
-## 7. 求解器接口契约（Phase 1 已落地）
-
-Phase 1 接口化已合入主干。当前抽象：
-
-```cpp
-namespace fem::linalg {
-class ISparseSolver {
-public:
-    virtual SolveResult solve(const SparseMatrix& A,
-                              const std::vector<std::complex<double>>& b,
-                              const SolverConfig& cfg = {}) = 0;
-    virtual void rememberPatternForReuse(bool enable) {}
-    virtual const char* name() const = 0;
-};
-
-class IPreconditioner {
-public:
-    virtual void setup(const SparseMatrix& A) = 0;
-    virtual void apply(const std::vector<std::complex<double>>& x,
-                       std::vector<std::complex<double>>& y) const = 0;
-    virtual const char* name() const = 0;
-};
-}
-
-namespace fem::sweep {
-class ISweepStrategy {
-public:
-    virtual SweepResult run(const std::vector<double>& frequencies,
-                            const SweepContext& ctx) = 0;
-    virtual const char* name() const = 0;
-};
-}
-```
-
-具体实现 / 路由：
-
-- `linalg::PardisoBackend` / `linalg::BiCGStabBackend` / `linalg::PreconJacobi`
-- `sweep::DirectSweep` / `sweep::AlpsSweep`
-- 工厂位于 `factory::makeSparseSolver(opts)` 与 `factory::makeSweepStrategy(opts, ...)`
-- CLI: `--linear-solver auto|direct|bicgstab`、`--precon none|jacobi`、
-  `--sweep direct|alps`
-
-§3 中的 GMRES + AMS 路径在这套接口下要做的事就是新增 `linalg::GmresBackend` +
-`linalg::PreconAMS` + 工厂枚举 + CLI 字符串映射；§6 中的多点 ALPS / AAA 插值
-扫频是新增 `sweep::AaaSweep` + 工厂枚举。详见
-`strategy-interfaces/example.md`。
-
-`MultiRhsSolveResult` 风格的批 RHS 接口尚未引入，留给 §2 直接求解器升级一并
-做（PARDISO 的 `nrhs` 字段 + 接口加 `solveBatch(...)`）。
-
-## 8. 验收
-
-- 同一矩阵：PARDISO ↔ GMRES+AMS 解差异 < 1e-6。
-- AWE：单点展开 5 阶在频带内误差 < 0.01 dB。
-- Krylov MOR：100 频点 sweep 时间 < 10 频点直接 sweep。
-- 谐振腔本征：5 个低频本征频率与解析解差异 < 0.05%。
+1. 先按[独立参考](../validation/numerical-stability.md)和[散射指标](../validation/s-parameters.md)复核数值，检查停止、降秩、附加回代和失败样本。当前任务的门限由问题与参考精度决定。早期的 AMS 解差、五阶 AWE 偏差、百点加速和腔模精度目标仅为规划。
+2. 同机串行、交替执行基准与候选，固定编译配置、输入、后端、线程、基阶、激励、输出列、场和诊断选项。若比较后端，只改后端及其必要的库配置。冷启动、预热、外存目录与 I/O 影响分别记录。
+3. 使用[同网格复核](../engineering-reference.md#同网格复核)生成逐频误差和两次运行的指标。查看 `configuration_differences` 与 `timing_exclusions`。即使自动生成候选与参考比值，仍要人工核对精度及工作量。分开报告频域阶段、全程、离线、在线、进程峰值和重复范围，避免将嵌套计时重复加总。
+4. 保留原始记录和可回退实现。结果落在噪声范围内时报告未分辨出稳定差异。历史方法可参看[WCAWE 分项计时](../changes/2026-12-16-wcawe-performance.md)、[稀疏分解配对](../changes/2026-12-17-sparse-performance.md)及[真实回代精化](../changes/2026-12-17-mumps-wcawe-stability.md)。这些结果仅适用于对应代码和工程。

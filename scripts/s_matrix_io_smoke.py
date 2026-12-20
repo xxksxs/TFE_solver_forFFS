@@ -204,6 +204,49 @@ class SMatrixIoTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "One-port"):
                 archive(run, case, "invalid", project / "test.aedt", project / "test.ngmesh")
 
+    def test_archive_sidecars_must_match_the_run(self):
+        with tempfile.TemporaryDirectory() as root:
+            run, case, aedt, mesh, report = write_vf_archive_fixture(Path(root), [])
+            files = ("timing.json", "diagnostics.json")
+            hashes = {name: hashlib.sha256((run / name).read_bytes()).hexdigest() for name in files}
+            report["sidecars_sha256"] = dict(hashes)
+            put(run, "run.json", report)
+            archive(run, case, "genuine", aedt, mesh)
+            for i, name in enumerate(files):
+                with self.subTest(file=name):
+                    old = (run / name).read_bytes()
+                    (run / name).write_bytes(old + b" ")
+                    with self.assertRaisesRegex(ValueError, "SHA-256"):
+                        archive(run, case, f"tampered{i}", aedt, mesh)
+                    (run / name).write_bytes(old)
+            for i, key in enumerate(["../timing.json", "incident_0/diagnostics.json", "incident_2/diagnostics.json"]):
+                report["sidecars_sha256"] = {**hashes, key: hashes["timing.json"]}
+                put(run, "run.json", report)
+                with self.assertRaisesRegex(ValueError, "sidecar"):
+                    archive(run, case, f"outside{i}", aedt, mesh)
+            report["sidecars_sha256"] = {k: v for k, v in hashes.items() if k != files[-1]}
+            put(run, "run.json", report)
+            with self.assertRaisesRegex(ValueError, "sidecar"):
+                archive(run, case, "incomplete", aedt, mesh)
+            incident = run / "incident_1"
+            incident.mkdir()
+            digest = put(incident, "diagnostics.json", {"algorithm": "vf", "reduced_solve_succeeded": True})
+            report["sidecars_sha256"] = {**hashes, "incident_1/diagnostics.json": digest}
+            put(run, "run.json", report)
+            with self.assertRaisesRegex(ValueError, "sidecar"):
+                archive(run, case, "spurious", aedt, mesh)
+
+    def test_vf_sample_bytes_must_also_match_diagnostics_and_port_grid(self):
+        header = "freq_Hz,receive_channel,incident_channel,S_real,S_imag\n"
+        for column in ("950,1,1,NaN,0", "950,2,1,1,0", "949,1,1,1,0", "950,1,1,1,0\n950,1,1,1,0"):
+            with self.subTest(column=column), tempfile.TemporaryDirectory() as temporary:
+                run, case, aedt, mesh, report = write_vf_archive_fixture(Path(temporary), [950])
+                report["outputs"]["fit_probe_matrix_sha256"] = put(
+                    run, "fit_probe_matrix.csv", header + column + "\n")
+                put(run, "run.json", report)
+                with self.assertRaisesRegex(ValueError, "fit_probe_matrix.csv"):
+                    archive(run, case, "wrong_probe", aedt, mesh)
+
     def test_archive_attests_vf_probe_matrix_and_rejects_replacement(self):
         with tempfile.TemporaryDirectory() as temporary:
             run, case, aedt, mesh, report = write_vf_archive_fixture(Path(temporary), [950])

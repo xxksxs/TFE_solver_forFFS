@@ -69,6 +69,21 @@ void warnPreconIgnored(PreconditionerKind kind, const char* backendName) {
 
 }  // namespace
 
+LinearSolverKind resolvedSolverKind(LinearSolverKind requested) noexcept {
+    if (requested != LinearSolverKind::Auto) return requested;
+#ifdef BPFEM_USE_MKL
+    return LinearSolverKind::Direct;
+#else
+    return LinearSolverKind::BiCGStab;
+#endif
+}
+
+PreconditionerKind effectivePreconditioner(const Options& options) noexcept {
+    const auto kind = resolvedSolverKind(options.linearSolver);
+    return kind == LinearSolverKind::BiCGStab || kind == LinearSolverKind::Gmres
+        ? options.preconditioner : PreconditionerKind::None;
+}
+
 std::unique_ptr<linalg::ISparseSolver> makeSparseSolver(const Options& options) {
 #ifndef BPFEM_USE_MKL
     if (options.iterativeMklSpmv) {
@@ -104,7 +119,7 @@ std::unique_ptr<linalg::ISparseSolver> makeSparseSolver(const Options& options) 
         return backend;
     };
 
-    switch (options.linearSolver) {
+    switch (resolvedSolverKind(options.linearSolver)) {
         case LinearSolverKind::Direct:
             warnPreconIgnored(options.preconditioner, "PARDISO");
             return std::make_unique<linalg::PardisoBackend>(options.pardisoOutOfCore);
@@ -117,14 +132,9 @@ std::unique_ptr<linalg::ISparseSolver> makeSparseSolver(const Options& options) 
             return std::make_unique<linalg::MumpsBackend>(
                 mumpsMode(options), options.mumpsBlrTolerance, options.outDir);
         case LinearSolverKind::Auto:
-        default:
-#ifdef BPFEM_USE_MKL
-            warnPreconIgnored(options.preconditioner, "PARDISO");
-            return std::make_unique<linalg::PardisoBackend>(options.pardisoOutOfCore);
-#else
-            return buildBiCGStab();
-#endif
+            break;
     }
+    throw std::invalid_argument("Invalid sparse solver kind");
 }
 
 }  // namespace fem::factory

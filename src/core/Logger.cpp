@@ -84,11 +84,11 @@ std::string formatBytes(std::size_t bytes) {
     out << std::fixed << std::setprecision(2);
     const double b = static_cast<double>(bytes);
     if (b >= kGiga) {
-        out << (b / kGiga) << " GB";
+        out << (b / kGiga) << " GiB";
     } else if (b >= kMega) {
-        out << (b / kMega) << " MB";
+        out << (b / kMega) << " MiB";
     } else if (b >= kKilo) {
-        out << (b / kKilo) << " kB";
+        out << (b / kKilo) << " KiB";
     } else {
         out << bytes << " B";
     }
@@ -97,9 +97,15 @@ std::string formatBytes(std::size_t bytes) {
 
 Logger::Logger(std::ostream& consoleStream) : console_(consoleStream) {}
 
-Logger::~Logger() {
+Logger::~Logger() noexcept {
+    // An explicit summary() propagates write errors. During unwinding a
+    // broken console must not replace the original error with terminate().
     if (runStarted_ && !summaryEmitted_) {
-        summary();
+        try {
+            summary();
+        } catch (...) {
+            // Best effort only. The stream may already be unusable.
+        }
     }
 }
 
@@ -109,7 +115,7 @@ bool Logger::attachLogFile(const std::filesystem::path& path) {
         file_.reset();
         return false;
     }
-    info("Tee logging to file: " + path.string());
+    info("Tee logging to file: " + path.u8string());
     return true;
 }
 
@@ -264,7 +270,7 @@ std::vector<Logger::PhaseSnapshot> Logger::phaseSnapshots() const {
 }
 
 bool Logger::writeCrashDump(const std::string& crashLogPath, const std::string& whatMessage) {
-    std::ofstream crash(crashLogPath, std::ios::out | std::ios::trunc);
+    std::ofstream crash(std::filesystem::u8path(crashLogPath), std::ios::out | std::ios::trunc);
     if (!crash.good()) {
         return false;
     }

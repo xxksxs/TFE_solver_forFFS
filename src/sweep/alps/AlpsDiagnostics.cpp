@@ -2,7 +2,6 @@
 
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/fastsweep/FastSweepDiagnostics.hpp"
-#include "bpfem/linalg/IFactorizedSparseSolver.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -34,12 +33,9 @@ void AlpsSweep::describeProjection(fastsweep::FastSweepDiagnostics& diag, const 
     diag.lanczosOperatorSec = lanczosOperatorSec_;
     diag.orthogonalizationSec = orthogonalizationSec_;
     diag.poleDecompositionSec = poleDecompositionSec_;
-    if (auto* factorized = dynamic_cast<linalg::IFactorizedSparseSolver*>(&ctx.solver)) {
-        const auto stats = factorized->factorizationStatistics();
-        diag.factorizedRhsSolveCount = stats.factorizedRhsSolveCount;
-        diag.factorizedSolveCallCount = stats.factorizedSolveCallCount;
-        diag.batchRhsMax = stats.batchRhsMax;
-    }
+    diag.factorizedRhsSolveCount = backsolves_.factorizedRhsSolveCount;
+    diag.factorizedSolveCallCount = backsolves_.factorizedSolveCallCount;
+    diag.batchRhsMax = backsolves_.batchRhsMax;
 }
 
 void AlpsSweep::writeDiagnostics(const std::vector<double>& frequencies, const SweepResult& result,
@@ -54,7 +50,7 @@ void AlpsSweep::writeDiagnostics(const std::vector<double>& frequencies, const S
     if (const auto tol = options_.reportedTrueResidualTolerance) {
         for (double f : frequencies) {
             diag.residualSamples.push_back(fastsweep::losslessResiduals(
-                project_, portModeSolver_, affine_, f, reconstructField(f), nullptr));
+                project_, portModeSolver_, *affine_, f, reconstructField(f), nullptr));
         }
         fastsweep::assessTrueResidual(diag, frequencies, *tol);
         if (diag.trueResidualWithinTolerance == false)

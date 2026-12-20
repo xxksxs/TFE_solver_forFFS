@@ -41,12 +41,20 @@ struct Coefficients {
 Coefficients coefficientsAt(const ProjectDefinition& project, const PortModeSolver& modes,
     const FEMAssembler::AffineSystem& affine, double frequencyHz, const PortTaylorSeries* series,
     std::optional<std::size_t> incidentPort = std::nullopt) {
+    const auto portCount = affine.portCoupling.size();
+    if (series && (series->lambda.empty() || series->admittance.size() != portCount
+                   || series->excitation.size() != portCount)) {
+        throw std::invalid_argument("Galerkin: Taylor coefficient count does not match the port map");
+    }
+    if (!series && (affine.portCutoffSquared.size() != portCount
+            || (!incidentPort && affine.isExcitationMode.size() != portCount))) {
+        throw std::invalid_argument("Galerkin: incomplete physical port coefficients");
+    }
     const double k0 = 2.0 * pi * frequencyHz / c0;
     const double k0Sq = k0 * k0;
     const double coordinate = series ? series->coordinate(frequencyHz) : 0.0;
     Coefficients coefficients;
     coefficients.mass = series ? evaluateSeries(series->lambda, coordinate) : k0Sq;
-    const auto portCount = affine.portCoupling.size();
     coefficients.admittance.resize(portCount);
     coefficients.excitation.resize(portCount);
     const int unitVirtualPort = incidentPort && !series
@@ -55,6 +63,9 @@ Coefficients coefficientsAt(const ProjectDefinition& project, const PortModeSolv
     for (std::size_t v = 0; v < portCount; ++v) {
         const auto index = static_cast<std::size_t>(v);
         if (series) {
+            if (series->admittance[index].empty() || series->excitation[index].empty()) {
+                throw std::invalid_argument("Galerkin: missing polynomial for virtual port " + std::to_string(v));
+            }
             coefficients.admittance[index] = evaluateSeries(series->admittance[index], coordinate);
             coefficients.excitation[index] = evaluateSeries(series->excitation[index], coordinate);
             continue;
@@ -69,7 +80,7 @@ Coefficients coefficientsAt(const ProjectDefinition& project, const PortModeSolv
                 coefficients.excitation[index] = bc::unitPowerWavePortCoefficient(mode, frequencyHz);
                 continue;
             }
-            const auto& port = project.ports[static_cast<std::size_t>(affine.projectPortIndex[index])];
+            const auto& port = project.ports.at(static_cast<std::size_t>(affine.projectPortIndex.at(index)));
             const double amplitude = std::sqrt(std::max(port.magnitudeW, 0.0))
                 * powerNormalizationFactor(mode, frequencyHz);
             coefficients.excitation[index] = Complex(0.0, 2.0 * admittance)
@@ -90,7 +101,7 @@ std::vector<Complex> assembleRhs(const FEMAssembler::AffineSystem& affine,
     for (std::size_t port = 0; port < affine.portCoupling.size(); ++port) {
         if (coefficients.excitation[port] == Complex{}) continue;
         for (const auto& [dof, weight] : affine.portCoupling[port]) {
-            rhs[static_cast<std::size_t>(dof)] += coefficients.excitation[port] * weight;
+            rhs.at(static_cast<std::size_t>(dof)) += coefficients.excitation[port] * weight;
         }
     }
     return rhs;
@@ -105,16 +116,16 @@ ResidualNorms residualNorms(const FEMAssembler::AffineSystem& affine,
     for (std::size_t i = 0; i < field.size(); ++i) applied[i] -= coefficients.mass * mass[i];
     for (int dof : affine.constrainedDofs) {
         const auto index = static_cast<std::size_t>(dof);
-        applied[index] = field[index];
+        applied.at(index) = field.at(index);
     }
     for (std::size_t port = 0; port < affine.portCoupling.size(); ++port) {
         Complex projection{};
         for (const auto& [dof, weight] : affine.portCoupling[port]) {
-            projection += weight * field[static_cast<std::size_t>(dof)];
+            projection += weight * field.at(static_cast<std::size_t>(dof));
         }
         const Complex scale = Complex(0.0, coefficients.admittance[port]) * projection;
         for (const auto& [dof, weight] : affine.portCoupling[port]) {
-            applied[static_cast<std::size_t>(dof)] += scale * weight;
+            applied.at(static_cast<std::size_t>(dof)) += scale * weight;
         }
     }
     const auto rhs = assembleRhs(affine, coefficients);
@@ -134,13 +145,8 @@ ResidualNorms residualNorms(const FEMAssembler::AffineSystem& affine,
 }  // namespace
 
 bool nearPortCutoff(const FEMAssembler::AffineSystem& affine, double frequencyHz) {
-    const double k = 2.0 * pi * frequencyHz / c0;
-    const double lambda = k * k;
-    constexpr double relativeMargin = 1.0e-8;
     return std::any_of(affine.portCutoffSquared.begin(), affine.portCutoffSquared.end(),
-        [lambda](double cutoff) {
-            return std::abs(lambda - cutoff) <= relativeMargin * std::max(lambda, cutoff);
-        });
+        [frequencyHz](double cutoff) { return nearModeCutoff(frequencyHz, cutoff); });
 }
 
 bool hasLosslessExcitation(const ProjectDefinition& project, const PortModeSolver& modes,
@@ -209,9 +215,32 @@ void GalerkinReducedModel::buildWithPorts(
     const PortModeSolver& portModeSolver,
     std::vector<std::vector<Complex>> basis,
     const Ports& portVectors,
-    Projection projection, std::optional<std::size_t> incidentPort) {
+    Projection projection, std::optional<std::size_t> incidentPort) try {
+    ready_ = false;
     if (basis.empty()) {
         throw std::runtime_error("GalerkinReducedModel: basis is empty");
+    }
+    const auto full = affine.K.size();
+    const auto tooMany = static_cast<std::size_t>((std::numeric_limits<int>::max)());
+    if (basis.size() > tooMany || full > tooMany || project.ports.size() > tooMany ||
+        affine.portCoupling.size() > tooMany) {
+        throw std::overflow_error("GalerkinReducedModel: dimension exceeds the index range");
+    }
+    if (full == 0 || full != affine.M.size() ||
+        std::any_of(basis.begin(), basis.end(), [full](const auto& v) { return v.size() != full; })) {
+        throw std::invalid_argument("GalerkinReducedModel: incompatible basis or matrix dimensions");
+    }
+    if (portVectors.size() != affine.portCoupling.size()) {
+        throw std::runtime_error("GalerkinReducedModel: port vector count mismatch");
+    }
+    if constexpr (!std::is_same_v<Ports, SparsePortVectors>) {
+        for (const auto& port : portVectors) {
+            if (port.size() != full) throw std::invalid_argument("GalerkinReducedModel: port dimension mismatch");
+        }
+    }
+    for (int dof : affine.constrainedDofs) {
+        if (static_cast<std::size_t>(dof) >= full)
+            throw std::out_of_range("GalerkinReducedModel: constrained DOF outside basis");
     }
     lastSolveSucceeded_ = true;
     projection_ = projection;
@@ -226,9 +255,6 @@ void GalerkinReducedModel::buildWithPorts(
     fullDim_ = static_cast<int>(affine.K.size());
     numProjectPorts_ = static_cast<int>(project.ports.size());
     numVirtualPorts_ = static_cast<int>(affine.portCoupling.size());
-    if (static_cast<int>(portVectors.size()) != numVirtualPorts_) {
-        throw std::runtime_error("GalerkinReducedModel: port vector count mismatch");
-    }
     // Taylor-only models can project a supplied RHS without a physical port
     // map. Require the map only when extracting or driving matrix channels.
     dominantPorts_.clear();
@@ -274,6 +300,12 @@ void GalerkinReducedModel::buildWithPorts(
     }
 
     ready_ = true;
+} catch (...) {
+    // A failed rebuild can otherwise expose the old reduced operators with
+    // the new basis size. Discard partial state without copying a full basis.
+    *this = GalerkinReducedModel{};
+    lastSolveSucceeded_ = false;
+    throw;
 }
 
 std::vector<GalerkinReducedModel::Complex>
@@ -305,7 +337,8 @@ GalerkinReducedModel::reducedMatrix(double mass, const std::vector<double>& admi
 
 std::vector<GalerkinReducedModel::Complex>
 GalerkinReducedModel::solveReduced(double frequencyHz, const PortTaylorSeries* series) const {
-    if (!ready_ || project_ == nullptr || affine_ == nullptr || portModeSolver_ == nullptr) {
+    lastSolveSucceeded_ = false;
+    if (!ready() || project_ == nullptr || affine_ == nullptr || portModeSolver_ == nullptr) {
         throw std::runtime_error("GalerkinReducedModel::solveReduced called before build");
     }
     const auto coefficients = coefficientsAt(*project_, *portModeSolver_, *affine_, frequencyHz, series, incidentPort_);
@@ -323,7 +356,6 @@ GalerkinReducedModel::solveReduced(double frequencyHz, const PortTaylorSeries* s
     }
 
     if (!denseSolve(Atilde, rhs, q)) {
-        lastSolveSucceeded_ = false;
         throw std::runtime_error("GalerkinReducedModel::solveReduced: reduced system singular at "
                                  + std::to_string(frequencyHz) + " Hz");
     }
@@ -333,10 +365,10 @@ GalerkinReducedModel::solveReduced(double frequencyHz, const PortTaylorSeries* s
 
 std::vector<std::vector<GalerkinReducedModel::Complex>>
 GalerkinReducedModel::solveReducedBatch(double frequencyHz) const {
-    if (!ready_ || dominantPorts_.empty() || affine_->portCutoffSquared.size() != portModeReduced_.size()) {
+    lastSolveSucceeded_ = false;
+    if (!ready() || dominantPorts_.empty() || affine_->portCutoffSquared.size() != portModeReduced_.size()) {
         throw std::logic_error("Galerkin batch solve requires a model with ports");
     }
-    lastSolveSucceeded_ = false;
     const double k = 2. * pi * frequencyHz / c0;
     std::vector<double> admittance(numVirtualPorts_);
     for (int v = 0; v < numVirtualPorts_; ++v) {
@@ -366,7 +398,7 @@ GalerkinReducedModel::solveReducedBatch(double frequencyHz) const {
 
 std::vector<GalerkinReducedModel::Complex> GalerkinReducedModel::matrixColumn(
     double frequencyHz, std::size_t incident, const std::vector<Complex>& reduced) const {
-    if (!ready_ || dominantPorts_.empty() || reduced.size() != static_cast<std::size_t>(romDim_)) {
+    if (!ready() || dominantPorts_.empty() || reduced.size() != static_cast<std::size_t>(romDim_)) {
         throw std::invalid_argument("Invalid Galerkin matrix column coordinates");
     }
     std::vector<Complex> projections;
@@ -401,7 +433,7 @@ std::vector<GalerkinReducedModel::Complex> GalerkinReducedModel::evaluateMatrixC
 SParameterPoint GalerkinReducedModel::evaluate(double frequencyHz, const PortTaylorSeries* series) const {
     SParameterPoint sp;
     sp.frequencyHz = frequencyHz;
-    if (!ready_ || dominantPorts_.size() < 2 || affine_ == nullptr || project_ == nullptr
+    if (!ready() || dominantPorts_.size() < 2 || affine_ == nullptr || project_ == nullptr
         || portModeSolver_ == nullptr) {
         return sp;
     }
@@ -434,7 +466,7 @@ void GalerkinReducedModel::releaseFullOrderStorage() {
 }
 
 void GalerkinReducedModel::requireBasis() const {
-    if (ready_ && basis_.empty()) {
+    if (ready() && basis_.empty()) {
         throw std::logic_error("Galerkin model released its full-order basis");
     }
 }
@@ -442,7 +474,7 @@ void GalerkinReducedModel::requireBasis() const {
 std::vector<GalerkinReducedModel::Complex>
 GalerkinReducedModel::liftField(const std::vector<Complex>& coordinates) const {
     requireBasis();
-    if (!ready_ || coordinates.size() != basis_.size()) {
+    if (!ready() || coordinates.size() != basis_.size()) {
         throw std::invalid_argument("Invalid Galerkin field coordinates");
     }
     std::vector<Complex> field(static_cast<std::size_t>(fullDim_), Complex(0.0, 0.0));

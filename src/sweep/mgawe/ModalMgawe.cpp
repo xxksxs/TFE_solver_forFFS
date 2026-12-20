@@ -1,9 +1,10 @@
 #include "bpfem/sweep/mgawe/ModalMgawe.hpp"
 
-#include "MgawePaper.hpp"
+#include "MgaweReduction.hpp"
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
 #include "bpfem/fastsweep/detail/VectorOps.hpp"
+#include "bpfem/linalg/IFactorizedSparseSolver.hpp"
 #include "bpfem/tfe/ModalSystem.hpp"
 
 #include <algorithm>
@@ -271,19 +272,7 @@ fastsweep::SweepResidualSample trueResidual(const System& system, double f, std:
                                             Complex drive, const Vector& x, Vector& ax, Vector& b) {
     system.apply(f, x, ax);
     system.rhs(f, incident, drive, b);
-    double error = 0., source = 0.;
-    for (std::size_t i = 0; i < b.size(); ++i) {
-        const auto d = std::abs(ax[i] - b[i]);
-        if (!std::isfinite(d)) throw std::runtime_error("Modal MGAWE: nonfinite true residual");
-        error = std::max(error, d);
-        source = std::max(source, std::abs(b[i]));
-    }
-    fastsweep::SweepResidualSample sample;
-    sample.frequencyHz = f;
-    sample.trueAbsolute = error;
-    sample.zeroRhs = source == 0.;
-    if (!sample.zeroRhs) sample.trueRelative = error / source;
-    return sample;
+    return fastsweep::modalResidualSample(f, system.nearCutoff(f), ax, b);
 }
 
 std::vector<std::pair<double,int>> expansionPlan(const std::vector<double>& frequencies,
@@ -325,10 +314,11 @@ SweepResult runModalMgawe(const std::vector<double>& frequencies, const SweepCon
                           const MgaweOptions& options) {
     if (frequencies.empty()) return {};
     const auto start = Clock::now();
-    const auto plan = expansionPlan(frequencies, options);
     const auto ports = ctx.project.ports.size();
     const auto count = ctx.fullSMatrix ? ports : 1;
     ctx.extractor.validateMatrixPorts(frequencies, true);
+    checkedMomentCount(options, options.expansionPointCount, count);
+    const auto plan = expansionPlan(frequencies, options);
     Complex drive = 1.;
     if (!ctx.fullSMatrix) {
         if (ports != 2) throw std::invalid_argument("Modal MGAWE legacy output requires two ports");
@@ -364,10 +354,17 @@ SweepResult runModalMgawe(const std::vector<double>& frequencies, const SweepCon
         }
         summary.localOrders.push_back(order * static_cast<int>(count));
     }
+    // All incident columns and expansion points are complete. Do not clear
+    // between points: PARDISO reuses its symbolic analysis on this pattern.
+    if (ctx.releaseAfterLastFullOrderSolve) {
+        if (auto* backend = dynamic_cast<linalg::IFactorizedSparseSolver*>(&ctx.solver)) {
+            backend->clearFactorization();
+        }
+    }
     SweepResult out;
     out.lastFrequencyHz = frequencies.back();
     if (ctx.fullSMatrix) {
-        for (double f : frequencies) out.matrixPoints.push_back({f, Vector(ports * ports)});
+        for (double f : frequencies) out.matrixPoints.push_back(SParameterMatrixPoint::zeros(f, ports));
     }
     const auto sink = ctx.output();
     double excluded = 0.;
@@ -396,7 +393,7 @@ SweepResult runModalMgawe(const std::vector<double>& frequencies, const SweepCon
                 if (!std::isfinite(std::abs(s[i]))) throw std::runtime_error("Nonfinite modal MGAWE output");
             }
             if (ctx.fullSMatrix) {
-                std::copy(s.begin(), s.end(), out.matrixPoints[index].values.begin() + p * ports);
+                out.matrixPoints[index].setColumn(p, s);
             } else {
                 out.points.push_back({f, s[0], s[1]});
             }

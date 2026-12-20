@@ -1,5 +1,7 @@
 # VF 自适应探点修改方案
 
+本文保留 2026-11-29 的试验设计。24 点是当时的探索目标，具体预算、求解次数与盲检结果见[探点实测](../../changes/2026-11-28-vector-fitting-sweep.md#自适应探点)。实现已分到[探点调度](../../../src/sweep/vf/VfAdaptiveProbe.cpp)、[候选选择](../../../src/sweep/vf/VfProbeSampling.cpp)和[拟合器](../../../src/sweep/vf/VectorFitting.cpp)。读现行配置和判停条件请查[VF 专题](../../algorithms/vector-fitting.md)与[CLI](../../cli-reference.md#vf)。
+
 **目标**　在完整复数 S 矩阵逐通道达到同一误差容差的条件下，减少实际全阶频率数，并避免固定少数验证点触发过早停止。
 
 **实现边界**　C++17 和 oneMKL。沿用共同极点 VF、现有单频全矩阵采样器、原生模态端口及矩阵输出。新的试验入口为 `--sweep vf --vf-sampling adaptive-probe`，现有 `fixed`、`adaptive` 用作回归对照。工作树基线为 `72318cb` 加本地已实现的 VF。

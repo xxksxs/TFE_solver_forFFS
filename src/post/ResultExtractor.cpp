@@ -27,6 +27,12 @@ void ResultExtractor::validatePortExcitation(const ProjectDefinition& project) {
     }
     for (std::size_t i = 1; i < project.ports.size(); ++i) {
         const auto& port = project.ports[i];
+        if (!std::isfinite(port.magnitudeW) || port.magnitudeW < 0.0) {
+            throw std::runtime_error("Invalid incident power on AEDT port " + std::to_string(port.id));
+        }
+        if (!std::isfinite(port.phaseDeg)) {
+            throw std::runtime_error("Invalid incident phase on AEDT port " + std::to_string(port.id));
+        }
         if (port.excited && port.magnitudeW > 0.0) {
             throw std::runtime_error("S11/S21 accepts positive incident power on the first port only. AEDT ports "
                 + std::to_string(input.id) + " and " + std::to_string(port.id) + " are both excited");
@@ -148,6 +154,11 @@ SParameterPoint ResultExtractor::extractFromPortProjections(double frequencyHz,
                                                            double sIn, double sOut) const {
     SParameterPoint sp;
     sp.frequencyHz = frequencyHz;
+    if (!std::isfinite(sIn) || !std::isfinite(sOut)
+        || !std::isfinite(inputProjection.real()) || !std::isfinite(inputProjection.imag())
+        || !std::isfinite(outputProjection.real()) || !std::isfinite(outputProjection.imag())) {
+        throw std::invalid_argument("Legacy S extraction requires finite normalizations and projections");
+    }
     if (project_.ports.size() < 2 || sIn <= 0.0) {
         sp.s11 = 0.0;
         sp.s21 = 0.0;
@@ -162,6 +173,10 @@ SParameterPoint ResultExtractor::extractFromPortProjections(double frequencyHz,
         : std::complex<double>(1.0, 0.0);
     sp.s11 = incident == std::complex<double>(0.0, 0.0) ? 0.0 : (bIn - incident) / incident;
     sp.s21 = incident == std::complex<double>(0.0, 0.0) ? 0.0 : bOut / incident;
+    if (!std::isfinite(sp.s11.real()) || !std::isfinite(sp.s11.imag())
+        || !std::isfinite(sp.s21.real()) || !std::isfinite(sp.s21.imag())) {
+        throw std::runtime_error("Legacy output contains a non-finite scattering coefficient");
+    }
     return sp;
 }
 
@@ -172,9 +187,14 @@ std::complex<double> ResultExtractor::portProjection(const std::vector<std::comp
     }
     std::complex<double> sum = 0.0;
     for (const auto& [edgeIndex, value] : mode) {
-        if (edgeIndex >= 0 && static_cast<std::size_t>(edgeIndex) < edgeDofs.size()) {
-            sum += edgeDofs[static_cast<std::size_t>(edgeIndex)] * value;
+        if (edgeIndex < 0 || static_cast<std::size_t>(edgeIndex) >= edgeDofs.size()) {
+            throw std::invalid_argument("Port face " + std::to_string(faceId)
+                + " references unavailable field DOF " + std::to_string(edgeIndex));
         }
+        sum += edgeDofs[static_cast<std::size_t>(edgeIndex)] * value;
+    }
+    if (!std::isfinite(sum.real()) || !std::isfinite(sum.imag())) {
+        throw std::runtime_error("Non-finite field projection on port face " + std::to_string(faceId));
     }
     return sum;
 }

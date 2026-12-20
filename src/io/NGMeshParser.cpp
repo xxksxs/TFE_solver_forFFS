@@ -5,13 +5,17 @@
 #include "bpfem/core/Utilities.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <charconv>
+#include <string_view>
 #include <cmath>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace fem {
 
@@ -24,8 +28,107 @@ std::string lowercase(std::string value) {
     return value;
 }
 
+// Formatted extraction accepts a numeric prefix (e.g. "4broken" as 4).
+// NGMesh separates fields by whitespace and may append named attributes.
+bool endsToken(std::istringstream& input) {
+    if (input.eof()) return true;
+    const auto next = input.peek();
+    return next == std::char_traits<char>::eof() || std::isspace(static_cast<unsigned char>(next));
+}
+
+// Point/element records dominate NGMesh imports. Parse the original line
+// directly, without an allocated stream or temporary strings for each cell.
+class MeshFields {
+public:
+    explicit MeshFields(std::string_view line)
+        : cursor_(line.data()), end_(cursor_ + line.size()) {}
+
+    std::string_view next() {
+        skipSpaces();
+        const char* start = cursor_;
+        while (cursor_ != end_ && !space(*cursor_)) ++cursor_;
+        return {start, static_cast<std::size_t>(cursor_ - start)};
+    }
+
+    template<class Number>
+    bool number(Number& value) {
+        skipSpaces();
+        // from_chars accepts '-' but does not consume a leading plus.
+        if (cursor_ != end_ && *cursor_ == '+') {
+            ++cursor_;
+            if (cursor_ == end_ || *cursor_ == '-') return false;
+        }
+        const auto result = std::from_chars(cursor_, end_, value);
+        cursor_ = result.ptr;
+        return result.ec == std::errc{} && (cursor_ == end_ || space(*cursor_));
+    }
+
+private:
+    static bool space(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+    void skipSpaces() { while (cursor_ != end_ && space(*cursor_)) ++cursor_; }
+    const char* cursor_;
+    const char* end_;
+};
+
+template<std::size_t N>
+void readElement(const std::string& line, int& id, int& owner, std::array<int, N>& vertices) {
+    static_assert(N == 3 || N == 4);
+    constexpr auto kind = N == 3 ? "triangle" : "tetrahedron";
+    constexpr auto ownerKey = N == 3 ? "facet_id" : "body_id";
+    MeshFields fields(line);
+    fields.next();
+    if (!fields.number(id) || id < 0)
+        throw std::runtime_error(std::string("Invalid NGMesh ") + kind + " ID in " + line);
+    const auto fail = [&](const char* field) {
+        throw std::runtime_error(std::string("Invalid ") + field + " for " + kind + " " + std::to_string(id));
+    };
+    bool found = false;
+    for (;;) {
+        const auto key = fields.next();
+        if (key.empty()) break;
+        if (key == ownerKey) {
+            if (!fields.number(owner) || owner < 0) fail(ownerKey);
+        } else if (key == "nv") {
+            int count;
+            if (!fields.number(count) || count != static_cast<int>(N)) fail("vertex count");
+        } else if (key == "vert_ids") {
+            if (found) fail("duplicate vert_ids");
+            for (auto& vertex : vertices) {
+                if (!fields.number(vertex)) fail("vertices");
+            }
+            found = true;
+        } else if (found) {
+            // A trailing named attribute (e.g. "locked 0") is permitted.
+            if (key.find_first_of("+-0123456789") == 0) fail("extra vertices");
+            break;
+        }
+    }
+    if (owner < 0) fail(ownerKey);
+    if (!found) fail("missing vertices");
+}
+
 bool isBackgroundBody(const BodyInfo& body) {
     return lowercase(body.name) == "background";
+}
+
+void validateActiveTetrahedra(const Mesh& mesh) {
+    // A second copy contributes the same volume again, even if its ID,
+    // body or winding differs. Sort only temporary keys, never the mesh.
+    std::vector<std::array<int, 4>> cells;
+    cells.reserve(mesh.tetrahedra.size());
+    for (const auto& tet : mesh.tetrahedra) {
+        checkedTetrahedron(mesh, tet);
+        auto& key = cells.emplace_back(tet.vertexIds);
+        std::sort(key.begin(), key.end());
+    }
+    std::sort(cells.begin(), cells.end());
+    const auto repeated = std::adjacent_find(cells.begin(), cells.end());
+    if (repeated != cells.end()) {
+        const auto& v = *repeated;
+        throw std::runtime_error("Duplicate active NGMesh tetrahedron at nodes "
+            + std::to_string(v[0]) + ", " + std::to_string(v[1]) + ", "
+            + std::to_string(v[2]) + ", " + std::to_string(v[3]));
+    }
 }
 
 void removeBackgroundMesh(Mesh& mesh) {
@@ -154,7 +257,7 @@ Mesh NGMeshParser::parse(const std::filesystem::path& path) const {
     const StageTimer timer(&RunProfile::meshImport);
     std::ifstream in(path);
     if (!in) {
-        throw std::runtime_error("Cannot open mesh file: " + path.string());
+        throw std::runtime_error("Cannot open mesh file: " + path.u8string());
     }
 
     Mesh mesh;
@@ -163,19 +266,23 @@ Mesh NGMeshParser::parse(const std::filesystem::path& path) const {
     unsigned currentBodyBoundsMask = 0;
     int currentFacetId = -1;
     while (std::getline(in, line)) {
-        line = trim(line);
+        line = trim(std::move(line));
         if (line.empty()) {
             continue;
         }
 
         if (line.rfind("user_unit_name", 0) == 0) {
             std::istringstream ss(line);
+            ss.exceptions(std::ios::badbit);
             std::string key;
             ss >> key >> mesh.unitName;
         } else if (line.rfind("user_units_per_one_meter", 0) == 0) {
             std::istringstream ss(line);
             std::string key;
-            ss >> key >> mesh.userUnitsPerMeter;
+            if (!(ss >> key >> mesh.userUnitsPerMeter) || !endsToken(ss) || !(mesh.userUnitsPerMeter > 0.)
+                || !std::isfinite(mesh.userUnitsPerMeter) || !std::isfinite(1. / mesh.userUnitsPerMeter)) {
+                throw std::runtime_error("Invalid NGMesh user_units_per_one_meter in " + line);
+            }
         } else if (line.rfind("body_id", 0) == 0) {
             parseBody(line, mesh);
             std::istringstream ss(line);
@@ -200,9 +307,10 @@ Mesh NGMeshParser::parse(const std::filesystem::path& path) const {
             parseTetrahedron(line, mesh);
         }
     }
+    if (in.bad() || !in.eof()) throw std::runtime_error("I/O error while reading NGMesh: " + path.u8string());
     std::sort(mesh.pointIds.begin(), mesh.pointIds.end());
     removeBackgroundMesh(mesh);
-    for (const auto& tet : mesh.tetrahedra) checkedTetrahedron(mesh, tet);
+    validateActiveTetrahedra(mesh);
     for (const auto& tri : mesh.surfaceTriangles) {
         checkedElementPoints(mesh, tri.vertexIds, "triangle", tri.id);
     }
@@ -211,14 +319,17 @@ Mesh NGMeshParser::parse(const std::filesystem::path& path) const {
 
 void NGMeshParser::parseBody(const std::string& line, Mesh& mesh) {
     std::istringstream ss(line);
+    ss.exceptions(std::ios::badbit);
     BodyInfo body;
     std::string token;
-    ss >> token >> body.id;
+    if (!(ss >> token >> body.id) || !endsToken(ss) || body.id < 0)
+        throw std::runtime_error("Invalid NGMesh body ID in " + line);
     while (ss >> token) {
         if (token == "body_name") {
-            ss >> body.name;
+            if (!(ss >> body.name)) throw std::runtime_error("Missing NGMesh body_name in " + line);
         } else if (token == "nvelems_on_body") {
-            ss >> body.volumeElementCount;
+            if (!(ss >> body.volumeElementCount) || !endsToken(ss) || body.volumeElementCount < 0)
+                throw std::runtime_error("Invalid nvelems_on_body for body " + std::to_string(body.id));
         } else if (token == "face_ids") {
             int faceId = 0;
             while (ss >> faceId) {
@@ -226,11 +337,9 @@ void NGMeshParser::parseBody(const std::string& line, Mesh& mesh) {
             }
         }
     }
-    if (body.id >= 0) {
-        const int id = body.id;
-        if (!mesh.bodies.emplace(id, std::move(body)).second) {
-            throw std::runtime_error("Duplicate NGMesh body ID " + std::to_string(id));
-        }
+    const int id = body.id;
+    if (!mesh.bodies.emplace(id, std::move(body)).second) {
+        throw std::runtime_error("Duplicate NGMesh body ID " + std::to_string(id));
     }
 }
 
@@ -241,6 +350,7 @@ void NGMeshParser::parseBodyFaceIds(const std::string& line, int bodyId, Mesh& m
     }
 
     std::istringstream ss(line);
+    ss.exceptions(std::ios::badbit);
     std::string key;
     ss >> key;
     int faceId = -1;
@@ -258,7 +368,8 @@ unsigned NGMeshParser::parseBodyBound(const std::string& line, int bodyId, Mesh&
     std::istringstream ss(line);
     std::string key;
     double value = 0.0;
-    ss >> key >> value;
+    if (!(ss >> key >> value) || !endsToken(ss) || !std::isfinite(value))
+        throw std::runtime_error("Invalid NGMesh bound for body " + std::to_string(bodyId) + " in " + line);
     if (key == "bbox_xmin") {
         bodyIt->second.boundsMin.x = value;
         return 1U << 0U;
@@ -287,14 +398,14 @@ unsigned NGMeshParser::parseBodyBound(const std::string& line, int bodyId, Mesh&
 }
 
 void NGMeshParser::parsePoint(const std::string& line, Mesh& mesh) {
-    std::istringstream ss(line);
-    std::string token;
+    MeshFields fields(line);
+    fields.next();
     int id = -1;
     Vec3 p;
-    if (!(ss >> token >> id) || id <= 0) {
+    if (!fields.number(id) || id <= 0) {
         throw std::runtime_error("Invalid NGMesh point ID in " + line);
     }
-    if (!(ss >> token) || token != "coords" || !(ss >> p.x >> p.y >> p.z)
+    if (fields.next() != "coords" || !fields.number(p.x) || !fields.number(p.y) || !fields.number(p.z)
         || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
         throw std::runtime_error("Invalid NGMesh coordinates for point ID " + std::to_string(id));
     }
@@ -306,54 +417,41 @@ void NGMeshParser::parsePoint(const std::string& line, Mesh& mesh) {
 
 int NGMeshParser::parseFacet(const std::string& line, Mesh& mesh) {
     std::istringstream ss(line);
+    ss.exceptions(std::ios::badbit);
     std::string token;
     FacetInfo facet;
-    ss >> token >> facet.id;
+    if (!(ss >> token >> facet.id) || !endsToken(ss) || facet.id < 0)
+        throw std::runtime_error("Invalid NGMesh facet ID in " + line);
     while (ss >> token) {
         if (token == "face_ids") {
-            ss >> facet.faceId;
+            if (!(ss >> facet.faceId) || !endsToken(ss))
+                throw std::runtime_error("Invalid face_ids on facet " + std::to_string(facet.id));
             int alias;
             while (ss >> alias) facet.additionalFaceIds.push_back(alias);
             break;
         }
     }
-    if (facet.id >= 0) {
-        mesh.facets[facet.id] = facet;
-    }
-    return facet.id;
+    const int id = facet.id;
+    if (!mesh.facets.emplace(id, std::move(facet)).second)
+        throw std::runtime_error("Duplicate NGMesh facet ID " + std::to_string(id));
+    return id;
 }
 
 void NGMeshParser::parseSurfaceTriangle(const std::string& line, int currentFacetId, Mesh& mesh) {
-    std::istringstream ss(line);
-    std::string token;
     SurfaceTriangle tri;
     tri.facetId = currentFacetId;
-    ss >> token >> tri.id;
-    while (ss >> token) {
-        if (token == "facet_id") {
-            ss >> tri.facetId;
-        } else if (token == "vert_ids") {
-            ss >> tri.vertexIds[0] >> tri.vertexIds[1] >> tri.vertexIds[2];
-            break;
-        }
-    }
+    readElement(line, tri.id, tri.facetId, tri.vertexIds);
+    const auto facet = mesh.facets.find(tri.facetId);
+    if (facet == mesh.facets.end())
+        throw std::runtime_error("NGMesh triangle " + std::to_string(tri.id)
+            + " refers to unknown facet " + std::to_string(tri.facetId));
     mesh.surfaceTriangles.push_back(tri);
-    mesh.facets[tri.facetId].surfaceTriangleIds.push_back(tri.id);
+    facet->second.surfaceTriangleIds.push_back(tri.id);
 }
 
 void NGMeshParser::parseTetrahedron(const std::string& line, Mesh& mesh) {
-    std::istringstream ss(line);
-    std::string token;
     Tetrahedron tet;
-    ss >> token >> tet.id;
-    while (ss >> token) {
-        if (token == "body_id") {
-            ss >> tet.bodyId;
-        } else if (token == "vert_ids") {
-            ss >> tet.vertexIds[0] >> tet.vertexIds[1] >> tet.vertexIds[2] >> tet.vertexIds[3];
-            break;
-        }
-    }
+    readElement(line, tet.id, tet.bodyId, tet.vertexIds);
     mesh.tetrahedra.push_back(tet);
 }
 

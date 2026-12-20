@@ -1,4 +1,5 @@
 #include "Checks.hpp"
+#include "BoundaryChecks.hpp"
 #include "../../src/sweep/wcawe/WcawePortCorrection.hpp"
 #include "../../src/sweep/wcawe/WcaweGroup.hpp"
 #include "../../src/sweep/wcawe/WcaweExpansion.hpp"
@@ -28,6 +29,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -98,6 +100,9 @@ void testWellConditionedBasisBuilder() {
     checkComplexWcaweKernels();
     fem::fastsweep::WellConditionedBasisBuilder builder;
     builder.reset(2, 1.0e-14, 2);
+    require(rejects<std::runtime_error>([&] {
+        builder.appendCandidate({std::numeric_limits<double>::infinity()});
+    }) && builder.dimension() == 0, "A nonfinite WCAWE norm was treated as dependent");
     const auto first = builder.appendCandidate(
         {Complex(2.0, 0.0), Complex(0.0, 0.0)});
     const auto second = builder.appendCandidate(
@@ -154,6 +159,17 @@ std::vector<Complex> invertDenseReference(const std::vector<Complex>& matrix,
 
 // 验证式 (9) 的非单位复杂 U 子块乘积，重点覆盖逆序回代。
 void testUpperTriangularBlockAction() {
+    using fem::fastsweep::UpperTriangularBlockAction;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    require(rejects<std::runtime_error>([&] {
+        UpperTriangularBlockAction::solveSubblock({1., nan, 0., 1.}, 2, 2, 0, {1., 1.}, 1.e-14);
+    }), "WCAWE returned a nonfinite triangular action");
+    require(rejects<std::runtime_error>([&] {
+        UpperTriangularBlockAction::solveSubblock({1.}, 1, 1, 0, {nan}, 1.e-14);
+    }), "WCAWE accepted a nonfinite triangular RHS");
+    require(rejects<std::invalid_argument>([] {
+        UpperTriangularBlockAction::solveSubblock({1.}, 1, 1, (std::numeric_limits<int>::max)(), {1.}, 1.e-14);
+    }), "WCAWE overflowed the available U region");
     constexpr int stride = 5;
     std::vector<Complex> upper(25, Complex(0.0, 0.0));
     for (int row = 0; row < stride; ++row) {
@@ -251,6 +267,18 @@ void testWcawePortCombination() {
             "Sparse port projection changed the bilinear test or reversed a coefficient");
     series.lambda = {0.0, 1.0, 1.0e-30, 0.0, 0.0};
     series.admittance = {{1.0, 2.0, 3.0, 4.0, 0.0}, {0.0, 0.5, 1.5, -2.0, 0.0}};
+    require(rejects<std::invalid_argument>([&] {
+        Builder::applyMatrixCoefficient(affine, series, {ports.front()}, 3, testColumn);
+    }), "WCAWE port matrix silently lost a virtual port");
+    auto invalidAffine = affine;
+    invalidAffine.portCoupling[0].emplace_back(4, 1.);
+    require(rejects<std::out_of_range>([&] {
+        Builder::applyMatrixCoefficient(invalidAffine, series, 3, testColumn);
+    }), "WCAWE matrix indexed a DOF outside the field");
+    // The compact RHS lift intentionally ignores invalid entries and keeps
+    // the last weight. It is not the physical matrix action above.
+    const fem::fastsweep::SparsePortVectors filtered(invalidAffine, 4);
+    require(Builder::rhsCoefficient(series, filtered, 0) == expectedRhs, "Changed sparse RHS filtering");
     const std::vector<Vector> basis{{1.0, 2.0, {1.0, -0.3}, 0.5},
                                     {0.75, {-1.0, 0.3}, -2.0, 4.0}};
     const Vector action{{0.25, -0.5}, {0.125, 1.0}};
@@ -307,6 +335,15 @@ void testWcawePortCombination() {
         [](const Vector&) -> Vector { throw std::logic_error("Dense port combination"); };
     fem::fastsweep::WcawePortCorrection correction(affine, compact, series);
     correction.bind(sparse);
+    Vector wrongSize(5);
+    require(rejects<std::invalid_argument>([&] { sparse.addSparseRhs(1, 1., wrongSize); }),
+            "WCAWE sparse RHS accepted an accumulator with the wrong dimension");
+    auto excess = series;
+    excess.admittance.push_back(series.admittance.front());
+    require(rejects<std::invalid_argument>([&] {
+        fem::fastsweep::WcawePortCorrection invalid(affine, compact, excess);
+        invalid.bind(sparse);
+    }), "WCAWE sparse correction silently lost an admittance");
     for (int repeat = 0; repeat < 2; ++repeat) {
         require(Recurrence::assembleCorrectedRhs(sparse, columns, u, 5, 5, 1.e-12) == expected,
                 "Sparse correction changed accumulation order, dropped mass, or reused stale values");
@@ -325,7 +362,77 @@ void testWcawePortCombination() {
     }
 }
 
+// A(t) = I - t B - t^3 C, b = e1, both B and C complex symmetric.
+// The cubic matrix term is the first one with two noncommuting U blocks
+// for w=2. Isolate it by keeping the RHS constant and A2 zero.
+static void checkCubicWcaweMoment() {
+    using namespace fem::fastsweep;
+    using Vector = std::vector<Complex>;
+    const Complex i{0., 1.};
+    PolynomialWcaweModel model;
+    model.fullDimension = 6;
+    model.matrixDegree = 3;
+    model.applyA0 = [](const Vector& v) { return v; };
+    model.rhsCoefficientAt = [](std::size_t) { return Vector{1., 0., 0., 0., 0., 0.}; };
+    model.applyHigherOrder = {
+        [i](const Vector& v) {
+            return Vector{-2.*v[1], -2.*v[0]-i*v[1]-3.*v[2], -3.*v[1]-4.*v[3],
+                          -4.*v[2]-v[4], -v[3], 0.};
+        },
+        [](const Vector&) { return Vector(6); },
+        [](const Vector& v) { return Vector{-18.*v[5], 0., 0., 0., 0., -18.*v[0]}; }
+    };
+    WcaweBuildOptions options;
+    options.requestedOrder = 5;
+    // [t^4] A(t)^(-1) e1 = (B^4 + BC + CB) e1, evaluated by hand.
+    const Vector moment{48., 50.*i, 168., 24.*i, 24., 0.};
+    const auto build = [&] {
+        auto result = PolynomialWcaweRecurrence::build(model, model.applyA0, options);
+        require(result.achievedOrder == 5 && result.maxOrthogonalityError < 1.e-12 &&
+                result.maxRecurrenceResidual < 1.e-12, "Cubic WCAWE example lost rank or orthogonality");
+        return result;
+    };
+    const auto correct = build();
+    const auto normal = projectionResidual(moment, correct.basis);
+
+    // v1..v4 = e1,e2,e3,(4e4+3e6)/5. At n=5 the 2x2 U blocks
+    // [[2,i],[0,3]], diag(3,5) give p2=(-i/30,1/15). Reversing
+    // the product gives (-i/18,1/15), hence A3 V p2 = i e6.
+    // The two runs have identical first four columns. Use their actual U
+    // and deliberately solve block 2 before block 3 in the negative control.
+    Vector swapped{0., 1.};
+    for (int start : {1, 2}) {
+        swapped = UpperTriangularBlockAction::solveSubblock(
+            correct.upperTriangularU, 5, 4, start, swapped, options.breakdownTolerance);
+    }
+    model.applyCombination = [&](std::size_t m, const auto& v, const Vector& p) -> std::optional<Vector> {
+        if (m != 3 || p.size() != 2) return std::nullopt;
+        Vector x(6);
+        for (std::size_t k = 0; k < x.size(); ++k) x[k] = swapped[0]*v[0][k] + swapped[1]*v[1][k];
+        return model.applyHigherOrder[2](x);
+    };
+    const auto reversed = projectionResidual(moment, build().basis);
+    require(normal < 1.e-12, "WCAWE lost the exact cubic moment despite an orthogonal basis");
+    // (-3,-5i,4) on the last three coordinates is normal to the wrong
+    // span. Its overlap with x4 has modulus 48 and ||x4||^2 = 34180.
+    requireNear(reversed, 48./std::sqrt(50.*34180.), 1.e-12,
+                "Reversing the cubic U correction did not give the expected projection defect");
+}
+
 void testPolynomialWcaweRecurrence() {
+    checkCubicWcaweMoment();
+    using Correction = fem::fastsweep::PolynomialWcaweRecurrence;
+    fem::fastsweep::PolynomialWcaweModel malformed;
+    malformed.fullDimension = malformed.matrixDegree = 1;
+    malformed.applyHigherOrder = {[](const auto&) { return std::vector<Complex>{1.}; }};
+    require(rejects<std::invalid_argument>([&] {
+        Correction::assembleCorrectedRhs(malformed, {{1., 2.}}, {1., 0., 0., 0.}, 2, 2, 1.e-12);
+    }), "WCAWE corrected a right-hand side with a wrong-sized basis");
+    malformed.rhsDegree = 1;
+    malformed.addSparseRhs = [](std::size_t, Complex, auto& rhs) { rhs.clear(); };
+    require(rejects<std::runtime_error>([&] {
+        Correction::assembleCorrectedRhs(malformed, {{1.}}, {1., 0., 0., 0.}, 2, 2, 1.e-12);
+    }), "WCAWE accepted a resized RHS from a coefficient accumulator");
     constexpr int size = 6;
     constexpr int order = 4;
     std::vector<Complex> a0(36, Complex(0.0, 0.0));
@@ -727,6 +834,11 @@ void checkModalWcawe() {
     InexactExpansion solver;
     SweepContext ctx{project, assembler, modes, extractor, solver, log, {}};
     ctx.fullSMatrix = ctx.modalTfe = true;
+    WcaweOptions oversized;
+    oversized.order = (std::numeric_limits<int>::max)();
+    require(rejects<std::overflow_error>([&] {
+        WcaweSweep invalid(project, assembler, modes, oversized);
+    }), "WCAWE accepted an unrepresentable fixed-stride U matrix");
     const auto reports = std::make_shared<GroupReports>();
     ctx.outputSink = reports;
     ctx.wantsMatrixField = [](auto, auto) { return true; };

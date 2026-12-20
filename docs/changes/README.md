@@ -2,6 +2,7 @@
 
 每条记录对应一项可独立审查的变更。文件名为 `YYYY-MM-DD-主题.md`，同一任务的复测直接更新原记录。
 
+- [2026-12-20 工程整合、数值复验与质量提升](2026-12-20-engineering-integration.md)
 - [2026-12-19 显式 TFE Block ALPS 端口拟合与带内选模](2026-12-19-alps-adaptive.md)
 - [2026-12-19 单次全矩阵快速扫频与三例复测](2026-12-19-native-matrix.md)
 - [2026-12-17 孤立表面检查与 MUMPS-WCAWE 自适应回代精化](2026-12-17-mumps-wcawe-stability.md)

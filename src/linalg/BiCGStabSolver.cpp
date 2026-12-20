@@ -1,5 +1,6 @@
 #include "bpfem/linalg/BiCGStabSolver.hpp"
 #include "bpfem/linalg/SolveResidual.hpp"
+#include "RightPrecondition.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -89,14 +90,6 @@ SolveResult BiCGStabSolver::solve(const SparseMatrix& a, const std::vector<std::
         pHat.assign(n, 0.0);
         sHat.assign(n, 0.0);
     }
-    auto applyMinv = [&](const std::vector<std::complex<double>>& in,
-                         std::vector<std::complex<double>>& out) -> const std::vector<std::complex<double>>& {
-        if (!precon_) {
-            return in;  // identity preconditioner; no copy
-        }
-        precon_->apply(in, out);
-        return out;
-    };
 
     std::complex<double> rhoPrev = 1.0, alpha = 1.0, omega = 1.0;
     double residual = 1.0;
@@ -119,8 +112,8 @@ SolveResult BiCGStabSolver::solve(const SparseMatrix& a, const std::vector<std::
         for (std::size_t i = 0; i < n; ++i) {
             p[i] = r[i] + beta * (p[i] - omega * v[i]);
         }
-        const auto& pUse = applyMinv(p, pHat);
-        v = matrixOperator.multiply(pUse);
+        const auto& pUse = linalg::detail::rightPrecondition(precon_.get(), p, pHat);
+        matrixOperator.multiply(pUse, v);
         const std::complex<double> denom = dot(r0, v);
         if (!isFinite(denom) || denom == 0.0) {
             failure = isFinite(denom) ? SolveStatus::Breakdown : SolveStatus::NonFinite;
@@ -143,8 +136,8 @@ SolveResult BiCGStabSolver::solve(const SparseMatrix& a, const std::vector<std::
             failure = SolveStatus::ResidualTooLarge;
             break;
         }
-        const auto& sUse = applyMinv(s, sHat);
-        t = matrixOperator.multiply(sUse);
+        const auto& sUse = linalg::detail::rightPrecondition(precon_.get(), s, sHat);
+        matrixOperator.multiply(sUse, t);
         const std::complex<double> tt = dot(t, t);
         if (!isFinite(tt) || tt == 0.0) {
             failure = isFinite(tt) ? SolveStatus::Breakdown : SolveStatus::NonFinite;

@@ -1,4 +1,5 @@
 #include "WaveguideFixture.hpp"
+#include "BoundaryChecks.hpp"
 #include "../../src/sweep/mgawe/MgaweReduction.hpp"
 
 #include "bpfem/bc/WavePortBC.hpp"
@@ -574,6 +575,11 @@ void testMgawePaper() {
     fem::sweep::MgaweSweep narrow(project, assembler, modes, options);
     narrow.run({1.3e9 - 1.e-5, 1.3e9 + 1.e-5}, context);
     requireRelative(narrow.reconstructField(1.3e9), v, 1.e-10, "Narrow-band Chebyshev scaling");
+    auto saved = narrow;
+    auto moved = std::move(saved);
+    require(moved.ready() && !saved.ready(), "Moved MGAWE still advertises a built model");
+    require(rejects<std::runtime_error>([&] { (void)saved.reconstructField(1.3e9); }),
+            "Moved MGAWE still accepts reconstruction");
     solver.solveCount = 0;
     // A failed rebuild must discard the previous full-order basis in both
     // algorithms, including failures before the first factorization.
@@ -584,6 +590,9 @@ void testMgawePaper() {
         refused = true;
     }
     require(refused && solver.solveCount == 0, "MGAWE must reject bands crossing cutoff before factorization");
+    require(rejects<std::runtime_error>([&] { narrow.buildOffline({}, solver, {}); }),
+            "MGAWE accepted no expansion points");
+    requireRelative(moved.reconstructField(1.3e9), v, 1.e-10, "Failed rebuild invalidated MGAWE copy");
     fem::sweep::WcaweOptions woptions;
     woptions.order = 2;
     fem::sweep::WcaweSweep wcawe(project, assembler, modes, woptions);

@@ -9,8 +9,8 @@
 
 namespace fem::linalg {
 
-// Common configuration object for all sparse solvers. Direct solvers ignore
-// max-iteration / tolerance fields; iterative solvers respect them.
+// maxIterations bounds the iterative methods. The original-system
+// residual tolerance also governs acceptance of direct solves.
 struct SolverConfig {
     int maxIterations = 400;
     double tolerance = 1.0e-7;
@@ -20,7 +20,9 @@ struct SolverConfig {
 //
 // Concrete backends:
 //   - PardisoBackend  (MKL PARDISO direct solve, available iff BPFEM_USE_MKL)
+//   - MumpsBackend    (ZMUMPS direct solve, available iff BPFEM_USE_MUMPS)
 //   - BiCGStabBackend (BiCGSTAB iterative fallback, always available)
+//   - GmresBackend    (restarted GMRES, always available)
 //
 // Construct a backend through fem::factory::makeSparseSolver(opts) so that the
 // caller does not need to know which backend the build supports.

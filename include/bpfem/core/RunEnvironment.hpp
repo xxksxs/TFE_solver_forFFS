@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace fem {
 
@@ -24,6 +25,7 @@ struct RunEnvironment {
     std::string memoryDescription;   // total / available physical memory
     std::string commandLine;         // argv joined with spaces
     std::string workingDirectory;    // CWD at process start
+    std::vector<std::string> arguments; // Original argv, without shell quoting.
 };
 
 // Capture all fields. Safe to call once at start-of-run; cheap.

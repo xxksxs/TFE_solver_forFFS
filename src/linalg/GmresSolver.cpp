@@ -1,5 +1,6 @@
 #include "bpfem/linalg/GmresSolver.hpp"
 #include "bpfem/linalg/SolveResidual.hpp"
+#include "RightPrecondition.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -102,20 +103,13 @@ SolveResult GmresSolver::solve(const SparseMatrix& A,
     const linalg::IterativeOperator singleSolveOperator(A, useMklSpmv_ && !preparedOperator_);
     const auto& matrixOperator = preparedOperator_ ? *preparedOperator_ : singleSolveOperator;
     const int m = std::min(restartLength_, maxIterations);
-    std::vector<Complex> r(n);
+    // Residual, Arnoldi work and V*y have disjoint lifetimes within a
+    // restart. Keep one buffer and never use it for the preconditioned copy.
+    std::vector<Complex> work(n);
 
     if (precon_ && preparedMatrix_ == nullptr) {
         precon_->setup(A);
     }
-
-    auto applyPrecon = [&](const std::vector<Complex>& in,
-                            std::vector<Complex>& scratch) -> const std::vector<Complex>& {
-        if (!precon_) {
-            return in;
-        }
-        precon_->apply(in, scratch);
-        return scratch;
-    };
 
     // Krylov basis V (m+1 columns, each length n) and Hessenberg matrix H
     // (row-major (m+1) x m). Givens rotations stored as (c, s) per column.
@@ -126,7 +120,8 @@ SolveResult GmresSolver::solve(const SparseMatrix& A,
     std::vector<double> givensC(static_cast<std::size_t>(m), 0.0);
     std::vector<Complex> givensS(static_cast<std::size_t>(m), Complex(0.0, 0.0));
     std::vector<Complex> g(basisSize, Complex(0.0, 0.0));
-    std::vector<Complex> preconScratch(n, Complex(0.0, 0.0));
+    std::vector<Complex> preconScratch(precon_ ? n : 0);
+    std::vector<Complex> y(static_cast<std::size_t>(m));
 
     int& iter = result.iterations;
     auto finish = [&](SolveStatus failure) {
@@ -135,11 +130,11 @@ SolveResult GmresSolver::solve(const SparseMatrix& A,
     };
     while (iter < maxIterations) {
         // Restart: compute current residual.
-        const auto Ax = A.multiply(x);
+        A.multiply(x, work);
         for (std::size_t i = 0; i < n; ++i) {
-            r[i] = b[i] - Ax[i];
+            work[i] = b[i] - work[i];
         }
-        const double beta = linalg::vectorNorm(r);
+        const double beta = linalg::vectorNorm(work);
         const double trueResidual = beta / normB;
         if (!std::isfinite(trueResidual)) {
             return finish(SolveStatus::NonFinite);
@@ -150,7 +145,7 @@ SolveResult GmresSolver::solve(const SparseMatrix& A,
 
         V[0].resize(n);
         for (std::size_t i = 0; i < n; ++i) {
-            V[0][i] = r[i] / beta;
+            V[0][i] = work[i] / beta;
         }
         std::fill(H.begin(), H.end(), Complex(0.0, 0.0));
         std::fill(givensC.begin(), givensC.end(), 0.0);
@@ -163,8 +158,10 @@ SolveResult GmresSolver::solve(const SparseMatrix& A,
             ++iter;
 
             // w = A * M^{-1} v_j  (right preconditioning).
-            const auto& vjPrec = applyPrecon(V[static_cast<std::size_t>(j)], preconScratch);
-            std::vector<Complex> w = matrixOperator.multiply(vjPrec);
+            const auto& vjPrec = linalg::detail::rightPrecondition(
+                precon_.get(), V[static_cast<std::size_t>(j)], preconScratch);
+            auto& w = work;
+            matrixOperator.multiply(vjPrec, w);
 
             // Modified Gram-Schmidt with one pass of re-orthogonalization.
             // Both passes accumulate into H(i, j); the second pass refines
@@ -183,7 +180,7 @@ SolveResult GmresSolver::solve(const SparseMatrix& A,
             if (!std::isfinite(hnext)) {
                 return finish(SolveStatus::NonFinite);
             }
-            H[static_cast<std::size_t>(j + 1) * static_cast<std::size_t>(m)
+            H[(static_cast<std::size_t>(j) + 1) * static_cast<std::size_t>(m)
               + static_cast<std::size_t>(j)] = Complex(hnext, 0.0);
 
             // Apply previous Givens rotations to column j.
@@ -199,7 +196,7 @@ SolveResult GmresSolver::solve(const SparseMatrix& A,
             // New Givens rotation to zero H(j+1, j).
             Complex hjj = H[static_cast<std::size_t>(j) * static_cast<std::size_t>(m)
                              + static_cast<std::size_t>(j)];
-            Complex hj1j = H[static_cast<std::size_t>(j + 1) * static_cast<std::size_t>(m)
+            Complex hj1j = H[(static_cast<std::size_t>(j) + 1) * static_cast<std::size_t>(m)
                               + static_cast<std::size_t>(j)];
             double c = 1.0;
             Complex s(0.0, 0.0), rPiv(0.0, 0.0);
@@ -208,14 +205,14 @@ SolveResult GmresSolver::solve(const SparseMatrix& A,
             givensS[static_cast<std::size_t>(j)] = s;
             H[static_cast<std::size_t>(j) * static_cast<std::size_t>(m)
               + static_cast<std::size_t>(j)] = rPiv;
-            H[static_cast<std::size_t>(j + 1) * static_cast<std::size_t>(m)
+            H[(static_cast<std::size_t>(j) + 1) * static_cast<std::size_t>(m)
               + static_cast<std::size_t>(j)] = Complex(0.0, 0.0);
 
             // Update RHS g.
             applyGivens(c, s, g[static_cast<std::size_t>(j)],
-                        g[static_cast<std::size_t>(j + 1)]);
+                        g[static_cast<std::size_t>(j) + 1]);
 
-            const double residual = std::abs(g[static_cast<std::size_t>(j + 1)]) / normB;
+            const double residual = std::abs(g[static_cast<std::size_t>(j) + 1]) / normB;
             kFinal = j;
 
             if (residual <= tolerance) {
@@ -239,7 +236,7 @@ SolveResult GmresSolver::solve(const SparseMatrix& A,
 
         // Solve upper triangular H(0..kFinal, 0..kFinal) y = g(0..kFinal).
         const int kf = kFinal;
-        std::vector<Complex> y(static_cast<std::size_t>(kf + 1), Complex(0.0, 0.0));
+        // Back substitution overwrites the entire active prefix of y.
         for (int i = kf; i >= 0; --i) {
             Complex sum = g[static_cast<std::size_t>(i)];
             for (int k = i + 1; k <= kf; ++k) {
@@ -258,13 +255,14 @@ SolveResult GmresSolver::solve(const SparseMatrix& A,
         }
 
         // x_update = M^{-1} (V * y)
-        std::vector<Complex> Vy(n, Complex(0.0, 0.0));
+        auto& Vy = work;
+        std::fill(Vy.begin(), Vy.end(), Complex{});
         for (int i = 0; i <= kf; ++i) {
             for (std::size_t k = 0; k < n; ++k) {
                 Vy[k] += y[static_cast<std::size_t>(i)] * V[static_cast<std::size_t>(i)][k];
             }
         }
-        const auto& update = applyPrecon(Vy, preconScratch);
+        const auto& update = linalg::detail::rightPrecondition(precon_.get(), Vy, preconScratch);
         for (std::size_t k = 0; k < n; ++k) {
             x[k] += update[k];
         }

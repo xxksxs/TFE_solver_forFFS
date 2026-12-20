@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -34,8 +36,10 @@ struct FrequencyStat {
     double absoluteResidual = 0.0;
     std::string linearSolveStatus;
     int iterations = 0;
-    double s11Db = 0.0;
-    double s21Db = 0.0;
+    // Linear statistics can be recorded before S extraction. An unavailable
+    // measurement serializes as null, not the physical value 0 dB.
+    double s11Db = std::numeric_limits<double>::quiet_NaN();
+    double s21Db = std::numeric_limits<double>::quiet_NaN();
 };
 
 struct SMatrixPortReport {
@@ -73,6 +77,12 @@ struct InputPairingReport {
     std::map<int, InputPortLine> portLines;
 };
 
+struct ProblemSize {
+    std::size_t meshPoints, activeTetrahedra, surfaceTriangles, geometricEdges;
+    std::size_t nedelecDofs, localDofs, ports;
+    int fieldOutputOrder;
+};
+
 // Aggregate run report. Built incrementally over the run, then dumped to
 // `<outDir>/run.json` near the end. Kept hand-written (no third-party JSON
 // dep) -- the format is small enough.
@@ -90,6 +100,7 @@ struct RunReport {
     std::string workingDirectory;
     std::string sweepStrategyName;
     std::string linearSolverBackend;
+    std::string effectivePreconditioner; // Empty until the factory succeeds.
     std::string outputDirectory;
     std::string aedtSha256;
     std::string meshSha256;
@@ -106,6 +117,7 @@ struct RunReport {
     std::vector<std::pair<std::string, std::string>> vfExperimentHashes;
     std::vector<SMatrixPortReport> sMatrixPorts;
     std::vector<MatrixFieldReport> matrixFields;
+    bool legacyLastField = false;
     int mklMaxThreads = 0;
     int mklPardisoMaxThreads = 0;
     std::string ompNumThreads;
@@ -138,6 +150,11 @@ struct RunReport {
     double numericFactorizationSec = 0.0;
     double factorizedRhsSolveSec = 0.0;
     RunProfile profile;
+    std::optional<ProblemSize> problem;
+    std::vector<std::string> arguments;
+    std::map<std::string, std::string> threadEnvironment;
+    std::map<std::string, std::string> sidecarHashes;
+    std::vector<std::pair<double, std::string>> legacyFields; // actual Hz and relative path
 };
 
 // Populate the report's environment / options sections from a captured
@@ -149,6 +166,7 @@ void captureCalibratedMatrixRunOutput(RunReport& report, const std::filesystem::
 void captureVfRunOutputs(RunReport& report, const std::filesystem::path& directory, bool hasValidation,
                          const std::string& diagnosticMode);
 void verifyRunInputs(const RunReport& report, const Options& options);
+void captureRunSidecars(RunReport& report, const std::filesystem::path& directory);
 void captureRunOutputs(RunReport& report, const std::filesystem::path& sParameters);
 void captureMatrixRunOutputs(RunReport& report, const std::filesystem::path& matrix,
                              const std::filesystem::path& portTable);

@@ -21,6 +21,7 @@ bp_filter/
 ├── tests/                         CTest 源码与小型夹具
 ├── scripts/                       回归、比较和归档
 ├── docs/                          使用、实现、验证与变更记录
+├── AGENTS.md                      维护入口和约束
 └── README.md                      项目入口
 ```
 
@@ -37,6 +38,8 @@ bp_filter/
 [SweepOutputSink](../include/bpfem/core/SweepOutputSink.hpp) 统一定义 `sweep::SlopeObservation` 和 `sweep::VfSamples`。[VfOutput](../include/bpfem/post/VfOutput.hpp) 保留 `post::SlopeObservation`、`post::VfOutput::Samples` 别名。[SweepOutput](../include/bpfem/post/SweepOutput.hpp) 实现目录写入并保留 `writeBasisConditionCsv`。`include/bpfem/fastsweep/` 下的 `FastSweepDiagnostics.hpp`、`MomentDiagnostics.hpp`、`VectorFitDiagnostics.hpp` 仍转发相应的诊断类型。
 
 ## 文档目录
+
+[文档地图](overview/document-map.md)按使用目的给出各主题的权威入口。[整合报告](engineering/README.md)将历史基准、当前复跑和未验证范围分开记录。
 
 `docs/` 采用“兼容入口 + 专题目录”的组织方式。根级 Markdown 文件保留为稳定入口，详细内容拆入同名子目录。
 

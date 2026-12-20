@@ -1,5 +1,7 @@
 # 多端口 VF 频率导数与自适应采样实施方案
 
+> 这是当时的设计与验证记录。源码链接指向拆分后的对应实现，历史任务状态和数值按原记录保留。斜率试验选项见[当前参数](../../cli-reference.md#vf)。原拟的 `all` 和 `cost` 均有[实施及对照记录](../../changes/2026-11-28-vector-fitting-sweep.md#2026-11-30-频率导数试验)，保留试验入口不代表达到文末预定的加速目标。
+
 **目标**　用同频点各端口的既有全波场计算完整复数 \(\mathrm dS/\mathrm df\)，验证它能否在相同扫频精度下减少全波分解和总耗时。先验证斜率和导数拟合，再决定是否实现成本选点。
 
 **实现方式**　C++17、oneMKL、PARDISO 内存内模式。保留 BP-FEM 的共同极点 VF、数值波端口和 adaptive-probe 为基线。第一版面向原始模态参考面、互易无损体材料、传播中的数值单模波端口。额外终端模、端口参考面变换和适用域扩展另议。普通 VF 仍使用现有默认值及输出。
@@ -9,7 +11,7 @@
 ## 1. 获得全矩阵斜率
 
 - [ ] 在 `tests/fastsweep_tests.cpp` 增加 `fullMatrixFrequencyDerivativeMatchesDifferentiatedSolve`。用四端口复对称制造系统检验下式，并用近截止、非有限输出、激励列缺失、输入变换和额外终端模等用例确认导数资格判断。合成正常系统的导数相对 Frobenius 差要求小于 `1e-11`。覆盖非均一模态积分权重，以免将端口对角因子误写成标量。
-- [ ] 在 `FEMAssembler` 增加 `applyLosslessVolumeMass(field, result)`，复用已缓存的单元质量项、材料权重和 PEC 约束。实现单列乘法，先对单元局部向量计算，再散回全局。保持一个列向量工作缓冲，避免为导数再保留一套全局稀疏矩阵。`WavePortBC` 提供当前主模的边界系数及导数，由同一模态和截止量生成。参见 [装配](../../../src/fem/FEMAssembler.cpp)、[波端口边界](../../../src/bc/WavePortBC.cpp)、[功率归一化](../../../src/fem/PortModeSolver.cpp)。
+- [ ] 在 `FEMAssembler` 增加 `applyLosslessVolumeMass(field, result)`，复用已缓存的单元质量项、材料权重和 PEC 约束。实现单列乘法，先对单元局部向量计算，再散回全局。保持一个列向量工作缓冲，避免为导数再保留一套全局稀疏矩阵。`WavePortBC` 提供当前主模的边界系数及导数，由同一模态和截止量生成。参见 [装配](../../../src/fem/FEMAssembler.cpp)、[波端口边界](../../../src/bc/WavePortBC.cpp)、[功率归一化](../../../src/fem/PortNormalization.cpp)。
 - [ ] 扩展 `FullOrderMatrixSample`，增加可选的 `dSdfPerHz`、导数状态和单独耗时。`solveFullOrderMatrixSample` 的实验选项允许保留当前频率各入射场，在最后一列通过残差检查后，按实际激励与接收归一化计算导数，随后释放场。导数沿现有列优先顺序输出。未请求导数时走既有流程，支持域内的临近截止点可仅采样 S 并记录原因。试验用截止保护带为每个相关模态距截止频率至少 `1%` 的截止频率，作为启用导数的保守初值。实验入口显式拒绝超出首版支持的模型或变换并说明原因。 [采样器](../../../src/sweep/FullOrderPortSampler.cpp) · [S 参数提取](../../../src/post/ResultExtractor.cpp)
 
 记 \(AX=B\)、\(S=CX-I\)、\(C=HB^{\mathsf T}\)，\(H\) 按各端口的实际入射系数和接收功率归一化独立计算。利用 \(A^{\mathsf T}=A\)，对 Hz 求导得到
@@ -26,7 +28,7 @@ A'_f=-2k_0 k'_0 M+\sum_p\gamma'_p u_pu_p^{\mathsf T}.
 
 ## 2. 将斜率用于同一个 VF 拟合器
 
-- [ ] 在 `VectorFitting` 为现有 `fitVector` 增加可选斜率输入，按训练频率对应，可空的每项和 `SParameterMatrixPoint::values` 同维。无斜率时回归现有数值路径。对每个有斜率的频点，在极点迁移的实化 QR 系统中加入乘积法则的导数行，固定极点后同时用原值和导数行求残量。首轮只使用一阶导数。 [当前拟合器](../../../src/fastsweep/VectorFitting.cpp) · [广义 VF](https://doi.org/10.1049/el:20057913) · [SobVF](https://arxiv.org/abs/1403.4655)
+- [ ] 在 `VectorFitting` 为现有 `fitVector` 增加可选斜率输入，按训练频率对应，可空的每项和 `SParameterMatrixPoint::values` 同维。无斜率时回归现有数值路径。对每个有斜率的频点，在极点迁移的实化 QR 系统中加入乘积法则的导数行，固定极点后同时用原值和导数行求残量。首轮只使用一阶导数。 [当前拟合器](../../../src/sweep/vf/VectorFitting.cpp) · [广义 VF](https://doi.org/10.1049/el:20057913) · [SobVF](https://arxiv.org/abs/1403.4655)
 
 \[
 N_f'=\sigma_f'S+\sigma S_f',\qquad

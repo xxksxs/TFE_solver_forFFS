@@ -19,7 +19,7 @@ public:
 
     ModalAlps(const SweepContext& ctx, double expansionHz);
     void fitPorts(double low, double high, const AlpsAdaptivity& adapt);
-    const AlpsPortReport& fitReport() const { return fit_.value().report; }
+    const AlpsPortReport& fitReport() const;
     std::vector<double> portRatios(double f) const;
     SparseMatrix expansionMatrix() const;
     Block starts() const;

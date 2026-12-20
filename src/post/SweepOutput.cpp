@@ -1,6 +1,7 @@
 #include "bpfem/post/SweepOutput.hpp"
 
 #include "bpfem/core/Logger.hpp"
+#include "bpfem/core/SweepNames.hpp"
 #include "bpfem/post/FastSweepDiagnostics.hpp"
 #include "bpfem/post/VfOutput.hpp"
 #include "bpfem/core/WcaweBuildResult.hpp"
@@ -63,19 +64,25 @@ void SweepOutput::diagnostics(const fastsweep::FastSweepDiagnostics& data,
     if (!fastsweep::writeDiagnosticsJson(path, data)) {
         if (data.algorithm == "direct") throw std::runtime_error("Failed to write S matrix Direct diagnostics");
         if (data.algorithm == "vf") throw std::runtime_error("Failed to write VF diagnostics.json");
-        const auto name = data.algorithm == "mgawe" ? "MGAWE" : "WCAWE";
-        throw std::runtime_error(std::string("Failed to write required ") + name + " output " + path.string());
+        std::string name = data.algorithm;
+        for (const auto& entry : sweepNames) {
+            if (name == entry.option) {
+                name = entry.directory;
+                break;
+            }
+        }
+        throw std::runtime_error("Failed to write required " + name + " output " + path.u8string());
     }
-    if (log) log->info("Wrote " + path.string());
+    if (log) log->info("Wrote " + path.u8string());
 }
 
 void SweepOutput::legacyDiagnostics(const fastsweep::FastSweepDiagnostics& data, Logger& log) const {
     if (directory_.empty()) return;
     const auto path = directory_ / "diagnostics.json";
     if (!fastsweep::writeDiagnosticsJson(path, data)) {
-        throw std::runtime_error("Failed to write required diagnostics " + path.string());
+        throw std::runtime_error("Failed to write required diagnostics " + path.u8string());
     }
-    log.info("Wrote " + path.string());
+    log.info("Wrote " + path.u8string());
 }
 
 void SweepOutput::basis(const fastsweep::WcaweBuildResult& build,
@@ -83,9 +90,9 @@ void SweepOutput::basis(const fastsweep::WcaweBuildResult& build,
     if (directory_.empty()) return;
     const auto path = destination(incident) / "basis_condition.csv";
     if (!writeBasisConditionCsv(path, build)) {
-        throw std::runtime_error("Failed to write required WCAWE output " + path.string());
+        throw std::runtime_error("Failed to write required WCAWE output " + path.u8string());
     }
-    if (log) log->info("Wrote " + path.string());
+    if (log) log->info("Wrote " + path.u8string());
 }
 
 bool SweepOutput::writeBasisConditionCsv(const std::filesystem::path& path,

@@ -16,7 +16,7 @@ using Builder = fastsweep::PolynomialPortMomentBuilder;
 void MgaweSweep::resetModel() {
     ready_ = false;
     model_ = {};
-    affine_ = FEMAssembler::AffineSystem();
+    affine_.reset();
     romDim_ = retainedColumns_ = deflatedColumns_ = 0;
     orthogonalizationSec_ = romProjectionSec_ = 0.0;
     polynomials_.clear();
@@ -46,11 +46,11 @@ int MgaweSweep::build(std::vector<double>& expansionFrequencies,
         throw std::runtime_error("MgaweSweep: at least one expansion point is required");
     }
 
-    affine_ = assembler_.buildAffineSystem();
-    if (affine_.portCoupling.empty()) {
+    affine_ = std::make_shared<FEMAssembler::AffineSystem>(assembler_.buildAffineSystem());
+    if (affine_->portCoupling.empty()) {
         throw std::runtime_error("MgaweSweep: AffineSystem produced zero port entries");
     }
-    if (!affine_.lossless) {
+    if (!affine_->lossless) {
         throw std::runtime_error("MgaweSweep: lossy materials (conductivity or loss tangent) are not supported. Use --sweep direct.");
     }
 
@@ -61,9 +61,9 @@ int MgaweSweep::build(std::vector<double>& expansionFrequencies,
         bool anyExcitation = false;
         for (std::size_t i = 0; i < sweepFrequencies.size(); ++i) {
             const double frequency = sweepFrequencies[i];
-            const bool excited = fastsweep::hasLosslessExcitation(project_, portModeSolver_, affine_, frequency);
+            const bool excited = fastsweep::hasLosslessExcitation(project_, portModeSolver_, *affine_, frequency);
             anyExcitation = anyExcitation || excited;
-            expandable[i] = excited && !fastsweep::nearPortCutoff(affine_, frequency);
+            expandable[i] = excited && !fastsweep::nearPortCutoff(*affine_, frequency);
             if (expandable[i] && (!nearest || std::abs(frequency - center) < std::abs(*nearest - center))) {
                 nearest = frequency;
             }
@@ -78,7 +78,7 @@ int MgaweSweep::build(std::vector<double>& expansionFrequencies,
         expansionFrequencies.front() = *nearest;
     }
 
-    const fastsweep::SparsePortVectors portVectors(affine_, affine_.K.size());
+    const fastsweep::SparsePortVectors portVectors(*affine_, affine_->K.size());
 
     const bool adaptive = options_.adaptive && !sweepFrequencies.empty();
     mgawe::Basis basis;
@@ -87,16 +87,14 @@ int MgaweSweep::build(std::vector<double>& expansionFrequencies,
         ? Projection::Hermitian : Projection::Transpose;
     auto project = [&] {
         const auto start = std::chrono::steady_clock::now();
-        model_.buildSparse(project_, affine_, portModeSolver_, std::move(basis), portVectors, projection);
+        model_.buildSparse(project_, *affine_, portModeSolver_, std::move(basis), portVectors, projection);
         romProjectionSec_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     };
-    const int candidateCount =
-        static_cast<int>(expansionFrequencies.size()) * std::max(1, options_.localOrder);
-    basis.reserve(static_cast<std::size_t>(candidateCount));
+    basis.reserve(mgawe::checkedMomentCount(options_, expansionFrequencies.size()));
     std::vector<bool> converged(sweepFrequencies.size(), false);
     if (options_.chebyshev) {
         assembler_.validateWavePortFrequencyDerivative();
-        polynomials_.push_back(mgawe::interpolateBand(project_, portModeSolver_, affine_,
+        polynomials_.push_back(mgawe::interpolateBand(project_, portModeSolver_, *affine_,
                                                        sweepFrequencies, expansionFrequencies, options_));
     }
 
@@ -109,20 +107,20 @@ int MgaweSweep::build(std::vector<double>& expansionFrequencies,
         // Keep at least three Taylor coefficients for the exact quadratic mass term online.
         auto series = options_.chebyshev
             ? mgawe::localPolynomial(polynomials_.front(), expansionHz, requestedOrder)
-            : Builder::buildTaylorSeries(project_, portModeSolver_, affine_, expansionHz,
+            : Builder::buildTaylorSeries(project_, portModeSolver_, *affine_, expansionHz,
                 options_.polynomialProjection ? std::max(3, requestedOrder) : requestedOrder, variable);
         mgawe::Basis directions;
         {
             Vector rhs0;
             auto a0 = assembler_.assemble(expansionHz, rhs0);
             if (options_.chebyshev) {
-                mgawe::correctConstant(a0, rhs0, series, affine_, portModeSolver_, portVectors);
+                mgawe::correctConstant(a0, rhs0, series, *affine_, portModeSolver_, portVectors);
             }
             linalg::FactorizedSolveSession session(solver, a0, solverConfig);
             directions = options_.residualMoments
-                ? mgawe::residualBasis(affine_, series, portVectors, a0, rhs0,
+                ? mgawe::residualBasis(*affine_, series, portVectors, a0, rhs0,
                     requestedOrder, session, options_.dropTolerance, orthogonalizationSec_)
-                : mgawe::generateLocalMoments(affine_, series, portVectors, rhs0, requestedOrder,
+                : mgawe::generateLocalMoments(*affine_, series, portVectors, rhs0, requestedOrder,
                     session, solver.name());
         }
         mgawe::mergeDirections(std::move(directions), basis, options_.dropTolerance, orthogonalizationSec_);

@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from run_output_identity import read_s_matrix, verify_s_parameters
+from compare_runs import load_run
 
 
 WCAWE_MODEL = "tfe_modal_electric_trace_wavenumber_taylor_polynomial"
@@ -66,6 +66,12 @@ def expect(record, **fields):
             raise ValueError(f"{key}: expected {expected!r}, got {actual!r}")
 
 
+def verify_threads(record):
+    expect(record, mkl_max_threads=4, mkl_pardiso_max_threads=4, omp_num_threads_env="4")
+    if "environment" in record:  # Older reports only recorded the three limits.
+        expect(record["environment"], **{k: THREADS[k] for k in ("MKL_NUM_THREADS", "MKL_DYNAMIC", "OMP_DYNAMIC")})
+
+
 def verify_wcawe(diag, backend, count, order):
     logical = count * order
     limit = 1e-10
@@ -95,19 +101,25 @@ def verify_wcawe(diag, backend, count, order):
 
 def verify(args, hashes):
     folder, = args.out.glob("result_*")
-    report, timing, diag = (json.loads((folder / name).read_bytes())
-                            for name in ("run.json", "timing.json", "diagnostics.json"))
+    run = load_run(folder)
+    report, timing, diag = run.report, run.timing, run.diagnostics
+    expect(report, schema=4, s_output="matrix")
     expect(report["provenance"], executable_sha256=hashes["exe"])
     expect(report["inputs"], aedt_sha256=hashes["aedt"], mesh_sha256=hashes["mesh"])
     pairing = report["input_pairing"]
     expect(pairing, status="matched_manifest", manifest_sha256=hashes["input_pairing"])
-    expect(report["threads"], mkl_max_threads=4, mkl_pardiso_max_threads=4, omp_num_threads_env="4")
-    frequencies, ports, _, digests = read_s_matrix(report, folder)
-    count = len(ports["channels"])
+    verify_threads(report["threads"])
+    frequencies, count = list(run.samples), len(run.ports)
+    # load_run verifies all declared digests and compares the compatibility
+    # CSV with the first native column. This benchmark also requires that CSV.
+    outputs = report["outputs"]
+    digests = {"s_matrix.csv": outputs["s_matrix_sha256"],
+               "s_matrix_ports.json": outputs["s_matrix_ports_sha256"]}
     if count >= 2:
-        path = folder / "s_parameters.csv"
-        digests[path.name] = verify_s_parameters(report, path.read_bytes(), path)
-    if any(channel.get("port_type") != "wave" for channel in ports["channels"]):
+        if "s_parameters_sha256" not in outputs:
+            raise ValueError("Missing first-column compatibility CSV")
+        digests["s_parameters.csv"] = outputs["s_parameters_sha256"]
+    if any(channel.get("port_type") != "wave" for channel in run.ports):
         raise ValueError("Expected wave ports")
     lo, hi = pairing["start_hz"], pairing["end_hz"]
     if len(frequencies) != args.points or any(
@@ -139,6 +151,8 @@ def verify(args, hashes):
         expect(diag, local_orders=[12 * count] * 3)
     elif algorithm == "alps":
         expect(options, alpsModel="block", alpsOrder="12", alpsAdaptive="false")
+        if any(options.get(k, "false") != "false" for k in ("alpsPortAdaptive", "alpsEigenAdaptive")):
+            raise ValueError("Expected fixed-order ALPS without port or eigenvector adaptation")
     else:
         expect(options, wcaweOrder="16", wcaweCheckMoments="false")
         rhs = verify_wcawe(diag, backend, count, order)

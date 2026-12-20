@@ -1,4 +1,5 @@
 #include "WaveguideFixture.hpp"
+#include "ModalTraceReference.hpp"
 #include "../../src/sweep/alps/ModalAlps.hpp"
 
 #include "bpfem/bc/WavePortBC.hpp"
@@ -128,6 +129,7 @@ static void checkModalAlpsProjection(int order, bool includeEvanescent) {
 }
 
 void testModalDirect() {
+    checkModalTraceReference();
     for (int order : {0, 1}) {
         checkModalAlpsProjection(order, true);
         checkModalAlpsProjection(order, false);

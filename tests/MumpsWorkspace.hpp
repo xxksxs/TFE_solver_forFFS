@@ -21,10 +21,10 @@ inline void checkMumpsWorkspace() {
         pattern->n = 2;
         pattern->rowOffsets = std::move(offsets);
         pattern->columnIndices = std::move(columns);
-        SparseMatrix invalid(pattern);
-        invalid.addAt(0, 1.);
-        invalid.addAt(1, 2.);
         try {
+            SparseMatrix invalid(pattern);
+            invalid.addAt(0, 1.);
+            invalid.addAt(1, 2.);
             backend.factorize(invalid);
         } catch (const std::invalid_argument&) {
             return;

@@ -11,7 +11,7 @@ namespace fem {
 
 enum class SweepStrategy {
     Direct,  // per-frequency full-order solve
-    Alps,    // Single-point two-sided Lanczos-Pade sweep
+    Alps,    // Block projection (default), Ritz or legacy Lanczos-Pade
     Awe,     // Asymptotic Waveform Evaluation (single-point Padé MVP)
     Gawe,    // Galerkin AWE (single-point moment basis ROM)
     Mgawe,   // Multipoint Galerkin AWE (global reduced basis)
@@ -59,6 +59,16 @@ enum class PreconditionerKind {
     Ilu0,
     Schwarz
 };
+
+inline const char* preconditionerName(PreconditionerKind kind) noexcept {
+    switch (kind) {
+        case PreconditionerKind::Jacobi: return "jacobi";
+        case PreconditionerKind::Ilu0: return "ilu0";
+        case PreconditionerKind::Schwarz: return "schwarz";
+        case PreconditionerKind::None: return "none";
+    }
+    return "unknown";
+}
 
 struct InputSettings {
     std::filesystem::path aedt = "wg_bp_filter.aedt";

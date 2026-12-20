@@ -16,6 +16,7 @@ target_sources(bpfem_algorithms PRIVATE
     src/sweep/alps/AlpsDiagnostics.cpp
     src/sweep/alps/BlockLanczos.cpp
     src/sweep/alps/LanczosPadeModel.cpp
+    src/sweep/alps/LanczosPadeResponse.cpp
 
     src/sweep/awe/AweSweep.cpp
     src/sweep/awe/PadeApproximant.cpp

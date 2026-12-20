@@ -1,8 +1,10 @@
-# WCAWE 代码实现规范 Skill
+# WCAWE 递推实现规范与早期 P1 设计记录
+
+**阅读边界**。本页保留早期接口草案、P1 设计、示例字段和当时的单列验收预算。式 (7)–(9)、索引和校正次序仍是实现约束。高阶 Taylor、显式 TFE、批量回代、按需精化、现行 CLI、诊断名和运行条件以 [WCAWE 专题](wcawe-skill.md) 为准。下文 P1 目标与历史阈值不作为现行默认值。
 
 ## 1. 文档地位
 
-本 skill 规定 Slone、Lee 与 Lee（2003）WCAWE 在 BP-FEM 中的 C++ 实现边界、输入输出、索引、异常语义和验收条件。
+早期规范记录 Slone、Lee 与 Lee（2003）WCAWE 在 BP-FEM 中的 C++ 实现边界、输入输出、索引、异常语义和验收条件。
 
 数学依据：
 
@@ -10,9 +12,9 @@
 - [WCAWE 数学推导 PDF](wcawe-theory-cn.pdf)
 - [WCAWE 理论入口](wcawe-skill.md)
 
-若本 skill 与论文公式冲突，以论文式 (7)–(9) 和数学推导 PDF 为准。实现不得以现有类名或旧结果作为偏离论文的理由。
+若本规范与论文公式冲突，以论文式 (7)–(9) 和数学推导 PDF 为准。实现不得以现有类名或旧结果作为偏离论文的理由。
 
-## 2. 实现目标与非目标
+## 2. 递推目标与原设计范围
 
 ### 2.1 必须实现
 
@@ -20,11 +22,11 @@
 - 逐阶生成 WCAWE 候选向量；第 n 阶必须读取已生成的 V_{n-1} 和 U_{n-1}。
 - 实现论文 P_U1/P_U2 连续主子块逆乘积作用。
 - 使用 Hermitian MGS 更新论文上三角矩阵 U。
-- 一次分解 A0，每个成功候选仅执行一次全阶 RHS 回代。
-- 用生成的 V 构造现有 GalerkinReducedModel。
+- 每个展开点共用一次数值分解，每个成功候选对应一个原始 RHS。独立矩检查、残差精化及按批次回代另计。
+- 用生成的 V 投影同一多项式。现行实现见 [WcaweProjection.cpp](../../../src/sweep/wcawe/WcaweProjection.cpp)。
 - 输出足以证明式 (7)、式 (8)、正交性和矩匹配成立的诊断。
 
-### 2.2 本轮非目标
+### 2.2 原设计范围外的工作
 
 - 不实现多展开点 WCAWE、block RHS WCAWE 或自适应展开点。
 - 不实现有损材料路径。
@@ -42,7 +44,7 @@ A(\tau)=\sum_{r=0}^{d_A}\tau^r A_r,
 b(\tau)=\sum_{r=0}^{d_b}\tau^r b_r.
 $$
 
-当前无损端口适配器使用：
+早期 P1 适配器使用下式。现行 WCAWE 的无损 Taylor 展开与在线求值都使用 $t=f/f_e-1$。
 
 $$
 \tau=\frac{k_0^2-\lambda_0}{\lambda_{scale}}.
@@ -60,30 +62,22 @@ $$
 
 第 n 阶候选必须按数学推导中的论文式 (7) 生成。U 是下一阶递推输入，不是全部矩生成完成后的 QR 诊断量。
 
-## 4. 目标文件与职责
+## 4. 实际文件与职责
 
 新增：
 
-- include/bpfem/fastsweep/PolynomialWcaweRecurrence.hpp
-- src/fastsweep/PolynomialWcaweRecurrence.cpp
-- include/bpfem/fastsweep/UpperTriangularBlockAction.hpp
-- src/fastsweep/UpperTriangularBlockAction.cpp
-
-修改：
-
-- WellConditionedBasisBuilder.hpp/.cpp
-- WcaweSweep.hpp/.cpp
-- FastSweepDiagnostics.hpp/.cpp
-- tests/fastsweep_tests.cpp
+- [递推接口](../../../include/bpfem/sweep/wcawe/PolynomialWcaweRecurrence.hpp)、[校正与分组迭代](../../../src/sweep/wcawe/PolynomialWcaweRecurrence.cpp)、[上三角子块作用](../../../src/sweep/wcawe/UpperTriangularBlockAction.cpp)。
+- [候选基与 MGS](../../../src/sweep/wcawe/WellConditionedBasisBuilder.cpp)、[展开会话](../../../src/sweep/wcawe/WcaweOffline.cpp)、[矩阵路径](../../../src/sweep/wcawe/WcaweMatrix.cpp)。
+- [结果结构](../../../include/bpfem/core/WcaweBuildResult.hpp)、[诊断输出](../../../src/post/SweepDiagnosticsJson.cpp)、[递推测试](../../../tests/fastsweep/WcaweRecurrence.cpp)。
 - CMakeLists.txt
 
 不得把论文递推全部塞入 WcaweSweep.cpp。Sweep 层只负责工程适配、求解器会话、ROM 投影、输出和日志。
 
-## 5. 通用多项式核心接口
+## 5. 通用多项式核心接口草案
 
 建议接口如下；实现可微调命名，但不能改变数据语义。
 
-~~~cpp
+```cpp
 namespace fem::fastsweep {
 
 using Complex = std::complex<double>;
@@ -158,7 +152,7 @@ public:
 };
 
 } // namespace fem::fastsweep
-~~~
+```
 
 ### 5.1 输入契约
 
@@ -200,9 +194,9 @@ WcaweBuildResult：
 
 论文 n、m、t 使用一基索引。U 使用 row-major 固定 stride=q：
 
-~~~cpp
+```cpp
 U[(rowOneBased - 1) * q + (colOneBased - 1)]
-~~~
+```
 
 对论文
 
@@ -215,7 +209,7 @@ $$
 
 计算 P_{U_w}(n,m)e_r 时，矩阵乘积写作 B_w^{-1}...B_m^{-1}，因此作用到向量的三角求解顺序必须反向：
 
-~~~cpp
+```cpp
 y = e_r;
 for (t = m; t >= w; --t) {
     // B_t = U[t : n-m+t-1, t : n-m+t-1]，论文一基闭区间。
@@ -223,7 +217,7 @@ for (t = m; t >= w; --t) {
     y = solveUpperTriangularSubblock(U, q, t - 1, r, y);
 }
 return y;
-~~~
+```
 
 必须用随机上三角小矩阵把该结果与显式高精度参考比较。只检查 U=I 不足以发现乘积顺序错误。
 
@@ -233,7 +227,7 @@ return y;
 
 建议结果：
 
-~~~cpp
+```cpp
 struct WcaweAppendResult {
     bool accepted = false;
     int column = 0;
@@ -243,7 +237,7 @@ struct WcaweAppendResult {
     double orthogonalityError = 0.0;
     int passes = 0;
 };
-~~~
+```
 
 强制行为：
 
@@ -276,14 +270,14 @@ struct WcaweAppendResult {
 
 本节及后文的 P1 基准描述旧工程接线。当前 CLI 的高阶接线与独立矩校验见[公式复现](paper-reproduction.md)。式 (7)–(9) 的索引、上三角乘积和构基约定仍适用。
 
-WcaweSweep::buildOffline 必须改为：
+原方案对 `WcaweSweep::buildOffline` 的改造步骤如下。
 
 1. buildAffineSystem() 和 buildPortVectors()。
 2. buildLosslessLinearization() 得到 matrixAtExpansion、rhs0、rhs1、lambda0、lambdaScale。
 3. 构造 PolynomialWcaweModel：
    - applyA0(x)=matrixAtExpansion.multiply(x)。
    - matrixDegree=1。
-   - applyHigherOrder[0](x)=applyLosslessFirstOrderMatrix(...,x)。
+   - `applyHigherOrder[0] (x) = applyLosslessFirstOrderMatrix(...,x)`。
    - rhsDegree=1；rhsCoefficientAt(0)=rhs0，(1)=rhs1，其余为零。
 4. 创建 FactorizedSolveSession(solver,matrixAtExpansion,config)。
 5. solveAtExpansion 调用 session.solve(rhs)，并验证 converged、field 长度和有限值。
@@ -291,7 +285,7 @@ WcaweSweep::buildOffline 必须改为：
 7. 将 result.basis move 给 GalerkinReducedModel::build()。
 8. 保存 U 和 step diagnostics；删除 buildAweMoments() 主路径。
 
-当前 GalerkinReducedModel 可以继续投影 K/M/portVectors 并在线使用精确端口频率律。它属于“论文基 + 更精确 reduced 频率律”的工程扩展，但必须满足：在展开点处及 P1 导数层面与离线 A0/A1、b0/b1 一致。
+早期 GalerkinReducedModel 设计可投影 K/M/portVectors 并在线使用精确端口频率律。它属于“论文基 + 更精确 reduced 频率律”的工程扩展，但必须满足：在展开点处及 P1 导数层面与离线 A0/A1、b0/b1 一致。
 
 ## 10. 所有权、速度与内存
 
@@ -326,7 +320,7 @@ WcaweSweep::buildOffline 必须改为：
 
 日志必须明确区分“正常达到目标阶数”“happy breakdown”“近奇异 U”和“数值失败”。允许返回部分有效 ROM 的 breakdown 必须写入 achievedOrder 和 terminationReason，不能继续下一阶。
 
-## 12. diagnostics.json 新字段
+## 12. 早期 diagnostics.json 字段设计
 
 新增并实际写入：
 
@@ -358,7 +352,7 @@ U 的对角元比衡量校正递推中对角元模的跨度。复现论文的传
 
 旧字段 X≈VR 不能继续作为论文主验收项。
 
-## 13. 单元测试与硬阈值
+## 13. 原设计的单元测试与目标阈值
 
 ### 13.1 UpperTriangularBlockAction
 
@@ -404,15 +398,15 @@ P1、q=12：
 - factorized solve call count=12。
 - 优化前后 A0 回代解相对差异 <=1e-12。
 
-## 14. 工程集成验收
+## 14. 历史 P1 工程集成验收
 
 ### 14.1 五点烟测
 
-命令继续使用：
+早期命令依赖当时工作目录中的默认工程。现行五点命令见[算例入口](../../algorithms/README.md#最小配对算例)和 [WCAWE 复核](wcawe-skill.md#代价与复核)。以下命令仅作追溯。
 
-~~~powershell
+```powershell
 .\build_pardiso\Release\bp_fem_solver.exe --basis-order 0 --max-sweep-points 5 --sweep wcawe --wcawe-order 12 --linear-solver direct --no-write-all-fields --out result
-~~~
+```
 
 result/result_WCAWE 必须包含：
 
@@ -432,7 +426,7 @@ result/result_WCAWE 必须包含：
 - reduced/full 残差 <=1e-10。
 - P1 A1*x 和 b1 的有限差分相对误差 <=1e-7。
 
-### 14.3 当前 30 万网格、101 点基准
+### 14.3 历史 30 万网格、101 点基准
 
 固定：
 
@@ -460,7 +454,7 @@ WCAWE 的优势不能只用 q=12 简单算例判断。至少测试 q={12,20,30,4
 - 在达到同一 direct/HFSS 精度时，记录有效阶数、离线时间和内存。
 - 只有在“更晚停滞、更低高阶误差或更少有效列达到同精度”至少一项成立时，才宣称 WCAWE 在该算例有优势。
 
-## 15. 完成定义
+## 15. 原设计完成定义
 
 代码只有同时满足以下条件才可将当前实现标记为论文 WCAWE：
 

@@ -25,7 +25,7 @@ struct Column {
 // additional column for expansion/corrected RHS, packed input/output, field,
 // checked product and MGS scratch. Include two copies of the triangular U.
 inline std::size_t batchWidth(std::size_t requested, std::size_t rows, std::size_t order) {
-    constexpr std::size_t budget = (640u * 1024 * 1024) / sizeof(std::complex<double>);
+    constexpr std::size_t budget = (std::size_t{640} * 1024 * 1024) / sizeof(std::complex<double>);
     if ((requested != 2 && requested != 4) || rows == 0 || order == 0 ||
         order > budget / 2 / order || rows > budget / (order + 7)) return 1;
     const auto extraColumn = rows * (order + 7) + 2 * order * order;

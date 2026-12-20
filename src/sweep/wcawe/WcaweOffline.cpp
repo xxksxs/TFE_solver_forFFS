@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <sstream>
 #include <stdexcept>
@@ -219,8 +220,12 @@ void WcaweSweep::buildColumns(const FEMAssembler::AffineSystem& affine,
                 const auto coefficient = fastsweep::hdot(v, moment);
                 for (std::size_t i = 0; i < moment.size(); ++i) remainder[i] -= coefficient * v[i];
             }
-            error = std::max(error,
-                fastsweep::norm2(remainder) / std::max(fastsweep::norm2(moment), 1.0e-300));
+            const double momentNorm = fastsweep::norm2(moment);
+            const double relative = fastsweep::norm2(remainder) / std::max(momentNorm, 1.0e-300);
+            if (!std::isfinite(momentNorm) || !std::isfinite(relative)) {
+                throw std::runtime_error("WCAWE encountered a non-finite moment projection check");
+            }
+            error = std::max(error, relative);
         }
         if (error > 1.0e-8) {
             throw std::runtime_error("WCAWE failed the independent full-order moment projection check");

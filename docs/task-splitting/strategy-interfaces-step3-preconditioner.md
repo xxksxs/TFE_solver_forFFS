@@ -1,4 +1,6 @@
-# Step 3：`IPreconditioner` 抽象 + Jacobi 实现
+# 第三步的原始任务书 · 右预条件
+
+下方的迭代减少属于原试验预期。历史测量见[第一阶段计划](../optimization/strategy-interfaces/plan.md)第三步，其中 41.5 GHz 的 Jacobi 组合未收敛。当前[迭代求解](../algorithms/iterative.md)还要核对准备状态、复用和失败恢复。复测按[求解任务](solver-tasks.md)指定输入与预算。
 
 > Phase 1 / Step 3 of `docs/optimization/strategy-interfaces/plan.md`。可与 Step 2 并行。仅依赖 Step 1。
 

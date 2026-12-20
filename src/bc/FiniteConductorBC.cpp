@@ -1,8 +1,8 @@
 // FiniteConductorBC: Leontovich surface impedance for a good but finite
 // conductor (skin-effect approximation), placeholder skeleton.
 //
-// Status: same as ImpedanceBC -- apply() throws, declareSparsity() is a
-// no-op. The mathematics differs only in that Z_s is *frequency-dependent*
+// Direct and affine assembly reject this placeholder. declareSparsity()
+// reserves no entries. Here Z_s is frequency-dependent
 // and computed from the conductor's intrinsic impedance:
 //     Z_s = (1 + j) sqrt(omega mu_0 / (2 sigma_metal))
 // so the implementation should compute Z_s at ctx.frequencyHz before
@@ -25,6 +25,11 @@ void FiniteConductorBC::apply(SparseMatrix& /*matrix*/,
 void FiniteConductorBC::declareSparsity(SparsePatternBuilder& /*builder*/,
                                         const AssemblyContext& /*ctx*/) const {
     // Intentionally empty: apply() throws.
+}
+
+std::vector<AffinePortContribution> FiniteConductorBC::affineContributions(
+    const AssemblyContext& /*ctx*/) const {
+    throw std::runtime_error("FiniteConductorBC is not implemented yet");
 }
 
 }  // namespace fem::bc

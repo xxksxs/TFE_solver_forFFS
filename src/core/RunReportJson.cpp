@@ -1,8 +1,8 @@
 #include "bpfem/core/RunReport.hpp"
 #include "ReportFormatting.hpp"
+#include "bpfem/core/JsonFormatting.hpp"
 
 #include <cmath>
-#include <cstdio>
 #include <fstream>
 #include <limits>
 
@@ -17,33 +17,7 @@
 namespace fem {
 namespace {
 
-// Minimal JSON string escape for the values we actually emit (no embedded
-// newlines / control chars expected, but quotes and backslashes do appear in
-// Windows paths).
-std::string jsonEscape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 2);
-    for (char c : s) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20U) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out += c;
-                }
-        }
-    }
-    return out;
-}
+using report::jsonEscape;
 
 class JsonWriter {
 public:
@@ -183,6 +157,28 @@ void writeProfile(JsonWriter& w, const RunProfile& p) {
 }
 
 void writeSweepMetrics(JsonWriter& w, const RunReport& report) {
+    if (report.problem) {
+        const auto& problem = *report.problem;
+        const auto& systems = report.profile.systems;
+        w.key("problem");
+        w.beginObject();
+        w.key("mesh_points"); w.value(problem.meshPoints);
+        w.key("active_tetrahedra"); w.value(problem.activeTetrahedra);
+        w.key("surface_triangles"); w.value(problem.surfaceTriangles);
+        w.key("geometric_edges"); w.value(problem.geometricEdges);
+        w.key("nedelec_dofs"); w.value(problem.nedelecDofs);
+        w.key("local_dofs"); w.value(problem.localDofs);
+        w.key("ports"); w.value(problem.ports);
+        w.key("field_output_order"); w.value(problem.fieldOutputOrder);
+        w.key("system_count"); w.value(systems.count);
+        if (systems.count) {
+            w.key("system_rows_min"); w.value(systems.minRows);
+            w.key("system_rows_max"); w.value(systems.maxRows);
+            w.key("stored_upper_entries_min"); w.value(systems.minEntries);
+            w.key("stored_upper_entries_max"); w.value(systems.maxEntries);
+        }
+        w.endObject();
+    }
     writeProfile(w, report.profile);
     w.key("offline_build_s"); w.value(report.offlineBuildSec);
     w.key("port_linearization_s"); w.value(report.portLinearizationSec);
@@ -215,6 +211,192 @@ void writePhases(JsonWriter& w, const RunReport& report) {
             w.key("elapsed_s");      w.value(p.elapsedSec);
             w.key("end_current_mb"); w.value(p.endCurrentMb);
             w.key("end_peak_mb");    w.value(p.endPeakMb);
+          w.endObject();
+      }
+    w.endArray();
+}
+
+// Keep publication identity, field manifests and frequency statistics independent.
+// Both reports emit the same actual backend, including a null preconditioner before setup.
+void writeFieldManifest(JsonWriter& w, const RunReport& report) {
+    if (report.schema == 4) {
+        w.key("s_output");              w.value("matrix");
+        w.key("s_matrix_port_count");   w.value(report.sMatrixPorts.size());
+        if (!report.matrixFields.empty()) {
+            w.key("matrix_fields");
+            w.beginArray();
+            for (const auto& field : report.matrixFields) {
+                w.beginObject();
+                w.key("incident_channel"); w.value(field.incidentChannel);
+                w.key("freq_hz");          w.value(field.frequencyHz);
+                w.key("path");             w.value(field.relativePath);
+                w.endObject();
+            }
+            w.endArray();
+        }
+    }
+    if (report.schema == 3 && report.legacyLastField) {
+        w.key("legacy_last_field"); w.value("field_last.vtu");
+    }
+    if (report.schema == 3 && !report.legacyFields.empty()) {
+        w.key("legacy_fields"); w.beginArray();
+        for (const auto& [frequency, relative] : report.legacyFields) {
+            w.beginObject();
+            w.key("freq_hz"); w.value(frequency);
+            w.key("path"); w.value(relative);
+            w.endObject();
+        }
+        w.endArray();
+    }
+}
+
+void writeInvocation(JsonWriter& w, const RunReport& report) {
+    w.key("solver_version");   w.value(report.solverVersion);
+    w.key("build");            w.value(report.buildString);
+    w.key("runtime");          w.value(report.runtimeString);
+    w.key("host");             w.value(report.hostName);
+    w.key("os");               w.value(report.osDescription);
+    w.key("cpu");              w.value(report.cpuDescription);
+    w.key("memory");           w.value(report.memoryDescription);
+    w.key("cmdline");          w.value(report.commandLine);
+    w.key("argv"); w.beginArray();
+    for (const auto& arg : report.arguments) w.value(arg);
+    w.endArray();
+    w.key("cwd");              w.value(report.workingDirectory);
+    w.key("result_directory"); w.value(report.outputDirectory);
+}
+
+void writeInputIdentity(JsonWriter& w, const RunReport& report) {
+    w.key("inputs");
+    w.beginObject();
+      w.key("aedt_sha256"); w.value(report.aedtSha256);
+      w.key("mesh_sha256"); w.value(report.meshSha256);
+    w.endObject();
+    w.key("input_pairing");
+    w.beginObject();
+    if (report.inputPairing) {
+        const auto& pairing = *report.inputPairing;
+        w.key("status");          w.value("matched_manifest");
+        w.key("manifest_sha256"); w.value(pairing.manifestSha256);
+        w.key("design");          w.value(pairing.design);
+        w.key("variation");       w.value(pairing.variation);
+        w.key("setup");           w.value(pairing.setup);
+        w.key("sweep");           w.value(pairing.sweep);
+        w.key("start_hz");        w.value(pairing.startHz);
+        w.key("end_hz");          w.value(pairing.endHz);
+    } else {
+        w.key("status");          w.value("unverified");
+    }
+    w.endObject();
+}
+
+void writeOutputIdentity(JsonWriter& w, const RunReport& report) {
+    if (!report.sidecarHashes.empty()) {
+        w.key("sidecars_sha256"); w.beginObject();
+        for (const auto& [file, digest] : report.sidecarHashes) {
+            w.key(file); w.value(digest);
+        }
+        w.endObject();
+    }
+    w.key("outputs");
+    w.beginObject();
+      if (report.schema == 4) {
+          w.key("s_matrix_sha256"); w.value(report.sMatrixSha256);
+          w.key("s_matrix_ports_sha256"); w.value(report.sMatrixPortsSha256);
+          if (!report.sMatrixCalibratedSha256.empty()) {
+              w.key("s_matrix_calibrated_sha256"); w.value(report.sMatrixCalibratedSha256);
+          }
+      }
+      if (report.schema == 3 || !report.sParametersSha256.empty()) {
+          w.key("s_parameters_sha256"); w.value(report.sParametersSha256);
+      }
+      if (!report.vfTrainingMatrixSha256.empty()) {
+          w.key("fit_training_matrix_sha256"); w.value(report.vfTrainingMatrixSha256);
+      }
+      if (!report.vfValidationMatrixSha256.empty()) {
+          w.key("fit_validation_matrix_sha256"); w.value(report.vfValidationMatrixSha256);
+      }
+      if (!report.vfProbeMatrixSha256.empty()) {
+          w.key("fit_probe_matrix_sha256"); w.value(report.vfProbeMatrixSha256);
+      }
+      if (!report.vfDiagnosticsSha256.empty()) {
+          w.key("vf_diagnostics_sha256"); w.value(report.vfDiagnosticsSha256);
+      }
+      for (const auto& [key, digest] : report.vfExperimentHashes) {
+          w.key(key); w.value(digest);
+      }
+    w.endObject();
+    if (!report.sMatrixCalibratedSha256.empty()) {
+        w.key("s_matrix_calibration");
+        w.beginArray();
+        for (std::size_t i = 0; i < report.sMatrixPorts.size(); ++i) {
+            const auto& port = report.sMatrixPorts[i];
+            w.beginObject();
+            w.key("channel"); w.value(i + 1);
+            w.key("shift_toward_device_m"); w.value(port.deembedDistanceMeters);
+            w.key("target_reference_ohm");
+            if (port.targetReferenceOhm) w.value(*port.targetReferenceOhm);
+            else w.value(std::numeric_limits<double>::quiet_NaN());
+            w.endObject();
+        }
+        w.endArray();
+    }
+}
+
+void writeBuildAndThreads(JsonWriter& w, const RunReport& report) {
+    w.key("provenance");
+    w.beginObject();
+      w.key("git_revision"); w.value(BPFEM_GIT_REVISION);
+      w.key("git_worktree_state"); w.value(BPFEM_GIT_STATE);
+      w.key("source_sha256"); w.value(BPFEM_SOURCE_SHA256);
+      w.key("executable_sha256"); w.value(report.executableSha256);
+    w.endObject();
+    w.key("threads");
+    w.beginObject();
+      w.key("mkl_max_threads");
+      if (report.mklMaxThreads > 0) w.value(report.mklMaxThreads);
+      else w.value(std::numeric_limits<double>::quiet_NaN());
+      w.key("mkl_pardiso_max_threads");
+      if (report.mklPardisoMaxThreads > 0) w.value(report.mklPardisoMaxThreads);
+      else w.value(std::numeric_limits<double>::quiet_NaN());
+      w.key("omp_num_threads_env"); w.value(report.ompNumThreads);
+      w.key("environment"); w.beginObject();
+      for (const auto& [name, value] : report.threadEnvironment) {
+          w.key(name); w.value(value);
+      }
+      w.endObject();
+    w.endObject();
+}
+
+void writeEffectiveSolver(JsonWriter& w, const RunReport& report) {
+    w.key("linear_solver_backend"); w.value(report.linearSolverBackend);
+    w.key("effective_preconditioner");
+    if (report.effectivePreconditioner.empty()) w.valueRaw("null");
+    else w.value(report.effectivePreconditioner);
+}
+
+void writeFrequencyStats(JsonWriter& w, const RunReport& report) {
+    w.key("sweep");
+    w.beginArray();
+      for (const auto& fp : report.sweep) {
+          w.beginObject();
+            w.key("freq_hz");     w.value(fp.frequencyHz);
+            w.key("assemble_s");  w.value(fp.assembleSec);
+            w.key("solve_s");     w.value(fp.solveSec);
+            w.key("has_linear_solve_statistics");
+            w.valueRaw(fp.linearSolveStatus.empty() ? "false" : "true");
+            if (report.schema == 3 || !fp.linearSolveStatus.empty()) {
+                w.key("residual"); w.value(fp.residual);
+            }
+            if (!fp.linearSolveStatus.empty()) {
+                w.key("absolute_residual"); w.value(fp.absoluteResidual);
+                w.key("linear_solve_status"); w.value(fp.linearSolveStatus);
+            }
+            w.key("iterations");  w.value(fp.iterations);
+            if (report.schema == 3) {
+                w.key("s11_db"); w.value(fp.s11Db);
+                w.key("s21_db"); w.value(fp.s21Db);
+            }
           w.endObject();
       }
     w.endArray();
@@ -268,115 +450,13 @@ bool writeRunReport(const std::filesystem::path& path, const RunReport& report) 
     w.beginObject();
       w.key("schema");           w.value(report.schema);
       w.key("status");           w.value(report.status);
-      if (report.schema == 4) {
-          w.key("s_output");              w.value("matrix");
-          w.key("s_matrix_port_count");   w.value(report.sMatrixPorts.size());
-          if (!report.matrixFields.empty()) {
-              w.key("matrix_fields");
-              w.beginArray();
-              for (const auto& field : report.matrixFields) {
-                  w.beginObject();
-                  w.key("incident_channel"); w.value(field.incidentChannel);
-                  w.key("freq_hz");          w.value(field.frequencyHz);
-                  w.key("path");             w.value(field.relativePath);
-                  w.endObject();
-              }
-              w.endArray();
-          }
-      }
-      w.key("solver_version");   w.value(report.solverVersion);
-      w.key("build");            w.value(report.buildString);
-      w.key("runtime");          w.value(report.runtimeString);
-      w.key("host");             w.value(report.hostName);
-      w.key("os");               w.value(report.osDescription);
-      w.key("cpu");              w.value(report.cpuDescription);
-      w.key("memory");           w.value(report.memoryDescription);
-      w.key("cmdline");          w.value(report.commandLine);
-      w.key("cwd");              w.value(report.workingDirectory);
-      w.key("result_directory"); w.value(report.outputDirectory);
-      w.key("inputs");
-      w.beginObject();
-        w.key("aedt_sha256"); w.value(report.aedtSha256);
-        w.key("mesh_sha256"); w.value(report.meshSha256);
-      w.endObject();
-      w.key("input_pairing");
-      w.beginObject();
-      if (report.inputPairing) {
-          const auto& pairing = *report.inputPairing;
-          w.key("status");          w.value("matched_manifest");
-          w.key("manifest_sha256"); w.value(pairing.manifestSha256);
-          w.key("design");          w.value(pairing.design);
-          w.key("variation");       w.value(pairing.variation);
-          w.key("setup");           w.value(pairing.setup);
-          w.key("sweep");           w.value(pairing.sweep);
-          w.key("start_hz");        w.value(pairing.startHz);
-          w.key("end_hz");          w.value(pairing.endHz);
-      } else {
-          w.key("status");          w.value("unverified");
-      }
-      w.endObject();
-      w.key("outputs");
-      w.beginObject();
-        if (report.schema == 4) {
-            w.key("s_matrix_sha256"); w.value(report.sMatrixSha256);
-            w.key("s_matrix_ports_sha256"); w.value(report.sMatrixPortsSha256);
-            if (!report.sMatrixCalibratedSha256.empty()) {
-                w.key("s_matrix_calibrated_sha256"); w.value(report.sMatrixCalibratedSha256);
-            }
-        }
-        if (report.schema == 3 || !report.sParametersSha256.empty()) {
-            w.key("s_parameters_sha256"); w.value(report.sParametersSha256);
-        }
-        if (!report.vfTrainingMatrixSha256.empty()) {
-            w.key("fit_training_matrix_sha256"); w.value(report.vfTrainingMatrixSha256);
-        }
-        if (!report.vfValidationMatrixSha256.empty()) {
-            w.key("fit_validation_matrix_sha256"); w.value(report.vfValidationMatrixSha256);
-        }
-        if (!report.vfProbeMatrixSha256.empty()) {
-            w.key("fit_probe_matrix_sha256"); w.value(report.vfProbeMatrixSha256);
-        }
-        if (!report.vfDiagnosticsSha256.empty()) {
-            w.key("vf_diagnostics_sha256"); w.value(report.vfDiagnosticsSha256);
-        }
-        for (const auto& [key, digest] : report.vfExperimentHashes) {
-            w.key(key); w.value(digest);
-        }
-      w.endObject();
-      if (!report.sMatrixCalibratedSha256.empty()) {
-          w.key("s_matrix_calibration");
-          w.beginArray();
-          for (std::size_t i = 0; i < report.sMatrixPorts.size(); ++i) {
-              const auto& port = report.sMatrixPorts[i];
-              w.beginObject();
-              w.key("channel"); w.value(i + 1);
-              w.key("shift_toward_device_m"); w.value(port.deembedDistanceMeters);
-              w.key("target_reference_ohm");
-              if (port.targetReferenceOhm) w.value(*port.targetReferenceOhm);
-              else w.value(std::numeric_limits<double>::quiet_NaN());
-              w.endObject();
-          }
-          w.endArray();
-      }
-      w.key("provenance");
-      w.beginObject();
-        w.key("git_revision"); w.value(BPFEM_GIT_REVISION);
-        w.key("git_worktree_state"); w.value(BPFEM_GIT_STATE);
-        w.key("source_sha256"); w.value(BPFEM_SOURCE_SHA256);
-        w.key("executable_sha256"); w.value(report.executableSha256);
-      w.endObject();
-      w.key("threads");
-      w.beginObject();
-        w.key("mkl_max_threads");
-        if (report.mklMaxThreads > 0) w.value(report.mklMaxThreads);
-        else w.value(std::numeric_limits<double>::quiet_NaN());
-        w.key("mkl_pardiso_max_threads");
-        if (report.mklPardisoMaxThreads > 0) w.value(report.mklPardisoMaxThreads);
-        else w.value(std::numeric_limits<double>::quiet_NaN());
-        w.key("omp_num_threads_env"); w.value(report.ompNumThreads);
-      w.endObject();
+      writeFieldManifest(w, report);
+      writeInvocation(w, report);
+      writeInputIdentity(w, report);
+      writeOutputIdentity(w, report);
+      writeBuildAndThreads(w, report);
       w.key("sweep_strategy");   w.value(report.sweepStrategyName);
-      w.key("linear_solver_backend"); w.value(report.linearSolverBackend);
+      writeEffectiveSolver(w, report);
       writeSweepMetrics(w, report);
       w.key("estimated_solver_peak_kib");
       w.value(static_cast<std::size_t>(report.estimatedSolverPeakKiB));
@@ -391,28 +471,7 @@ bool writeRunReport(const std::filesystem::path& path, const RunReport& report) 
 
       writePhases(w, report);
 
-      w.key("sweep");
-      w.beginArray();
-        for (const auto& fp : report.sweep) {
-            w.beginObject();
-              w.key("freq_hz");     w.value(fp.frequencyHz);
-              w.key("assemble_s");  w.value(fp.assembleSec);
-              w.key("solve_s");     w.value(fp.solveSec);
-              if (report.schema == 3 || !fp.linearSolveStatus.empty()) {
-                  w.key("residual"); w.value(fp.residual);
-              }
-              if (!fp.linearSolveStatus.empty()) {
-                  w.key("absolute_residual"); w.value(fp.absoluteResidual);
-                  w.key("linear_solve_status"); w.value(fp.linearSolveStatus);
-              }
-              w.key("iterations");  w.value(fp.iterations);
-              if (report.schema == 3) {
-                  w.key("s11_db"); w.value(fp.s11Db);
-                  w.key("s21_db"); w.value(fp.s21Db);
-              }
-            w.endObject();
-        }
-      w.endArray();
+      writeFrequencyStats(w, report);
 
       w.key("total_elapsed_s"); w.value(report.totalElapsedSec);
       w.key("peak_memory_mb");  w.value(report.peakMemoryMb);
@@ -449,7 +508,7 @@ bool writeTimingReport(const std::filesystem::path& path, const RunReport& repor
       w.key("mumps_mode");          w.value(optionValue(report, "mumpsMode"));
       w.key("iterative_spmv");      w.value(optionValue(report, "iterativeSpmv"));
       w.key("schwarz_local_solver"); w.value(optionValue(report, "schwarzLocalSolver"));
-      w.key("linear_solver_backend"); w.value(report.linearSolverBackend);
+      writeEffectiveSolver(w, report);
       w.key("preconditioner");      w.value(optionValue(report, "preconditioner"));
       writeSweepMetrics(w, report);
       w.key("total_elapsed_s");     w.value(report.totalElapsedSec);

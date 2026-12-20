@@ -16,7 +16,7 @@
 
 namespace fem::sweep {
 
-// Per-call data passed to a sweep strategy. Holds references only.
+// SweepModel borrows the model. SweepContext adds per-call options, callbacks and output handles.
 //
 // solver 是应用层选定的线性求解后端。ALPS 与 AWE-family 通过能力接口
 // 在离线阶段复用展开点分解，迭代后端则自动回退到普通 solve。
@@ -41,11 +41,8 @@ struct SweepContext : SweepModel {
                                          const std::vector<std::complex<double>>& edgeDofs)>;
     FieldSink onFieldSolved;
 
-    // Per-frequency progress callback. DirectSweep invokes this after each
-    // assemble + solve with timing breakdown so Application can publish
-    // [stat] log rows and append to the JSON sweep array. AlpsSweep does
-    // not call it (its online evaluate is too cheap to merit per-point
-    // breakdown). Default empty closure = no progress instrumentation.
+    // Direct and VF report actual full-order solves here. VF samples need
+    // not coincide with output points. ROM-only evaluations are not solves.
     using ProgressSink = std::function<void(double frequencyHz,
                                             double assembleSec,
                                             double solveSec,
@@ -53,7 +50,8 @@ struct SweepContext : SweepModel {
     ProgressSink onFrequencyStat;
 
     // Linear-solver tolerance / iteration budget forwarded by Application.
-    // Direct backends ignore both.
+    // Direct backends check the original residual against linearTolerance.
+    // Only iterative solvers use linearMaxIterations.
     int linearMaxIterations = 400;
     double linearTolerance = 1.0e-7;
     bool fullSMatrix = false;
@@ -70,6 +68,11 @@ struct SweepContext : SweepModel {
     std::shared_ptr<const SweepOutputSink> output() const {
         return outputSink ? outputSink : directoryOutput(outputDirectory);
     }
+
+    // Explicit modal MGAWE can release its last expansion factors before
+    // the online phase when the CLI owns the backend. Other strategies
+    // manage their own factors independently of this option.
+    bool releaseAfterLastFullOrderSolve = false;
 };
 
 // Output of a sweep run.
@@ -90,21 +93,19 @@ struct SweepResult {
     double romProjectionSec = 0.0;
     double onlineSweepSec = 0.0;
     std::vector<SParameterMatrixPoint> matrixPoints;
+    // Adaptive VF may complete with no controls. Remember actual samples so a
+    // lost probe file cannot be mistaken for that valid zero-control case.
+    std::size_t vfProbeSamples = 0;
 };
 
-// Frequency-sweep strategy interface.
-//
-// Concrete kinds:
-//   - DirectSweep   per-frequency assemble + ISparseSolver::solve, no MOR
-//   - AlpsSweep     single-point two-sided Lanczos-Pade transfer models
+// Direct and reduced strategies share the output grid and callbacks.
+// Each strategy owns its choice of full-order samples, projection and stopping rule.
 class ISweepStrategy {
 public:
     virtual ~ISweepStrategy() = default;
 
-    // `frequencies` is the user-supplied list. Implementations may evaluate
-    // those points exactly (DirectSweep) or use them as a basis for adaptive
-    // refinement and return a different set (future AdaptiveSweep). The
-    // returned `SweepResult::points` must be sorted by frequency.
+    // Return points (legacy) or matrixPoints on the requested grid in
+    // the same order. Internal adaptive samples do not change the grid.
     virtual SweepResult run(const std::vector<double>& frequencies,
                             const SweepContext& ctx) = 0;
 

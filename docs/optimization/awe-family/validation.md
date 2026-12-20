@@ -1,42 +1,35 @@
 # AWE / GAWE / MGAWE / WCAWE 统一校验方法
 
-任何快速扫频算法进入实现前后，都必须同时通过数学单测、论文一致性检查、项目集成测试、HFSS 基准对比和失效诊断。
-本文件定义校验口径；其中 HFSS 文件是 BP filter 的外部物理基准，direct FEM 结果是工程回归和定位问题用的内部基准。
-
-WCAWE 的论文递推、接口和硬阈值以 [WCAWE 代码实现规范](wcawe-implementation-skill.md) 为准；本文件的通用条款不得覆盖该规范。
+[配对命令和基线复算](../../algorithms/README.md)适用于当前 CLI。[公共展开与报告](paper-reproduction.md)说明不同误差量。[WCAWE 专题](wcawe-skill.md)给出实际保护阈值。以下数学单测中的精度目标面向可控小矩阵，与大网格上的运行时保护分开。历史 HFSS 测量和当时目标保留在原算例下。
 
 ## 0. BP Filter 外部基准
 
-BP filter 的首要校验文件为项目根目录下的 `wg_bp_filter_S_parameters.csv`，该文件来自 HFSS：
+历史 BP filter 的 `wg_bp_filter_S_parameters.csv` 是 HFSS 幅值参考。当前项目总目录下见 `benchmark/wg_bp_filter/results/hfss_s_parameters.csv`。与其配套的 `project`、网格和实际来源须另行核对。列名如下。
 
 - 频率列：`Freq [GHz]`。
 - 反射幅度列：`mag(S(1,1)) []`。
 - 传输幅度列：`mag(S(2,1)) []`。
 
-所有 sweep 输出的 `s_parameters.csv` 必须先换算出：
+旧双通道对照只使用 `s_parameters.csv`，先做以下换算。完整矩阵须另外逐列核对 `s_matrix.csv`。
 
 - `|S11| = sqrt(S11_real^2 + S11_imag^2)`。
 - `|S21| = sqrt(S21_real^2 + S21_imag^2)`。
-- `Sij_dB = 20 log10(|Sij|)`。
+- `Sij_dB = 20 log10(|Sij|)`。精确零点单列，近零点优先比较线性绝对差。
 
-验收优先级：
+降阶误差使用同网格、同频点、同端口形式的 Direct 复数 S。外部物理对照按实际 HFSS 文件所含通道与单位进行。只给幅值的表不支持复差或相位判断。接近零点时保留幅值绝对差，参考或被测幅值为零时 dB 差不作为有限误差。两组结果均注明数据来源和有效频点。
 
-1. 与 HFSS CSV 在相同 GHz 频点对齐比较，这是最终验收口径。
-2. 与 direct FEM 输出比较，这是快速定位实现误差的内部口径。
-3. 若 HFSS 与 direct FEM 出现差异，必须先记录差异来源，不得只用 direct FEM 结果替代 HFSS 验收。
-
-推荐输出 `hfss_comparison.csv`，至少包含：
+外部对照可输出 `hfss_comparison.csv`，至少包含：
 
 - `freq_GHz`。
 - `hfss_abs_s11`、`solver_abs_s11`、`abs_err_s11`、`db_err_s11`。
 - `hfss_abs_s21`、`solver_abs_s21`、`abs_err_s21`、`db_err_s21`。
 
-BP filter 的默认工程目标：
+历史项目目标如下。它们不是所有模型的统一门槛。
 
 - direct FEM 对 HFSS：全频带 `max |abs_err| <= 2e-2`，且通带附近 `max |db_err| <= 0.2 dB`。
 - AWE 单展开点：展开点必须与 HFSS/direct 同阶吻合；窄带内按 3.1 验收。
 - GAWE/MGAWE 或自适应多点 AWE：旧 BP filter 的 40--43 GHz 全带按 3.2 验收。
-- WCAWE：当前 IOStructure 的 90--100 GHz、`IOStructure_S_parameters.csv` 按 3.3 验收。
+- WCAWE：历史 IOStructure 的 90--100 GHz、`IOStructure_S_parameters.csv` 按 3.3 验收。
 
 ## 1. 数学单测
 
@@ -63,14 +56,14 @@ BP filter 的默认工程目标：
 
 - AWE 生成的 `[L/M]` Padé 与 Taylor 矩匹配到 `L+M` 阶。
 - 误差阈值：`max |m_ref - m_fit| <= 1e-10`。
-- 输出 Padé 分母根，并检查极点是否落入目标频带。
+- 独立验算分母根与频带的距离。AWE 默认输出的主元比无法替代该检查。
 
 ### 1.3 Galerkin 投影一致性
 
 对随机复对称小矩阵测试：
 
 - `K_r = V^T K V`、`M_r = V^T M V`、`m_{p,r}=V^T m_p` 维度正确。
-- full matrix 复对称时，reduced matrix 保持同一投影约定下的复对称。
+- 普通转置检验保持复对称性。另用复基检查 $V^H A V$ 和 $V^H b$，该约化矩阵一般不保持复对称。
 - reduced residual 在 `span(V)` 内正交：`V^T(A V x_r - b) ≈ 0`。
 
 ### 1.4 WCAWE 论文递推
@@ -90,28 +83,18 @@ X≈VR 只能作为普通 QR 诊断，不能替代式 (7)、式 (8) 和矩匹配
 
 ## 2. 工程烟测
 
-通用旧 BP filter 烟测先生成 direct 内部基准，并用 `wg_bp_filter_S_parameters.csv` 做 HFSS 外部基准对比；WCAWE 当前工程改用第 3.3 节的 `IOStructure_S_parameters.csv`：
+按[最小配对算例](../../algorithms/README.md#最小配对算例)准备 `$exe`、`$io`、`$outer` 和 `$pd`。不同运行使用独立输出目录。下列入口的脚本参数和算例生成规则见[真实残差脚本](../../../scripts/true_residual_acceptance_smoke.mjs)及[全矩阵脚本](../../../scripts/s_matrix_smoke.mjs)。
 
 ```powershell
-.\build_pardiso\Release\bp_fem_solver.exe --basis-order 1 --max-sweep-points 5 --sweep direct --no-write-all-fields --out result
+ctest --test-dir build_pardiso -C Release --output-on-failure --no-tests=error -R 'fastsweep|application'
+if ($LASTEXITCODE) { throw 'CTest failed' }
+node scripts/true_residual_acceptance_smoke.mjs --solver $exe --out (Join-Path $out 'residual')
+if ($LASTEXITCODE) { throw 'Residual check failed' }
+node scripts/s_matrix_smoke.mjs --solver $exe --out (Join-Path $out 'matrix')
+if ($LASTEXITCODE) { throw 'Matrix check failed' }
 ```
 
-现有 ALPS 对照：
-
-```powershell
-.\build_pardiso\Release\bp_fem_solver.exe --basis-order 1 --max-sweep-points 5 --sweep alps --alps-order 12 --no-write-all-fields --out result
-```
-
-未来新增算法后的目标命令示例：
-
-```powershell
-.\build_pardiso\Release\bp_fem_solver.exe --basis-order 1 --max-sweep-points 5 --sweep awe --awe-order 8 --no-write-all-fields --out result
-.\build_pardiso\Release\bp_fem_solver.exe --basis-order 1 --max-sweep-points 5 --sweep gawe --gawe-order 12 --no-write-all-fields --out result
-.\build_pardiso\Release\bp_fem_solver.exe --basis-order 1 --max-sweep-points 5 --sweep mgawe --mgawe-points 3 --mgawe-order 20 --no-write-all-fields --out result
-.\build_pardiso\Release\bp_fem_solver.exe --basis-order 0 --max-sweep-points 5 --sweep wcawe --wcawe-order 12 --linear-solver direct --no-write-all-fields --out result
-```
-
-## 3. 精度验收
+## 3. 原算例的历史验收要求
 
 ### 3.1 AWE 窄带
 
@@ -125,12 +108,12 @@ X≈VR 只能作为普通 QR 诊断，不能替代式 (7)、式 (8) 和矩匹配
 - 频带：40--43 GHz。
 - GAWE 初始展开点：中心点；MGAWE 初始展开点：左端、中心、右端。
 - 阈值：相对 HFSS CSV 的 `max delta |S11|, |S21| <= 0.05 dB`。
-- 展开点处必须接近 direct；频带内最大误差应随 GAWE 阶数、MGAWE 展开点数量或局部阶数增加而下降。
+- 记录展开点相对 Direct 的复数差。原计划考察加阶或加点后误差是否下降，实际不保证单调性。
 - 必须记录每个展开点贡献的保留列数和 deflation 列数。
 
 ### 3.3 WCAWE 良条件宽带
 
-论文一致性首先按 1.4 和 [代码实现规范](wcawe-implementation-skill.md) 验收。当前大型工程基准固定为：
+以下为早期 [P1 工程设计](wcawe-implementation-skill.md) 的单列测量口径，当前对照见 [WCAWE 专题](wcawe-skill.md#代价与复核)。
 
 - 零阶 current.ngmesh，290856 个四面体、364932 个边未知量。
 - 90–100 GHz，101 点，中心展开点 95 GHz。
@@ -152,7 +135,7 @@ X≈VR 只能作为普通 QR 诊断，不能替代式 (7)、式 (8) 和矩匹配
 
 ## 4. 残差和物理检查
 
-每个算法都必须输出：
+按实际可用信息独立检查以下量。若方法只提供投影响应，不能声称已复核全阶场残差。
 
 - 代数残差：
   `rho(omega) = ||A(omega) x_hat(omega) - b(omega)|| / ||b(omega)||`。
@@ -164,12 +147,12 @@ X≈VR 只能作为普通 QR 诊断，不能替代式 (7)、式 (8) 和矩匹配
 
 ## 5. 失效诊断
 
-必须把以下情况作为显式失败或警告写入日志：
+以下是排查项目。条件数、极点、误差需要独立计算时，在验证记录注明来源。
 
 - AWE 的 Padé Hankel 条件数过高，例如 `cond > 1e12`。
 - Padé 极点落在目标频带内或离采样点过近。
 - GAWE/MGAWE 全局基正交性恶化或 deflation 过多。
-- WCAWE 上三角系数矩阵 `R` 接近奇异。
+- WCAWE 上三角系数矩阵 `U` 接近奇异。
 - WCAWE 未能改善传统 AWE 矩基条件数。
 - ROM 小系统奇异或条件数异常。
 - residual 高但 S 参数表面上正常。
@@ -177,9 +160,9 @@ X≈VR 只能作为普通 QR 诊断，不能替代式 (7)、式 (8) 和矩匹配
 
 ## 6. 回归记录
 
-每次算法变更至少保存：
+保存适用的求解器产物。HFSS、Direct 对照表与基准汇总由评测流程生成，不是每次 CLI 自动生成的文件。
 
-- `s_parameters.csv`：S 参数结果。
+- `run.json`、`run.log`、`s_parameters.csv`。全矩阵还需 `s_matrix.csv` 与 `s_matrix_ports.json`，逐列诊断保留在 `incident_*`。
 - `hfss_comparison.csv`：与 `wg_bp_filter_S_parameters.csv` 对齐后的外部基准误差。
 - `diagnostics.json`：算法参数、展开点、阶数、ROM 维度、retained/deflated 列数、Padé pivot ratio、WCAWE 式 (7) 递推残差、式 (8) 关系残差、U 对角、正交性、矩匹配、无源性和 reduced solve 状态。
 - `timing.json`：offline、basis、projection、online 的耗时。

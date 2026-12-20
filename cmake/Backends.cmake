@@ -1,0 +1,73 @@
+set(_solver_backends "GMRES, BiCGSTAB")
+if(BPFEM_REQUIRE_MKL AND NOT BPFEM_USE_MKL)
+    message(FATAL_ERROR "BPFEM_REQUIRE_MKL requires BPFEM_USE_MKL=ON.")
+endif()
+if(BPFEM_USE_MKL)
+    # An invalid pin would otherwise let find_package select a different SDK.
+    # MKLROOT is just a search hint, never an override of an explicit MKL_DIR.
+    if(MKL_DIR AND
+       (NOT EXISTS "${MKL_DIR}/MKLConfig.cmake" OR IS_DIRECTORY "${MKL_DIR}/MKLConfig.cmake") AND
+       (NOT EXISTS "${MKL_DIR}/mkl-config.cmake" OR IS_DIRECTORY "${MKL_DIR}/mkl-config.cmake"))
+        message(FATAL_ERROR "Invalid MKL_DIR: ${MKL_DIR}. Expected MKLConfig.cmake or mkl-config.cmake.")
+    endif()
+    # An empty HINTS path would also search the source directory.
+    set(_mkl_hints)
+    if(NOT "$ENV{MKLROOT}" STREQUAL "")
+        set(_mkl_hints HINTS "$ENV{MKLROOT}")
+    endif()
+    find_package(MKL CONFIG QUIET ${_mkl_hints})
+    if(MKL_FOUND)
+        target_compile_definitions(bpfem_config INTERFACE BPFEM_USE_MKL)
+        # Public MklPardisoSolver.hpp exposes MKL_INT and must use the same ABI as the archive.
+        target_link_libraries(bpfem_config INTERFACE MKL::MKL)
+        string(APPEND _solver_backends ", oneMKL PARDISO")
+    elseif(BPFEM_REQUIRE_MKL)
+        message(FATAL_ERROR "oneMKL is required for this build. Set MKL_DIR to the directory with MKLConfig.cmake.")
+    else()
+        message(WARNING "Intel oneMKL was not found. Falling back to BiCGSTAB. Configure from a oneAPI environment or set MKL_DIR to enable PARDISO.")
+    endif()
+endif()
+
+if(BPFEM_USE_MUMPS)
+    find_path(BPFEM_MUMPS_INCLUDE_DIR NAMES zmumps_c.h REQUIRED)
+    set(BPFEM_MUMPS_LIBRARIES "" CACHE STRING
+        "Link libraries for a sequential ZMUMPS build, including dependencies")
+    set(BPFEM_MUMPS_RUNTIME_DLLS "" CACHE STRING
+        "Runtime DLL paths for the selected ZMUMPS build on Windows")
+    set(BPFEM_MUMPS_LINK_DIRECTORIES "" CACHE STRING
+        "Additional directories for dependencies named by the ZMUMPS libraries")
+    if(NOT BPFEM_MUMPS_LIBRARIES)
+        message(FATAL_ERROR "Set BPFEM_MUMPS_LIBRARIES to the sequential ZMUMPS libraries and dependencies.")
+    endif()
+    if(NOT EXISTS "${BPFEM_MUMPS_INCLUDE_DIR}/zmumps_c.h")
+        message(FATAL_ERROR "BPFEM_MUMPS_INCLUDE_DIR has no zmumps_c.h: ${BPFEM_MUMPS_INCLUDE_DIR}")
+    endif()
+    foreach(_library IN LISTS BPFEM_MUMPS_LIBRARIES)
+        # Bare library names and imported targets are resolved by the toolchain.
+        if(IS_ABSOLUTE "${_library}" AND NOT EXISTS "${_library}")
+            message(FATAL_ERROR "Missing library in BPFEM_MUMPS_LIBRARIES: ${_library}")
+        endif()
+    endforeach()
+    if(WIN32)
+        foreach(_dll IN LISTS BPFEM_MUMPS_RUNTIME_DLLS)
+            if(NOT EXISTS "${_dll}" OR IS_DIRECTORY "${_dll}")
+                message(FATAL_ERROR "Missing runtime in BPFEM_MUMPS_RUNTIME_DLLS: ${_dll}")
+            endif()
+        endforeach()
+    endif()
+    # Identify the header, not a possibly different dynamically loaded library.
+    file(STRINGS "${BPFEM_MUMPS_INCLUDE_DIR}/zmumps_c.h" _version_line
+         REGEX "^#[ \t]*define[ \t]+MUMPS_VERSION[ \t]+" LIMIT_COUNT 1)
+    if(_version_line MATCHES "\"([0-9A-Za-z.+_-]+)\"")
+        target_compile_definitions(bpfem_base PRIVATE BPFEM_MUMPS_HEADER_VERSION="${CMAKE_MATCH_1}")
+        message(STATUS "ZMUMPS headers: ${CMAKE_MATCH_1}")
+    endif()
+    target_compile_definitions(bpfem_config INTERFACE BPFEM_USE_MUMPS)
+    target_include_directories(bpfem_linalg PRIVATE "${BPFEM_MUMPS_INCLUDE_DIR}")
+    if(BPFEM_MUMPS_LINK_DIRECTORIES)
+        target_link_directories(bp_fem_core INTERFACE ${BPFEM_MUMPS_LINK_DIRECTORIES})
+    endif()
+    target_link_libraries(bp_fem_core PRIVATE ${BPFEM_MUMPS_LIBRARIES})
+    string(APPEND _solver_backends ", ZMUMPS")
+endif()
+message(STATUS "BP-FEM backends: ${_solver_backends}")

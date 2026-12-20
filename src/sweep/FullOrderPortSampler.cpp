@@ -1,5 +1,5 @@
 #include "bpfem/sweep/FullOrderPortSampler.hpp"
-#include "direct/PortBatch.hpp"
+#include "PortBatch.hpp"
 
 #include "bpfem/bc/WavePortBC.hpp"
 #include "bpfem/core/Constants.hpp"
@@ -111,8 +111,7 @@ FullOrderMatrixSample sampleMatrix(
         sample.derivativeStatus = derivativeEligible ? "pending" : "near_cutoff";
         sample.derivativeSec = std::chrono::duration<double>(started - derivativeCheckStart).count();
     }
-    sample.point.frequencyHz = frequencyHz;
-    sample.point.values.reserve(ports * ports);
+    sample.point = SParameterMatrixPoint::zeros(frequencyHz, ports);
     sample.worst.status = SolveStatus::Converged;
 
     linalg::SolverConfig config;
@@ -129,7 +128,7 @@ FullOrderMatrixSample sampleMatrix(
             + std::to_string(ctx.project.ports[incident].id) + " at " + std::to_string(frequencyHz) + " Hz";
         linalg::requireConverged(solve, label.c_str());
         const auto column = ctx.extractor.extractMatrixColumn(frequencyHz, incident, solve.field);
-        sample.point.values.insert(sample.point.values.end(), column.begin(), column.end());
+        sample.point.setColumn(incident, column);
         sample.worst.residual = std::max(sample.worst.residual, solve.residual);
         sample.worst.absoluteResidual = std::max(sample.worst.absoluteResidual, solve.absoluteResidual);
         sample.worst.iterations = std::max(sample.worst.iterations, solve.iterations);

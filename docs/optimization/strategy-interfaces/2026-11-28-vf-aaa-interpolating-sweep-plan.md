@@ -1,5 +1,7 @@
 # VF 与 AAA 插值扫频实现方案
 
+> 这是当时的设计与验证记录。源码链接指向拆分后的对应实现，历史任务状态和数值按原记录保留。当前能力见[扫频算法与验证](../../algorithms/README.md)。
+
 **目标** 在 BP-FEM 新增 VF 和 AAA 两种 Driven Modal 插值快扫。少量全阶有限元求解产生完整多端口复数 S 矩阵，两种算法分别拟合并在用户要求的频率网格求值。
 
 **版本与范围** 2026-11-28，基线 HEAD 为 72318cb，接口以当前本地工作树为准。用户确认本轮只实施 VF。固定样点首版的实际 CLI、适用域及验证记录见 [VF 变更记录](../../changes/2026-11-28-vector-fitting-sweep.md)。下文保留原提案的文献和后续选项。
@@ -8,7 +10,7 @@
 
 | 来源 | 落到代码中的内容 |
 | --- | --- |
-| 薛晨，《电磁有限元分析中的快速扫频技术研究》，电子科技大学硕士论文，2023 | 正文第 18 页式 (2-49)–(2-50) 给出逐入射列的 S 参数。第 29–35 页将 VF 扩展到共同极点，并用松弛及逐通道 QR 提速。第 41–44 页分别给出标量、set-valued、block AAA 和分母带常数的变体。第 50 页给出相邻两次拟合的子带积分差驱动外层 FEM 采样。第 51 页明确记载集成到 EMLAB 的是自适应采样和 VF。 [本地 PDF](<C:/Users/30297/我的文库/files/31/电磁有限元分析中的快速扫频技术研究_薛晨.pdf>) |
+| 薛晨，《电磁有限元分析中的快速扫频技术研究》，电子科技大学硕士论文，2023 | 正文第 18 页式 (2-49)–(2-50) 给出逐入射列的 S 参数。第 29–35 页将 VF 扩展到共同极点，并用松弛及逐通道 QR 提速。第 41–44 页分别给出标量、set-valued、block AAA 和分母带常数的变体。第 50 页给出相邻两次拟合的子带积分差驱动外层 FEM 采样。第 51 页明确记载集成到 EMLAB 的是自适应采样和 VF。 本地文库条目 31，附件为《电磁有限元分析中的快速扫频技术研究_薛晨.pdf》。 |
 | Gustavsen 与 Semlyen，1999，及 Gustavsen，2006 | 先借助共享权函数重定位极点，再冻结极点拟合残量。松弛版本用非平凡约束替代固定高频尺度。 [原始 VF](https://doi.org/10.1109/61.772353) · [松弛 VF，§IV](https://www.sintef.no/globalassets/project/vectfit/references/relaxed_vf.pdf) |
 | Deschrijver 等，2008 | 逐通道 QR 消去临时残量块，再求共享权函数，避免构造随通道数迅速增大的全局稠密最小二乘矩阵。 [Fast VF，§III](https://www.sintef.no/globalassets/project/vectfit/fast_vf_paper.pdf) |
 | Nakatsukasa、Sète 与 Trefethen，2018 | 重心表达、从既有样本贪婪挑选支撑点、Loewner 矩阵最小右奇异向量、伪极点清理。 [原始 AAA，§3、§5](https://people.maths.ox.ac.uk/trefethen/AAAfinal.pdf) |
@@ -59,7 +61,7 @@ L_{(i,c),j}=\frac{b_c^{-1}(S_c(z_i)-S_c(z_j))}{z_i-z_j}.
 
 | 阶段 | 建议文件与交付证据 |
 | --- | --- |
-| A 全阶采样 | 把 [DirectSweep 的单频全矩阵路径](../../../src/sweep/DirectSweep.cpp#L52) 抽成无发布副作用的 `solveFullOrderMatrixSample(ctx, frequencyHz)`。拟新增 `include/bpfem/sweep/FullOrderPortSampler.hpp` 与对应源码。沿用 `FactorizedSolveSession` 和逐列回代。批量 RHS 可在确认峰值内存后单独优化。用一、二、四端口矩阵回归保住列顺序，并核验可分解直接后端的 \(K\) 次数值分解与 \(KN\) 个 RHS。 |
+| A 全阶采样 | 把 [DirectSweep 的单频全矩阵路径](../../../src/sweep/direct/DirectSweep.cpp) 抽成无发布副作用的 `solveFullOrderMatrixSample(ctx, frequencyHz)`。拟新增 `include/bpfem/sweep/FullOrderPortSampler.hpp` 与对应源码。沿用 `FactorizedSolveSession` 和逐列回代。批量 RHS 可在确认峰值内存后单独优化。用一、二、四端口矩阵回归保住列顺序，并核验可分解直接后端的 \(K\) 次数值分解与 \(KN\) 个 RHS。 |
 | B 稠密线代与拟合 | 在 `fastsweep` 分别新增 `VectorFitting`、`SetValuedAaa`。共用一层矩形秩揭示最小二乘/QR、SVD、广义特征值封装。优先用现有 oneMKL 的 LAPACK，Native 构建保留现有功能，对 VF/AAA 缺依赖给出明确诊断。CMake 注册 `tests/rational_sweep_tests.cpp` 及所需运行库。 |
 | C CLI 和发布 | `Application.hpp`、`Application.cpp`、`SweepStrategyFactory.cpp` 增加 `--sweep vf|aaa`，固定走矩阵模式，选通各自拟合器。`ISweepStrategy.hpp`、`RunReport` 记录实采样事件。输出点现有的逐频回调保持原契约，训练点和留出点各自归档。拟新增 `fit_samples.csv` 并绑定哈希。 |
 | D 自适应与算例 | 在相同的固定训练点通过后引入 §2 的外层选点。波导正常 CLI、RefinedB 工况、输出哈希和统计复算形成验收记录。 |

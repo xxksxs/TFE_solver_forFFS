@@ -1,4 +1,6 @@
-# Step 4：`ISweepStrategy` 抽象 + DirectSweep / AlpsSweep 迁移
+# 第四步的原始任务书 · 扫频策略
+
+原稿保留了早期 ALPS 和可变输出长度的设想。现行 [ISweepStrategy](../../include/bpfem/sweep/ISweepStrategy.hpp)要求按请求顺序交付原频率网格，内部自适应样本另计。[Block ALPS](../optimization/alps-sweep/README.md)默认完整矩阵。新增策略按[扩展步骤](../overview/extension-points.md#新增扫频策略)核对输出、场回调、工厂和编译清单。
 
 > Phase 1 / Step 4 of `docs/optimization/strategy-interfaces/plan.md`。**依赖 Step 1**。可与 Step 5 并行。
 

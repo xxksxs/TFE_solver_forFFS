@@ -1,11 +1,11 @@
 #include "bpfem/core/Utilities.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <fstream>
 #include <regex>
-#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -14,11 +14,18 @@ namespace fem {
 std::string readTextFile(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        throw std::runtime_error("Cannot open file: " + path.string());
+        throw std::runtime_error("Cannot open file: " + path.u8string());
     }
-    std::ostringstream buffer;
-    buffer << in.rdbuf();
-    return buffer.str();
+    // ostream << streambuf can absorb an allocation failure and silently drop
+    // part of an AEDT boundary. Append complete binary chunks directly.
+    std::string text;
+    std::array<char, 16384> chunk;
+    while (in) {
+        in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        text.append(chunk.data(), static_cast<std::size_t>(in.gcount()));
+    }
+    if (in.bad() || !in.eof()) throw std::runtime_error("I/O error while reading: " + path.u8string());
+    return text;
 }
 
 std::string trim(std::string s) {
@@ -72,13 +79,11 @@ double parseEngineeringValue(std::string value, EngineeringQuantity expected, st
 
 std::vector<double> buildFrequencies(const SweepDefinition& sweep, int maxPoints,
                                      std::optional<int> requestedPoints) {
-    if (requestedPoints && (*requestedPoints < 1 || !std::isfinite(sweep.startHz)
-        || !std::isfinite(sweep.endHz) || sweep.startHz <= 0.0 || sweep.endHz < sweep.startHz
-        || (*requestedPoints > 1 && sweep.startHz == sweep.endHz))) {
-        throw std::runtime_error("--sweep-points requires a finite positive sweep band and a valid point count");
+    const int count = requestedPoints.value_or(maxPoints > 0 ? std::min(maxPoints, sweep.count) : sweep.count);
+    if (count < 1 || !std::isfinite(sweep.startHz) || !std::isfinite(sweep.endHz)
+        || sweep.startHz <= 0.0 || sweep.endHz < sweep.startHz || (count > 1 && sweep.startHz == sweep.endHz)) {
+        throw std::runtime_error("Expected a finite positive sweep band and a valid point count");
     }
-    const int count = requestedPoints.value_or(
-        std::max(1, maxPoints > 0 ? std::min(maxPoints, sweep.count) : sweep.count));
     std::vector<double> frequencies;
     frequencies.reserve(static_cast<std::size_t>(count));
     if (count == 1) {
@@ -89,8 +94,8 @@ std::vector<double> buildFrequencies(const SweepDefinition& sweep, int maxPoints
     for (int i = 0; i < count; ++i) {
         const double t = static_cast<double>(i) / static_cast<double>(count - 1);
         const double frequency = (1.0 - t) * sweep.startHz + t * sweep.endHz;
-        if (requestedPoints && !frequencies.empty() && frequency <= frequencies.back()) {
-            throw std::runtime_error("--sweep-points does not produce distinct frequencies in this band");
+        if (!std::isfinite(frequency) || (!frequencies.empty() && frequency <= frequencies.back())) {
+            throw std::runtime_error("Requested grid does not produce distinct frequencies in this band");
         }
         frequencies.push_back(frequency);
     }

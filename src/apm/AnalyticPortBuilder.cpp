@@ -2,6 +2,7 @@
 
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/core/Math.hpp"
+#include "bpfem/fem/detail/PortTriangle.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,65 +20,6 @@ namespace fem::apm {
 
 namespace {
 
-// Wandzura 7-point rule on the reference triangle (degree 5). Identical to the
-// rule used by PortModeSolver so projections of the analytic mode reach the
-// same accuracy as the numerical eigenmode.
-struct TriangleQuadraturePoint {
-    std::array<double, 3> lambda;
-    double weight = 0.0;  // sum of weights = 1
-};
-
-std::array<TriangleQuadraturePoint, 7> triangleQuadraturePoints() {
-    constexpr double a1 = 0.0597158717897698;
-    constexpr double b1 = 0.4701420641051151;
-    constexpr double a2 = 0.7974269853530873;
-    constexpr double b2 = 0.1012865073234563;
-    constexpr double w0 = 0.225;
-    constexpr double w1 = 0.13239415278850618;
-    constexpr double w2 = 0.12593918054482716;
-    return {{{{{1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0}}, w0},
-             {{{a1, b1, b1}}, w1},
-             {{{b1, a1, b1}}, w1},
-             {{{b1, b1, a1}}, w1},
-             {{{a2, b2, b2}}, w2},
-             {{{b2, a2, b2}}, w2},
-             {{{b2, b2, a2}}, w2}}};
-}
-
-std::array<Vec3, 3> surfaceGradients(const std::array<Vec3, 3>& p, double& area, Vec3& normal) {
-    const Vec3 e01 = p[1] - p[0];
-    const Vec3 e02 = p[2] - p[0];
-    Vec3 raw = cross(e01, e02);
-    const double len = norm(raw);
-    area = 0.5 * len;
-    if (len <= 1.0e-30 || norm(e01) <= 1.0e-30) {
-        return {};
-    }
-    normal = raw / len;
-    const Vec3 u = e01 / norm(e01);
-    const Vec3 v = cross(normal, u);
-    const std::array<double, 3> x{0.0, norm(e01), dot(e02, u)};
-    const std::array<double, 3> y{0.0, 0.0, dot(e02, v)};
-    const double twoArea = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
-    if (std::abs(twoArea) <= 1.0e-30) {
-        area = 0.0;
-        return {};
-    }
-    std::array<Vec3, 3> grad{};
-    const std::array<double, 3> gx{(y[1] - y[2]) / twoArea, (y[2] - y[0]) / twoArea, (y[0] - y[1]) / twoArea};
-    const std::array<double, 3> gy{(x[2] - x[1]) / twoArea, (x[0] - x[2]) / twoArea, (x[1] - x[0]) / twoArea};
-    for (std::size_t i = 0; i < 3; ++i) {
-        grad[i] = gx[i] * u + gy[i] * v;
-    }
-    area = std::abs(twoArea) * 0.5;
-    return grad;
-}
-
-Vec3 edgeBasisValue(int a, int b, const std::array<double, 3>& lambda, const std::array<Vec3, 3>& grad) {
-    return lambda[static_cast<std::size_t>(a)] * grad[static_cast<std::size_t>(b)]
-         - lambda[static_cast<std::size_t>(b)] * grad[static_cast<std::size_t>(a)];
-}
-
 struct PortDofRef {
     int globalIndex = -1;
     LocalDofKind kind = LocalDofKind::EdgeZero;
@@ -93,7 +35,7 @@ Vec3 evaluatePortBasis(const PortDofRef& ref,
     if (a < 0 || b < 0) {
         return {};
     }
-    const Vec3 zeroValue = edgeBasisValue(a, b, lambda, grad);
+    const Vec3 zeroValue = port_basis::edgeBasisValue(a, b, lambda, grad);
     if (ref.kind == LocalDofKind::EdgeZero) {
         return zeroValue;
     }
@@ -107,7 +49,7 @@ Vec3 evaluatePortBasis(const PortDofRef& ref,
     if (ref.kind == LocalDofKind::FaceFirst0) {
         return lambda[static_cast<std::size_t>(c)] * zeroValue;
     }
-    const Vec3 bcValue = edgeBasisValue(b, c, lambda, grad);
+    const Vec3 bcValue = port_basis::edgeBasisValue(b, c, lambda, grad);
     return lambda[static_cast<std::size_t>(a)] * bcValue;
 }
 
@@ -136,115 +78,99 @@ AnalyticPortBuilder::AnalyticPortBuilder(const Mesh& mesh, const EdgeTopology& t
     : mesh_(mesh), topology_(topology) {}
 
 RectPortGeometry AnalyticPortBuilder::detectRectangular(int faceId) const {
-    RectPortGeometry geo;
-    std::vector<SurfaceTriangle> triangles;
+    // Only boundary edges define a rectangle's axes. A covariance fit to
+    // all vertices rotates TE10 and changes its cutoff on nonuniform meshes.
+    std::map<std::pair<int, int>, int> uses;
+    std::map<int, Vec3> vertices;
+    Vec3 normalSum{};
+    double area = 0.;
     for (const auto& tri : mesh_.surfaceTriangles) {
-        const auto fit = mesh_.facets.find(tri.facetId);
-        if (fit == mesh_.facets.end() || fit->second.faceId != faceId) {
-            continue;
-        }
-        triangles.push_back(tri);
-    }
-    if (triangles.empty()) {
-        return geo;
-    }
-
-    Vec3 normalAccum{0.0, 0.0, 0.0};
-    Vec3 centroidAccum{0.0, 0.0, 0.0};
-    double totalArea = 0.0;
-    std::map<int, Vec3> uniqueVertices;
-    for (const auto& tri : triangles) {
+        const auto facet = mesh_.facets.find(tri.facetId);
+        if (facet == mesh_.facets.end() || facet->second.faceId != faceId) continue;
         std::array<Vec3, 3> p{};
-        for (int i = 0; i < 3; ++i) {
-            const int vid = tri.vertexIds[static_cast<std::size_t>(i)];
-            const auto pit = mesh_.pointsById.find(vid);
-            if (pit == mesh_.pointsById.end()) {
-                return geo;
-            }
-            p[static_cast<std::size_t>(i)] = pit->second;
-            uniqueVertices.emplace(vid, pit->second);
+        for (std::size_t i = 0; i < 3; ++i) {
+            const int node = tri.vertexIds[i];
+            const auto point = mesh_.pointsById.find(node);
+            if (point == mesh_.pointsById.end()) return {};
+            p[i] = point->second;
+            vertices.emplace(node, p[i]);
+            if (++uses[std::minmax(node, tri.vertexIds[(i + 1) % 3])] > 2) return {};
         }
-        const Vec3 e01 = p[1] - p[0];
-        const Vec3 e02 = p[2] - p[0];
-        const Vec3 n = cross(e01, e02);
-        const double area = 0.5 * norm(n);
-        // Coplanar surface triangles can have either winding. Use the signed
-        // direction of the accumulated normal so their areas cannot cancel.
-        normalAccum = dot(normalAccum, n) < 0.0 ? normalAccum - n : normalAccum + n;
-        centroidAccum = centroidAccum + area * (p[0] + p[1] + p[2]) / 3.0;
-        totalArea += area;
+        const Vec3 n = cross(p[1] - p[0], p[2] - p[0]);
+        const double triangleArea = 0.5 * norm(n);
+        if (!(triangleArea > 1.e-30) || !std::isfinite(triangleArea)) return {};
+        // NGMesh does not require consistent surface winding.
+        normalSum = dot(normalSum, n) < 0. ? normalSum - n : normalSum + n;
+        area += triangleArea;
     }
-    if (totalArea <= 1.0e-30) {
-        return geo;
-    }
-    const double normalLength = norm(normalAccum);
-    if (normalLength <= 1.0e-30) {
-        return geo;
-    }
-    geo.normal = normalAccum / normalLength;
-    Vec3 centroid = centroidAccum / totalArea;
+    const double normalLength = norm(normalSum);
+    if (vertices.size() < 4 || !(normalLength > 0.) || !std::isfinite(normalLength)) return {};
+    RectPortGeometry geo;
+    geo.normal = normalSum / normalLength;
 
-    std::vector<Vec3> projected;
-    projected.reserve(uniqueVertices.size());
-    for (const auto& [vid, p] : uniqueVertices) {
-        const Vec3 r = p - centroid;
-        const Vec3 r_par = r - dot(r, geo.normal) * geo.normal;
-        projected.push_back(r_par);
+    // The longest exposed segment is less sensitive to coordinate roundoff.
+    Vec3 axis{};
+    double longest = 0.;
+    for (const auto& [edge, count] : uses) {
+        if (count != 1) continue;
+        const Vec3 d = vertices.at(edge.second) - vertices.at(edge.first);
+        const Vec3 tangent = d - dot(d, geo.normal) * geo.normal;
+        const double length = norm(tangent);
+        if (length > longest) {
+            axis = tangent;
+            longest = length;
+        }
     }
-    if (projected.size() < 3) {
-        return geo;
+    if (!(longest > 0.)) return {};
+    const Vec3 u = axis / longest;
+    const Vec3 v = cross(geo.normal, u);
+    const Vec3 anchor = vertices.begin()->second;
+    double uMin = 0., uMax = 0., vMin = 0., vMax = 0., warp = 0.;
+    for (const auto& entry : vertices) {
+        const auto d = entry.second - anchor;
+        uMin = std::min(uMin, dot(d, u));
+        uMax = std::max(uMax, dot(d, u));
+        vMin = std::min(vMin, dot(d, v));
+        vMax = std::max(vMax, dot(d, v));
+        warp = std::max(warp, std::abs(dot(d, geo.normal)));
+    }
+    const double width = uMax - uMin;
+    const double height = vMax - vMin;
+    // Length tolerance for a planar CAD rectangle, including subtraction
+    // of translated world coordinates. Convert to area via its perimeter.
+    const double tol = 1.e-10 * std::max(width, height)
+        + 64. * std::numeric_limits<double>::epsilon() * norm(anchor);
+    if (!(std::min(width, height) > tol) || warp > tol ||
+        std::abs(area - width * height) > 2. * (width + height) * tol) return {};
+
+    // Every boundary segment must lie on ONE side, including split edges.
+    // This also rejects holes and cuts whose area alone is inconclusive.
+    for (const auto& [edge, count] : uses) {
+        if (count != 1) continue;
+        const Vec3 p = vertices.at(edge.first) - anchor;
+        const Vec3 q = vertices.at(edge.second) - anchor;
+        const auto onSide = [&](const Vec3& direction, double bound) {
+            return std::abs(dot(p, direction) - bound) <= tol &&
+                   std::abs(dot(q, direction) - bound) <= tol;
+        };
+        if (!onSide(u, uMin) && !onSide(u, uMax) &&
+            !onSide(v, vMin) && !onSide(v, vMax)) return {};
     }
 
-    auto orthBasis = [&]() {
-        Vec3 ref = (std::abs(geo.normal.x) < 0.9) ? Vec3{1.0, 0.0, 0.0} : Vec3{0.0, 1.0, 0.0};
-        Vec3 u0 = ref - dot(ref, geo.normal) * geo.normal;
-        u0 = u0 / std::max(norm(u0), 1.0e-30);
-        const Vec3 v0 = cross(geo.normal, u0);
-        return std::pair<Vec3, Vec3>{u0, v0};
-    };
-    auto [u0, v0] = orthBasis();
-    double cuu = 0.0, cvv = 0.0, cuv = 0.0;
-    for (const auto& r : projected) {
-        const double pu = dot(r, u0);
-        const double pv = dot(r, v0);
-        cuu += pu * pu;
-        cvv += pv * pv;
-        cuv += pu * pv;
+    geo.a = std::max(width, height);
+    geo.b = std::min(width, height);
+    geo.axisU = width >= height ? u : v;
+    // Retain the original in-plane reference direction for the broad wall.
+    // An explicit integration line, when supplied, sets final mode polarity.
+    const Vec3 ref = std::abs(geo.normal.x) < 0.9 ? Vec3{1., 0., 0.} : Vec3{0., 1., 0.};
+    const double alignment = dot(geo.axisU, ref);
+    const double eps = 64. * std::numeric_limits<double>::epsilon();
+    if (alignment < -eps || (std::abs(alignment) <= eps && dot(geo.axisU, cross(geo.normal, ref)) < 0.)) {
+        geo.axisU = -1. * geo.axisU;
     }
-    const double phi = 0.5 * std::atan2(2.0 * cuv, cuu - cvv);
-    const Vec3 axis1 = std::cos(phi) * u0 + std::sin(phi) * v0;
-    const Vec3 axis2 = -std::sin(phi) * u0 + std::cos(phi) * v0;
-
-    double minA = std::numeric_limits<double>::max();
-    double maxA = std::numeric_limits<double>::lowest();
-    double minB = std::numeric_limits<double>::max();
-    double maxB = std::numeric_limits<double>::lowest();
-    for (const auto& r : projected) {
-        const double pa = dot(r, axis1);
-        const double pb = dot(r, axis2);
-        minA = std::min(minA, pa);
-        maxA = std::max(maxA, pa);
-        minB = std::min(minB, pb);
-        maxB = std::max(maxB, pb);
-    }
-    const double extentA = maxA - minA;
-    const double extentB = maxB - minB;
-    if (extentA <= 0.0 || extentB <= 0.0) {
-        return geo;
-    }
-    if (extentA >= extentB) {
-        geo.axisU = axis1;
-        geo.axisV = axis2;
-        geo.a = extentA;
-        geo.b = extentB;
-        geo.origin = centroid + minA * axis1 + minB * axis2;
-    } else {
-        geo.axisU = axis2;
-        geo.axisV = axis1;
-        geo.a = extentB;
-        geo.b = extentA;
-        geo.origin = centroid + minB * axis2 + minA * axis1;
-    }
+    geo.axisV = cross(geo.normal, geo.axisU);
+    const Vec3 center = anchor + (0.5 * (uMin + uMax)) * u + (0.5 * (vMin + vMax)) * v;
+    geo.origin = center - (0.5 * geo.a) * geo.axisU - (0.5 * geo.b) * geo.axisV;
     geo.valid = true;
     return geo;
 }
@@ -259,22 +185,12 @@ PortMode AnalyticPortBuilder::build(int faceId) const {
     }
     mode.cutoffWavenumberSquared = (pi / geo.a) * (pi / geo.a);
 
-    std::vector<SurfaceTriangle> triangles;
-    for (const auto& tri : mesh_.surfaceTriangles) {
-        const auto fit = mesh_.facets.find(tri.facetId);
-        if (fit == mesh_.facets.end() || fit->second.faceId != faceId) {
-            continue;
-        }
-        triangles.push_back(tri);
-    }
+    const auto triangles = port_basis::trianglesOnFace(mesh_, faceId);
 
     std::unordered_map<std::uint64_t, int> portEdgeUseCounts;
     for (const auto& tri : triangles) {
-        const std::array<std::array<int, 2>, 3> localEdges{{{0, 1}, {1, 2}, {2, 0}}};
-        for (const auto& localPair : localEdges) {
-            const int aNode = tri.vertexIds[static_cast<std::size_t>(localPair[0])];
-            const int bNode = tri.vertexIds[static_cast<std::size_t>(localPair[1])];
-            ++portEdgeUseCounts[edgeKey(aNode, bNode)];
+        for (const auto& [a, b] : port_basis::localEdges) {
+            ++portEdgeUseCounts[edgeKey(tri.vertexIds[a], tri.vertexIds[b])];
         }
     }
 
@@ -299,8 +215,7 @@ PortMode AnalyticPortBuilder::build(int faceId) const {
 
     for (const auto& tri : triangles) {
         std::vector<LocalRef> refs;
-        const std::array<std::array<int, 2>, 3> localEdges{{{0, 1}, {1, 2}, {2, 0}}};
-        for (const auto& localPair : localEdges) {
+        for (const auto& localPair : port_basis::localEdges) {
             const int aLocal = localPair[0];
             const int bLocal = localPair[1];
             const int aNode = tri.vertexIds[static_cast<std::size_t>(aLocal)];
@@ -341,33 +256,26 @@ PortMode AnalyticPortBuilder::build(int faceId) const {
     std::vector<std::vector<double>> M(static_cast<std::size_t>(n), std::vector<double>(static_cast<std::size_t>(n), 0.0));
     std::vector<double> b(static_cast<std::size_t>(n), 0.0);
 
-    const auto quadrature = triangleQuadraturePoints();
+    constexpr auto quadrature = port_basis::triangleQuadraturePoints();
+    std::vector<port_basis::TriangleGeometry> triCache;
+    triCache.reserve(triangles.size());
     for (std::size_t tIndex = 0; tIndex < triangles.size(); ++tIndex) {
-        const auto& tri = triangles[tIndex];
-        std::array<Vec3, 3> p{};
-        for (int i = 0; i < 3; ++i) {
-            const auto pit = mesh_.pointsById.find(tri.vertexIds[static_cast<std::size_t>(i)]);
-            if (pit == mesh_.pointsById.end()) {
-                continue;
-            }
-            p[static_cast<std::size_t>(i)] = pit->second;
-        }
-        double area = 0.0;
-        Vec3 normal{};
-        const auto grad = surfaceGradients(p, area, normal);
-        if (area <= 1.0e-30) {
-            continue;
+        const auto p = port_basis::trianglePoints(mesh_, triangles[tIndex]);
+        const auto& cache = triCache.emplace_back(p);
+        if (!cache.valid()) {
+            throw std::runtime_error("Degenerate surface triangle on analytic port face "
+                + std::to_string(faceId));
         }
         const auto& refs = triangleLocalRefs[tIndex];
 
         for (const auto& qp : quadrature) {
-            const double w = area * qp.weight;
+            const double w = cache.area * qp.weight;
             const Vec3 xyz = qp.lambda[0] * p[0] + qp.lambda[1] * p[1] + qp.lambda[2] * p[2];
             const auto [u, v] = toUV(geo, xyz);
             const Vec3 et = analyticTE10(geo, u, v);
             std::vector<Vec3> N(refs.size());
             for (std::size_t i = 0; i < refs.size(); ++i) {
-                N[i] = evaluatePortBasis(refs[i].ref, qp.lambda, grad);
+                N[i] = evaluatePortBasis(refs[i].ref, qp.lambda, cache.grad);
             }
             for (std::size_t i = 0; i < refs.size(); ++i) {
                 b[static_cast<std::size_t>(refs[i].portIndex)] += w * dot(et, N[i]);
@@ -439,29 +347,15 @@ PortMode AnalyticPortBuilder::build(int faceId) const {
         }
 
         for (std::size_t tIndex = 0; tIndex < triangles.size(); ++tIndex) {
-            const auto& tri = triangles[tIndex];
-            std::array<Vec3, 3> p{};
-            for (int i = 0; i < 3; ++i) {
-                const auto pit = mesh_.pointsById.find(tri.vertexIds[static_cast<std::size_t>(i)]);
-                if (pit == mesh_.pointsById.end()) {
-                    continue;
-                }
-                p[static_cast<std::size_t>(i)] = pit->second;
-            }
-            double area = 0.0;
-            Vec3 normal{};
-            const auto grad = surfaceGradients(p, area, normal);
-            if (area <= 1.0e-30) {
-                continue;
-            }
+            const auto& cache = triCache[tIndex];
             const auto& refs = triangleLocalRefs[tIndex];
             for (const auto& qp : quadrature) {
                 Vec3 fieldValue{0.0, 0.0, 0.0};
                 for (const auto& lr : refs) {
-                    const Vec3 N = evaluatePortBasis(lr.ref, qp.lambda, grad);
+                    const Vec3 N = evaluatePortBasis(lr.ref, qp.lambda, cache.grad);
                     fieldValue = fieldValue + dofs[static_cast<std::size_t>(lr.portIndex)] * N;
                 }
-                mode.quadrature.push_back(PortQuadraturePoint{fieldValue, normal, area * qp.weight});
+                mode.quadrature.push_back(PortQuadraturePoint{fieldValue, cache.normal, cache.area * qp.weight});
             }
         }
     }

@@ -28,6 +28,9 @@ public:
     void declareSparsity(SparsePatternBuilder& builder,
                          const AssemblyContext& ctx) const override;
 
+    std::vector<AffinePortContribution> affineContributions(
+        const AssemblyContext& ctx) const override;
+
     const char* name() const override { return "ImpedanceBC"; }
 
     std::complex<double> surfaceImpedance() const { return surfaceImpedance_; }

@@ -136,7 +136,9 @@ void MklPardisoSolver::analyzePattern(
 
 // 释放 PARDISO 的全部内部内存，并清空当前分解标记。
 void MklPardisoSolver::release() {
-    if (analyzed_) {
+    // A failed phase 11 can still leave allocated internal structures in pt.
+    // Keep the CSR alive until phase -1 has released that partial handle.
+    if (analyzed_ || std::any_of(pt_.begin(), pt_.end(), [](const void* p) { return p != nullptr; })) {
         const TinySystemThreads threads(n_);
         MKL_INT maxfct = 1;
         MKL_INT mnum = 1;
@@ -189,10 +191,20 @@ void MklPardisoSolver::factorize(const SparseMatrix& matrix) {
     throw std::runtime_error(
         "MKL PARDISO factorization was requested, but this binary was built without BPFEM_USE_MKL.");
 #else
+    // A rejected replacement must also invalidate the old numerical factors
+    // when compression or an allocation fails before phase 22.
+    factorized_ = false;
     const MKL_INT n = static_cast<MKL_INT>(matrix.size());
     const auto& rowOffsets = matrix.rowOffsets();
     const auto& columnIndices = matrix.columnIndices();
     const auto& csrValues = matrix.values();
+    if (n == 0 || csrValues.empty()) {
+        release();
+        throw std::invalid_argument("MKL PARDISO requires a nonempty matrix");
+    }
+    for (const auto value : csrValues) {
+        linalg::requireFiniteSolveInput(value, "Non-finite MKL PARDISO matrix entry");
+    }
 
     const bool samePattern = hasSamePattern(n, rowOffsets, columnIndices);
     if (!samePattern && analyzed_) {
@@ -218,7 +230,6 @@ void MklPardisoSolver::factorize(const SparseMatrix& matrix) {
     MKL_INT idum = 0;
     MKL_Complex16 ddum{0.0, 0.0};
 
-    factorized_ = false;
     iparm_[17] = -1;
     iparm_[18] = -1;
     const auto started = std::chrono::steady_clock::now();
@@ -296,6 +307,9 @@ void MklPardisoSolver::solveColumns(const std::vector<std::complex<double>>* rhs
         if (rhsList[column].size() != n) {
             throw std::runtime_error(
                 "MKL PARDISO batch RHS size does not match the factorized matrix");
+        }
+        for (const auto value : rhsList[column]) {
+            linalg::requireFiniteSolveInput(value, "Non-finite MKL PARDISO RHS");
         }
     }
 

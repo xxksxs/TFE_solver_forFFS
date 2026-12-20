@@ -48,19 +48,22 @@ std::vector<Complex> UpperTriangularBlockAction::solveSubblock(
     const std::vector<Complex>& rhs,
     double singularTolerance) {
     validateStorage(upper, stride, availableOrder, singularTolerance);
-    const int size = static_cast<int>(rhs.size());
-    if (size < 1 || start < 0 || start + size > availableOrder) {
+    if (rhs.empty() || start < 0 || start >= availableOrder ||
+        rhs.size() > static_cast<std::size_t>(availableOrder - start)) {
         throw std::invalid_argument(
             "UpperTriangularBlockAction: subblock is outside the available U region");
     }
 
+    const int size = static_cast<int>(rhs.size());
     std::vector<Complex> solution(rhs);
     double blockScale = 0.0;
     for (int row = 0; row < size; ++row) {
         for (int col = row; col < size; ++col) {
-            blockScale = std::max(
-                blockScale,
-                std::abs(upper[matrixIndex(start + row, start + col, stride)]));
+            const double magnitude = std::abs(upper[matrixIndex(start + row, start + col, stride)]);
+            if (!std::isfinite(magnitude)) {
+                throw std::runtime_error("UpperTriangularBlockAction: non-finite coefficient in U subblock");
+            }
+            blockScale = std::max(blockScale, magnitude);
         }
     }
     const double diagonalFloor = singularTolerance * std::max(blockScale, 1.0);
@@ -71,12 +74,15 @@ std::vector<Complex> UpperTriangularBlockAction::solveSubblock(
                 * solution[static_cast<std::size_t>(col)];
         }
         const Complex diagonal = upper[matrixIndex(start + row, start + row, stride)];
-        if (!std::isfinite(diagonal.real()) || !std::isfinite(diagonal.imag())
-            || std::abs(diagonal) <= diagonalFloor) {
+        if (std::abs(diagonal) <= diagonalFloor) {
             throw UpperTriangularBreakdown(
                 "UpperTriangularBlockAction: near-singular U subblock");
         }
-        solution[static_cast<std::size_t>(row)] = value / diagonal;
+        const Complex solved = value / diagonal;
+        if (!std::isfinite(solved.real()) || !std::isfinite(solved.imag())) {
+            throw std::runtime_error("UpperTriangularBlockAction: non-finite triangular solve");
+        }
+        solution[static_cast<std::size_t>(row)] = solved;
     }
     return solution;
 }

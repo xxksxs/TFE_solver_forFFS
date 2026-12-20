@@ -17,13 +17,13 @@ inline void require(bool condition, const char* message) {
 }
 
 inline void requireNear(double actual, double expected, double tolerance, const char* message) {
-    if (std::abs(actual - expected) > tolerance) {
+    if (!std::isfinite(tolerance) || !(std::abs(actual - expected) <= tolerance)) {
         throw std::runtime_error(message);
     }
 }
 
 inline void requireNear(Complex actual, Complex expected, double tolerance, const char* message) {
-    if (std::abs(actual - expected) > tolerance) {
+    if (!std::isfinite(tolerance) || !(std::abs(actual - expected) <= tolerance)) {
         throw std::runtime_error(message);
     }
 }

@@ -1,18 +1,38 @@
 # 最小验证运行
 
-在仓库根目录使用 oneMKL Release 可执行程序和随仓库提供的双端口矩形波导。这里显式要求兼容输出，以便同时检查复数 S11、S21 和末频场。两次运行分别建模，保持网格、端口、频率与后端一致。
+从仓库根目录打开 PowerShell。下面使用已编入 oneMKL 的 Release 程序、[波导模板](../../tests/fixtures/rectangular-waveguide/waveguide.aedt)及[配套网格](../../tests/fixtures/rectangular-waveguide/waveguide.ngmesh)。原模板每端声明两模。这里选普通数值主模、首端口入射和双通道输出，检查最低阶和一阶体基函数。仅需 Native 路径时，用[命令行回归](../testing/cli-smoke-tests.md)中的 GMRES 检查。
 
 ```powershell
-$Exe = 'build_pardiso/Release/bp_fem_solver.exe'
-$W = 'tests/fixtures/rectangular-waveguide'
-$Root = Join-Path $PWD ('tmp/minimum-' + [guid]::NewGuid().ToString('N'))
-foreach ($Order in 0,1) {
-    & $Exe --aedt "$W/waveguide.aedt" --mesh "$W/waveguide.ngmesh" --out "$Root/wg$Order" --sweep direct --s-output legacy --sweep-points 1 --linear-solver direct --basis-order $Order --no-write-all-fields
-    if ($LASTEXITCODE) { throw "Waveguide run failed for order $Order" }
+$exe = (Resolve-Path '.\build_pardiso\Release\bp_fem_solver.exe').Path
+$w = 'tests/fixtures/rectangular-waveguide'
+$root = Join-Path $PWD ('tmp/minimum-' + [guid]::NewGuid().ToString('N'))
+foreach ($order in 0,1) {
+    $dest = Join-Path $root "wg$order"
+    & $exe --aedt "$w/waveguide.aedt" --mesh "$w/waveguide.ngmesh" --out $dest `
+        --port-method numerical --sweep direct --s-output legacy --sweep-points 1 `
+        --linear-solver direct --basis-order $order --no-write-all-fields
+    if ($LASTEXITCODE -ne 0) { throw "Direct failed for order $order" }
+    $dir = Join-Path $dest 'result_DIRECT'
+    $r = Get-Content -LiteralPath "$dir/run.json" -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+    $s = @($r.sweep)
+    if ($r.status -ne 'ok' -or $r.linear_solver_backend -ne 'PARDISO' -or
+        $s.Count -ne 1 -or $s[0].freq_hz -ne 9.5e9 -or
+        $s[0].linear_solve_status -ne 'converged' -or $null -eq $s[0].residual -or
+        $s[0].residual -lt 0 -or $s[0].residual -gt 1e-7) { throw "Check $dir/run.json" }
+    $s | Select-Object freq_hz,linear_solve_status,residual
+    $csv = @(Import-Csv -LiteralPath "$dir/s_parameters.csv" -ErrorAction Stop)
+    if ($csv.Count -ne 1 -or [double]$csv[0].freq_Hz -ne 9.5e9) { throw "Check $dir/s_parameters.csv" }
+    foreach ($name in 'S11_real','S11_imag','S21_real','S21_imag') {
+        $v = $csv[0].$name
+        if ([string]::IsNullOrWhiteSpace($v) -or [double]::IsInfinity([double]$v) -or
+            [double]::IsNaN([double]$v)) { throw "Invalid $name in $dir" }
+    }
+    $csv
+    Get-Item -LiteralPath "$dir/field_last.vtu","$dir/timing.json","$dir/diagnostics.json" -ErrorAction Stop
 }
 ```
 
-- 9–10 GHz 频带的单输出点应为 9.5 GHz。局部自由度分别为 6 和 20。
-- 检查实际端口、截止、后端和线性残差。两个结果目录分别是 `wg0/result_DIRECT/` 和 `wg1/result_DIRECT/`，均应含 `s_parameters.csv`、`field_last.vtu` 及运行记录。
-- 比较代码改动前后时固定同一基阶。不同基阶对应不同离散空间，不能要求两者逐字节相等。
-- 完整矩阵需要按每个端口的保留模式数核对条件。该夹具声明双模。[CLI 矩阵测试](../testing/cli-smoke-tests.md)使用单模副本检查各入射列。
+- 两次都应读到 216 个有效四面体、两个端口、9.5 GHz。`--sweep-points 1` 取 9–10 GHz 中点。本夹具的 Setup 恰好也是该值，换工程时遵循[取点约定](../cli-reference.md#输入与频率)。
+- 每个四面体的局部自由度分别为 6、20。检查首列 $S_{11},S_{21}$ 实虚部有限、两端主模传播和末频场。`--no-write-all-fields` 关闭逐频写出，兼容 Direct 仍保留末频场。命令中的残差界只检查本例的默认线性容差。文件存在之后还须[核对输出](../testing/output-file-checks.md)。
+- 两种基阶对应不同离散空间。回归应按同一基阶配对。这里没有第二个入射列，无法验证互易性或全部矩阵通道。
+- 接下来使用[单模派生工程](../algorithms/README.md#最小配对算例)运行两列单位入射，再核对[独立稠密解](numerical-stability.md)。仅对该纯文本夹具生成副本。真实工程的二进制段须按原字节保留。

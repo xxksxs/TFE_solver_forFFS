@@ -1,108 +1,57 @@
-# 解析端口模 (Analytic Port Mode, APM)
+# 解析端口模（Analytic Port Mode，APM）
 
-## 1. 背景与动机
+## 1. 方法和范围
 
-数值端口模（Numerical Port Mode, NPM）在端口面网格上求解二维 H(curl) 本征值问题：
+[AnalyticPortBuilder](../../../src/apm/AnalyticPortBuilder.cpp)以矩形 PEC 波导的连续 TE$_{10}$ 形状替换数值端口模（NPM）的本征求解。下游仍采用[普通场方程与单模外积](../../algorithms/ports.md#普通场方程)。当前 APM 只实现矩形 TE$_{10}$，需有可用的平面截面剖分和均匀无损填充。NPM 可处理非矩形的适用 TE 截面，也受网格、材料和模式类型限制。
 
-```
-∇_t × (μ_r⁻¹ ∇_t × E_t) - k_c² E_t = 0     在 Γ_p
-n × E_t = 0                                 在 ∂Γ_p
-```
+## 2. 矩形 TE10
 
-这一路径由 `PortModeSolver` 实现，对**任意**端口截面均适用，但要做一次小规模 LAPACK 广义本征求解 + 后续的 mass 投影。在 BP filter 基准上：每端口约 1100 dofs，对 LAPACKE_dsygv 一次开销 ~1 s，共两端口 ~2 s。
+在平面正交坐标 $(u,v)$ 中，$0\le u\le a$，$0\le v\le b$，$a\ge b$。取
 
-规则截面可以使用解析模并直接投影到端口面的有限元空间。APM 的截止值和入射模由解析表达式给出。现行 TFE 工程入口使用端口面数值本征模，详见 [TFE 专题](../transfinite-element/README.md)。
+$$
+\mathbf e_t(u,v)=\sqrt{\frac{2}{ab}}\sin(\pi u/a)\,\hat{\mathbf v},\qquad
+k_c^2=(\pi/a)^2.
+$$
 
-本 MVP 仅实现**矩形波导 + TE10 主模**，因为 BP filter 例题正是这种几何，物理可与 NPM 直接对照验证。
-
-## 2. 数学模型（矩形 TE10）
-
-设矩形端口截面在端口本地坐标 (u, v) 下满足
-
-```
-0 ≤ u ≤ a,    0 ≤ v ≤ b,    a ≥ b
-```
-
-其中 `a` 是宽度（长边），`b` 是高度（短边）。TE10 模解析形式：
-
-```
-e_t(u, v) = √(2 / (a·b)) · sin(π u / a) · v̂
-```
-
-其中 `v̂` 是沿短边的单位向量。该归一化保证
-
-```
-∫_Γ |e_t|² dS = 1
-```
-
-与 `PortModeSolver` 的 L2 模式形状归一化一致。
-
-截止波数为
-
-```
-k_c² = (π / a)²
-```
-
-传播常数沿用工程约定 `β = √(k₀² - k_c²)`。
+宽边方向的正弦因子使金属侧壁满足切向零电场，短边方向为电场极化。$\int_0^a\sin^2(\pi u/a)\,du=a/2$，故连续截面形状的平方积分为 1。几何 $k_c$ 与材料无关，实际 $f_c=c_0/(2a\sqrt{\varepsilon_r\mu_r})$。传播时 $\beta=\sqrt{\varepsilon_r\mu_r k_0^2-k_c^2}$。接近正方形时 TE$_{10}$ 与 TE$_{01}$ 可能接近简并，几何选轴不足以证明与外部软件选择了同一极化。
 
 ## 3. 端口几何探测
 
-每个端口面的 (`origin`, `axisU`, `axisV`, `normal`, `a`, `b`) 由 `AnalyticPortBuilder::detectRectangular(faceId)` 自动估计。
+`detectRectangular(faceId)` 的现行判别按以下顺序执行。
 
-1. 收集 `faceId` 上所有 surface triangles。
-2. 对三角形外积确定同向符号，再按面积累计 `normal`。
-3. 顶点投影到端口平面，做平面内 PCA：协方差矩阵的两个特征向量给出主轴。
-4. 沿主轴的 bounding box 给出 `a`（长）、`b`（短）。
-5. `axisU` 取长边方向，`axisV` 取短边方向，使 TE10 的 E 沿 `v̂`。
+1. 收集同面号的三角片和无向边使用次数。拒绝缺点、退化片、非有限面积或边出现超过两次的输入。对齐各片法向符号后累加，得到单位法向。
+2. 只使用一次的边构成外露边。用最长外露线段的平面投影定一轴，另一轴由法向叉乘得到。早期版本对所有顶点做主成分拟合，内部顶点分布不均会旋转坐标并改变截止值。
+3. 取最小点号顶点为平移锚点 $x_0$，计算投影宽高 $w,h$。长度容差 $\tau=10^{-10}\max(w,h)+64\epsilon_{\rm mach}\|x_0\|$。要求 $\min(w,h)>\tau$，翘曲不超过 $\tau$，三角片总面积与 $wh$ 相差不超过 $2(w+h)\tau$。
+4. 每条外露边的两端须在同一矩形边界线上。用长边确定 `axisU`，按空间参考方向固定符号，`axisV` 取 `normal` 与 `axisU` 的叉积。若有已核实的积分线，由应用层最终校正主模极性。
 
-几何拟合会影响解析模的形状和截止值。当前矩形识别使用投影包围盒，审查中的剪切平行四边形也可能被接受。
+这是对已剖分面的几何检查，不能保证任意自交或重叠三角剖分均能识别。APM 识别失败时明确拒绝。[数值端口和 TFE](../../../src/app/PortSetup.cpp)也调用几何检测以打印尺寸，非矩形结果本身不会阻止数值本征求解。
 
-## 4. 离散与 FE 投影
+## 4. 离散与投影
 
-NPM 的离散本征向量以 `dofs^T M dofs = 1` 归一化。NPM 和 APM 都通过 `PortMode` 将 `couplingWeights = M·dofs` 提供给 `FEMAssembler` 和 `ResultExtractor`。
+[build](../../../src/apm/AnalyticPortBuilder.cpp)排除轮廓边，按与体棱元相同的方向收集自由迹。零阶每片最多 3 个基，一阶最多 8 个，详见[棱元基](../../primitives/fem.md)。令
 
-具体步骤（与 NPM 严格对应）：
+$$
+M_{ij}=\int_\Gamma\psi_i\cdot\psi_j\,dS,\qquad
+b_i=\int_\Gamma\psi_i\cdot\mathbf e_t\,dS,\qquad
+M d=b .
+$$
 
-1. **DOF 收集**：与 `PortModeSolver` 完全相同——枚举端口三角形的边 / 一阶面 DOF，按 outline 边（仅被一个端口三角形使用 → PEC 外轮廓）排除。
-2. **装配端口面 mass M**：在 Wandzura 7 点求积下装配 `M_ij = ∫ N_i · N_j dS`。这一步是 SPD，规模 ~1000，Cholesky O(n³) 可控（每端口一次）。
-3. **解析 RHS**：`b_i = ∫ N_i · e_t^analytic dS`，同一份求积。
-4. **解 mass 系统**：`dofs = M⁻¹ b`（端口模在 FE 空间的最佳 L2 投影系数）。
-5. **L2 重归一化**：
+两组积分均用 7 点五次规则。质量项最高四次，正弦右端通常有求积误差。程序做稠密 Cholesky 和前后代入，再算
 
-   ```
-   α² = dofs^T M dofs   （Bessel 不等式：≤ 1，仅当 e_t 在 FE 空间内时取等）
-   dofs ← dofs / α
-   b    ← b / α
-   ```
+$$
+\alpha=\sqrt{\max(d^TMd,10^{-300})},\quad
+u=d/\alpha,\quad m=b/\alpha\approx Mu .
+$$
 
-   这一步保证 FE 重构的端口模 `e_t^FE = Σ dofs_i N_i` 满足 `∫|e_t^FE|² dS = 1`。
-6. **输出**：
-
-   - `PortMode::couplingWeights = b`（即 `M·dofs`，与 NPM 接口完全相同）。
-   - `PortMode::edgeDofs = dofs`（仅供 logging，下游不读其值）。
-   - `PortMode::quadrature` 用 `e_t^FE`（不是 `e_t^analytic`），以保证 `poyntingPowerIntegral` 与 `applyWavePorts` / `ResultExtractor` 用同一份模式形状。
-
-第 5 步的 L2 重归一**至关重要**：`b = ∫ N · e_t^analytic dS` 编码的是 `e_t^analytic` 在 FE 空间的投影，但 `dofs^T M dofs ≤ 1`（投影系数的 L2 在 FE 空间度量下小于 `e_t^analytic` 的 L2）。不归一会让 S 参数缩放偏差，曾在第一次实现中出现 `S21 = +0.13 dB` 的非物理结果。
+质量主元低于 $10^{-30}$ 时拒绝。归一化下限是工程保护，不能代替主模和正功率检查。对精确积分的正交投影有 $d^TMd\le1$，使用近似正弦求积时不将这个界当作无条件的逐点断言。早期未重归一的版本曾出现 S21 为 $+0.13$ dB 的记录。对 $n_\Gamma$ 个自由迹，稠密质量求解仍需 $O(n_\Gamma^3)$ 时间和 $O(n_\Gamma^2)$ 存储。
 
 ## 5. 数据契约
 
-```cpp
-PortMode = {
-    int    faceId;
-    double cutoffWavenumberSquared;          // = (pi/a)^2
-    vector<pair<int, double>> edgeDofs;       // dofs (L2 normalized in FE space)
-    vector<pair<int, double>> couplingWeights;// = M * dofs
-    vector<PortQuadraturePoint> quadrature;   // (e_t^FE, normal, area*w_qp)
-};
-```
+[PortModeSolver::setPrecomputed](../../../src/fem/PortModeSolver.cpp)注入单模。`edgeDofs` 保存 $u$，用于积分线电压和极性。`couplingWeights` 保存 $m$，用于边界载荷和 S 投影。`quadrature` 保存 $\sum_i u_i\psi_i$ 的重构值、法向、面积权重。不能把连续正弦场直接配给离散 $m$ 做功率积分。APM 不提供[显式 TFE](../transfinite-element/README.md)所需的数值多模完整迹。
 
-APM 通过 `PortModeSolver` 的缓存给 `FEMAssembler::applyWavePorts`、`ResultExtractor::portProjection` 和 `poyntingPowerIntegral` 提供端口模。
+## 6. 与 NPM 的历史对照
 
-## 6. 与 NPM 的对照
-
-理想矩形的两条路径对应同一连续 TE10 模。给定有限网格，NPM 求离散本征模，APM 求解析 TE10 的 L2 投影。对照复数 S 参数时需要统一端口模的全局相位或符号。
-
-早期实现的 BP filter 历史对照如下。
+两条路径在理想矩形上对应同一连续 TE$_{10}$。有限网格上 APM 保留解析截止，NPM 使用离散本征值。比较复 S 前先核对积分线、参考面和相位。以下保留早期 BP filter 的五点记录，未作为本次构建复跑。
 
 | 频点 | NPM S21_dB | APM S21_dB | 偏差 |
 |---|---|---|---|
@@ -112,58 +61,15 @@ APM 通过 `PortModeSolver` 的缓存给 `FEMAssembler::applyWavePorts`、`Resul
 | 42.25 GHz | -12.636 | -12.653 | 0.017 |
 | 43.0 GHz | -29.32 | -29.34 | 0.02 |
 
-该历史工况在 40.75 GHz 附近的深零点记录到约 3 dB 的 S11 差异。此处适合同时查看复数绝对差和对数幅值差。
+旧表的偏差列沿用原记录。41.5 GHz 按展示值重算为 0.0026 dB，原表取约 0.003 dB。旧工况在 40.75 GHz 附近的 S11 深零点记有约 1–3 dB 的差异，应同时检查线性幅值和复数绝对差。旧页提及的 0.05 dB 通带阈值只适用于当时的对照条件。
 
-## 7. 历史性能记录与扩展方向
+## 7. 历史性能和扩展范围
 
-- **NPM**：每端口约 1 s（LAPACK 广义本征 + mass 投影），两端口 ~2 s 一次。
-- **APM** 的历史记录为几何探测小于 1 ms，端口质量矩阵装配和 Cholesky 约 50 ms。大端口的耗时和多模扩展尚待实测。
+早期 BP filter 记录约 1100 个端口自由度，NPM 每端约 1 s，两端约 2 s。APM 几何检测小于 1 ms，质量装配和 Cholesky 约 50 ms。此前对 $5\times10^4$ 个迹的耗时预测未在相同机器、线程、版本和内存条件下核实。改变截面尺寸后仍须更新离散投影和功率归一化，不能只替换解析截止值。
 
-主要价值不在 BP filter 这种小算例，而在以下场景：
+矩形 TE$_{mn}$/TM$_{mn}$、圆波导模、同轴 TEM、Floquet 周期端口、手工指定坐标轴及跨几何复用 ROM 都属于扩展设想。现有 [ALPS](../alps-sweep/README.md) 的普通波端口分支可读取 APM 的耦合与截止，仍受策略和无损条件限制。新端口拟合与带内选模开关要求显式 TFE，不能在 APM 上使用。
 
-- **大端口面**：端口面网格几何加密 / 高阶基函数让 NPM 端口面 dof 数到 5×10⁴ 以上，本征求解 LAPACK 单线程 O(n³) 开销超过 100 s。
-- 支持更多解析模需要逐一实现 TE_mn、TM_mn 的形状、截止值及模态组合。
-- **几何参数化扫描**：端口尺寸 (a, b) 改变只需重新评估解析公式；NPM 必须重新装配 + 求本征。
+## 8. 当前验证入口
 
-## 8. 适用范围与限制
-
-| 场景 | APM | NPM |
-|------|-----|-----|
-| 矩形波导主模 | ✓（MVP） | ✓ |
-| 矩形波导高阶模 | 计划中 | ✓ |
-| 圆波导 / 同轴线 | 计划中 | ✓ |
-| 任意截面 | ✗ | ✓ |
-| Floquet 周期端口 | ✗ | 计划中 |
-| 端口几何明显非矩形 | 拟合误差大 | 受网格影响 |
-| 工程容差 0.05 dB 通带验证 | ✓ | ✓ |
-| BP filter 历史深零点 | 与 NPM 差约 1–3 dB | 对照路径 |
-
-## 9. CLI 与代码入口
-
-```
---port-method numerical|analytic
-```
-
-代码：
-
-| 角色 | 文件 |
-|------|------|
-| 公共类型 | `include/bpfem/apm/AnalyticPortBuilder.hpp` |
-| 实现 | `src/apm/AnalyticPortBuilder.cpp` |
-| 注入接口 | `PortModeSolver::setPrecomputed(faceId, PortMode)` |
-| 应用层分流 | `src/app/Application.cpp`（`PortMethod::Analytic` 路径构建解析模并填入缓存） |
-
-## 10. 待办
-
-| 任务 | 优先级 | 估算 |
-|------|--------|------|
-| 多模 TE_mn / TM_mn（矩形） | 高 | M |
-| 圆波导 TE_nm / TM_nm（Bessel 函数） | 中 | M |
-| 同轴线 TEM | 中 | S |
-| 端口几何 user override（直接给 a, b, axes） | 中 | S |
-| 与 ALPS 协同：在端口拟合参数（a, b）扫描中复用 ROM | 低 | L |
-| 验证基准入 CI（与 NPM 自动对比） | 高 | S |
-
-## 11. 与 ALPS 的关系
-
-ALPS 使用 `FEMAssembler::buildAffineSystem` 给出的 `(K, M, m_p, k_c²)`。`--port-method analytic --sweep alps` 可使用 APM 提供的耦合向量和截止值。展开点仍须满足 ALPS 的传播模约束。
+- [FemPortChecks.hpp](../../../tests/fastsweep/FemPortChecks.hpp) 的 `checkAnalyticCrossSection` 使用旋转且非均匀剖分的矩形，检查尺寸和真空截止，另含翘曲、重叠、缺口和单三角形反例。入口为 `ctest --test-dir build -C Release -R '^fastsweep_tests$' --output-on-failure --no-tests=error`。
+- [Direct 解析对照](../../algorithms/direct.md)给出两档基阶的 20 mm × 12 mm 直波导命令和独立相位误差。数值端口的离散截面矩阵检查另见 [PortEigenReference.hpp](../../../tests/fastsweep/PortEigenReference.hpp)。

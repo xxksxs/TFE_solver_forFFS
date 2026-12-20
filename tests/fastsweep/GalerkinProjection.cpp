@@ -1,9 +1,14 @@
 #include "WaveguideFixture.hpp"
+#include "BoundaryChecks.hpp"
 
 #include "bpfem/bc/WavePortBC.hpp"
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/fastsweep/GalerkinReducedModel.hpp"
 #include "bpfem/fastsweep/PolynomialPortMomentBuilder.hpp"
+#include "bpfem/linalg/PardisoBackend.hpp"
+#include "bpfem/tfe/ModalSystem.hpp"
+#include "bpfem/tfe/TransfiniteElementBuilder.hpp"
+#include "bpfem/sweep/awe/AweSweep.hpp"
 #include "bpfem/sweep/MgaweSweep.hpp"
 #include "bpfem/sweep/WcaweSweep.hpp"
 
@@ -12,6 +17,7 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -182,12 +188,36 @@ void testGalerkinReducedModel() {
             "Galerkin S21 is not finite");
     const auto field = model.reconstructField(1.0e9);
     require(field.size() == 2, "Galerkin reconstructed field size mismatch");
+    auto copy = model;
+    auto moved = std::move(copy);
+    require(moved.ready() && moved.reconstructField(1.e9) == field, "Moving Galerkin lost its field");
+    require(!copy.ready() && !copy.lastSolveSucceeded() && copy.dimension() == 0 && copy.fullDimension() == 0,
+            "Moved-from Galerkin model advertises missing operators");
+    require(rejects<std::runtime_error>([&] { copy.solveReduced(1.e9); }) && !copy.lastSolveSucceeded(),
+            "Moved-from Galerkin model attempted a reduced solve");
     auto returned = std::move(model).releaseBasis();
     require(!model.ready() && model.dimension() == 0, "Consumed Galerkin model remains usable");
     require(returned.size() == 2 && returned.data() == basisStorage && returned.front().data() == columnStorage,
             "Adaptive projection copied the full basis");
     model.build(project, affine, portModeSolver, std::move(returned), portVectors);
     require(model.reconstructField(1.0e9) == field, "Returning the basis changed its field");
+
+    // A failed rebuild must not combine the new dimension with old reduced matrices.
+    require(rejects<std::runtime_error>([&] {
+        model.build(project, affine, portModeSolver, {{1., 0.}}, {});
+    }), "Accepted a Galerkin model with missing port vectors");
+    require(!model.ready() && model.dimension() == 0, "Failed Galerkin rebuild retained a usable model");
+    require(!model.lastSolveSucceeded(), "Failed Galerkin rebuild retained success from the old model");
+    require(rejects<std::runtime_error>([&] { model.solveReduced(1.e9); }),
+            "A failed Galerkin rebuild exposed stale operators");
+    auto ragged = portVectors;
+    ragged[0].push_back(1.);
+    require(rejects<std::invalid_argument>([&] {
+        model.build(project, affine, portModeSolver, portVectors, ragged);
+    }), "Galerkin ignored an oversized port vector");
+    model.build(project, affine, portModeSolver, portVectors, portVectors);
+    require(model.ready() && model.reconstructField(1.e9) == field,
+            "Galerkin failed to recover after invalid input");
 
     // A passive second port below cutoff still contributes the Direct j*k0 boundary term.
     // A complex one-column basis makes V^T and V^H produce different answers.
@@ -206,6 +236,16 @@ void testGalerkinReducedModel() {
     using Builder = fem::fastsweep::PolynomialPortMomentBuilder;
     const auto series = Builder::buildTaylorSeries(project, portModeSolver, affine,
         f, 4, Builder::Variable::WavenumberShift);
+    auto malformed = series;
+    malformed.admittance.push_back({1.});
+    require(rejects<std::invalid_argument>([&] { model.solveReduced(f, &malformed); }) &&
+                !model.lastSolveSucceeded(), "Galerkin accepted a Taylor law with the wrong port count");
+    malformed = series;
+    malformed.excitation[0].clear();
+    require(rejects<std::invalid_argument>([&] { model.solveReduced(f, &malformed); }),
+            "Galerkin silently zeroed a missing excitation polynomial");
+    require(rejects<std::invalid_argument>([&] { Builder::rhsCoefficient(series, ragged, 2, 0); }),
+            "Dense port RHS silently truncated a port vector");
     requireNear(series.admittance[1][0], k, 1.0e-14, "Cutoff port Taylor constant");
     requireNear(series.admittance[1][1], k, 1.0e-14, "Cutoff port Taylor slope");
     requireNear(series.admittance[1][2], 0.0, 1.0e-14, "Cutoff port Taylor curvature");
@@ -252,13 +292,112 @@ void testGalerkinReducedModel() {
             "Unexcited exact system must expose an undefined relative residual");
 }
 
+#ifdef BPFEM_USE_MKL
+static void testModalMgaweFactorLifetime() {
+    struct ObservedPardiso final : fem::linalg::PardisoBackend {
+        std::vector<std::uint64_t> releasedAfter;
+        void clearFactorization() override {
+            releasedAfter.push_back(factorizationStatistics().numericFactorizationCount);
+            fem::linalg::PardisoBackend::clearFactorization();
+        }
+    };
+    const auto mesh = makeTfeGuide();
+    const fem::EdgeTopology topology(mesh, 0);
+    const fem::PortModeSolver modes(mesh, topology);
+    const fem::tfe::TransfiniteElementBuilder builder(mesh, topology, modes, {2});
+    fem::ProjectDefinition project;
+    project.ports = {{1, 10, 1, true, 1., 0.}, {2, 20, 1}};
+    double lo = 0., hi = 1.e30;
+    for (const auto& port : project.ports) {
+        const auto multi = builder.build(port.faceId);
+        require(multi.modes.size() == 2, "Missing MGAWE test guide modes");
+        lo = std::max(lo, multi.modes.front().cutoffFrequencyHz());
+        hi = std::min(hi, multi.modes.back().cutoffFrequencyHz());
+        modes.setMultiMode(port.faceId, multi);
+    }
+    const std::vector<double> grid{.6*lo+.4*hi, .5*(lo+hi), .4*lo+.6*hi};
+    fem::FEMAssembler assembler(mesh, project, topology, modes);
+    assembler.setBoundaryConditions({std::make_shared<fem::bc::WavePortBC>()});
+    fem::ResultExtractor extractor(project, modes);
+    const auto lastRhs = fem::tfe::ModalSystem(assembler, project, modes).rhs(grid.back(), 0);
+    std::ostringstream console;
+    fem::Logger log(console);
+    fem::sweep::MgaweOptions options;
+    options.chebyshev = options.residualMoments = options.hermitianProjection = true;
+    options.matrixDegree = options.rhsDegree = 2;
+    options.expansionPointCount = 3;
+    options.localOrder = 2;
+    options.reportedTrueResidualTolerance = 1.e-8;
+    const auto run = [&](bool owned) {
+        ObservedPardiso solver;
+        fem::sweep::SweepContext ctx{project, assembler, modes, extractor, solver, log, {}};
+        require(!ctx.releaseAfterLastFullOrderSolve, "MGAWE unexpectedly owns a library caller's solver");
+        ctx.fullSMatrix = ctx.modalTfe = true;
+        ctx.releaseAfterLastFullOrderSolve = owned;
+        std::size_t fields = 0;
+        ctx.wantsMatrixField = [](std::size_t, double) { return true; };
+        ctx.onMatrixFieldSolved = [&](std::size_t, double, const auto& field) {
+            require(!field.empty() && solver.releasedAfter.size() == (owned ? 1u : 0u),
+                    "Modal MGAWE factor ownership incorrect during output");
+            ++fields;
+        };
+        fem::sweep::MgaweSweep sweep(project, assembler, modes, options);
+        auto out = sweep.run(grid, ctx);
+        const auto stats = solver.factorizationStatistics();
+        require(fields == 6 && out.matrixPoints.size() == grid.size() &&
+                    stats.symbolicAnalysisCount == 1 && stats.numericFactorizationCount == 3 &&
+                    stats.factorizedRhsSolveCount == 12,
+                "Modal MGAWE did not preserve the pattern or shared expansion factors");
+        if (owned) {
+            require(solver.releasedAfter == std::vector<std::uint64_t>{3} &&
+                        rejects<std::runtime_error>([&] { solver.solveFactorized(lastRhs); }),
+                    "Modal MGAWE retained the final factors or released an earlier expansion");
+        } else {
+            require(solver.releasedAfter.empty() && solver.solveFactorized(lastRhs).field.size() == lastRhs.size(),
+                    "Modal MGAWE released an external caller's factors");
+        }
+        return out.matrixPoints;
+    };
+    const auto kept = run(false);
+    const auto freed = run(true);
+    for (std::size_t i = 0; i < grid.size(); ++i) {
+        require(kept[i].frequencyHz == freed[i].frequencyHz && kept[i].values.size() == 4 &&
+                    kept[i].values == freed[i].values, "MGAWE factor release changed a scattering channel");
+    }
+}
+#endif
+
 void testMgaweDeflationIsRelativeToMomentNorm() {
+#ifdef BPFEM_USE_MKL
+    testModalMgaweFactorLifetime();
+#endif
     DenseReferenceSolver solver;
     const auto mesh = makeWavePortTestMesh();
     fem::EdgeTopology topology(mesh, 0);
     fem::PortModeSolver modes(mesh, topology);
     modes.setPrecomputed(10, makePortMode(10, topology.edgeZeroDofForNodes(1, 2)));
     modes.setPrecomputed(20, makePortMode(20, topology.edgeZeroDofForNodes(1, 3)));
+
+    {
+        fem::ProjectDefinition project;
+        project.ports = {{1, 10, 1, true, 1., 0.0}, {2, 20, 1, false, 0.0, 0.0}};
+        fem::FEMAssembler assembler(mesh, project, topology, modes);
+        fem::sweep::AweOptions oversized;
+        oversized.order = (std::numeric_limits<int>::max)() / 2 + 1;
+        fem::sweep::MgaweOptions oversizedMulti;
+        oversizedMulti.expansionPointCount = 2;
+        oversizedMulti.localOrder = oversized.order;
+        require(rejects<std::overflow_error>([&] {
+            fem::sweep::MgaweSweep invalid(project, assembler, modes, oversizedMulti);
+        }), "MGAWE accepted an unrepresentable sum of local orders");
+        oversizedMulti.expansions = {{1.e9, oversized.order}, {1.1e9, oversized.order}};
+        require(rejects<std::overflow_error>([&] {
+            fem::sweep::MgaweSweep invalid(project, assembler, modes, oversizedMulti);
+        }), "MGAWE skipped explicit order overflow");
+        require(rejects<std::overflow_error>([&] {
+            fem::sweep::AweSweep invalid(project, assembler, modes, oversized);
+        }), "AWE accepted an unrepresentable 2q moment count");
+    }
 
     const auto run = [&](double power) {
         fem::ProjectDefinition project;
@@ -304,6 +443,18 @@ void testWcaweLowOrderProjection() {
     const Complex expectedScale = fem::fastsweep::bilinear(expansionField, evaluationRhs)
         / fem::fastsweep::bilinear(expansionField, evaluationMatrix.multiply(expansionField));
 
+    for (const bool fieldPade : {false, true}) {
+        fem::sweep::AweSweep awe(project, assembler, modes, {1, fieldPade});
+        awe.buildOffline(expansionHz, solver, {});
+        const auto before = awe.evaluate(evaluationHz);
+        auto moved = std::move(awe);
+        const auto after = moved.evaluate(evaluationHz);
+        require(moved.ready() && before.s11 == after.s11 && before.s21 == after.s21,
+                "Moving AWE changed the port response");
+        require(!awe.ready() && rejects<std::runtime_error>([&] { awe.evaluate(evaluationHz); }),
+                "Moved-from AWE advertises missing Padé coefficients");
+    }
+
     for (const int order : {1, 2}) {
         fem::sweep::WcaweOptions wcaweOptions;
         wcaweOptions.order = order;
@@ -311,6 +462,13 @@ void testWcaweLowOrderProjection() {
         require(wcawe.buildOffline(expansionHz, solver, {}) == order,
                 "Low-order WCAWE did not reach its target dimension");
         const auto wcaweField = wcawe.reconstructField(evaluationHz);
+        auto moved = std::move(wcawe);
+        require(moved.ready() && moved.reconstructField(evaluationHz) == wcaweField,
+                "Moving WCAWE lost its field");
+        require(!wcawe.ready() && wcawe.dimension() == 0,
+                "Moved-from WCAWE advertises missing polynomial coefficients");
+        require(rejects<std::runtime_error>([&] { wcawe.reconstructField(evaluationHz); }),
+                "Moved-from WCAWE attempted a reduced solve");
 
         fem::sweep::MgaweOptions mgaweOptions;
         mgaweOptions.localOrder = order;

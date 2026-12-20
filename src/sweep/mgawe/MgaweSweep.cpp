@@ -1,6 +1,7 @@
 #include "bpfem/sweep/mgawe/MgaweSweep.hpp"
 
 #include "MgaweReduction.hpp"
+#include "../BacksolveWindow.hpp"
 #include "bpfem/sweep/mgawe/ModalMgawe.hpp"
 
 #include <algorithm>
@@ -56,6 +57,7 @@ MgaweSweep::MgaweSweep(const ProjectDefinition& project,
     }
     options_.expansionPointCount = std::max(1, options_.expansionPointCount);
     options_.localOrder = std::max(1, options_.localOrder);
+    mgawe::checkedMomentCount(options_, options_.expansionPointCount);
     if (!std::isfinite(options_.dropTolerance) || options_.dropTolerance <= 0.0) {
         options_.dropTolerance = 1.0e-10;
     }
@@ -82,18 +84,11 @@ SweepResult MgaweSweep::run(const std::vector<double>& frequencies, const SweepC
     const double right = frequencies.back();
     const int pointCount = std::max(1, options_.expansionPointCount);
     std::vector<double> expansionFrequencies;
-    expansionFrequencies.reserve(static_cast<std::size_t>(pointCount));
-    if (pointCount == 1 || left == right) {
-        expansionFrequencies.push_back(0.5 * (left + right));
-    } else {
-        for (int i = 0; i < pointCount; ++i) {
-            const double t = static_cast<double>(i) / static_cast<double>(pointCount - 1);
-            expansionFrequencies.push_back(left + t * (right - left));
-        }
+    if (ctx.fullSMatrix) {
+        mgawe::checkedMomentCount(options_, pointCount, project_.ports.size());
     }
-
     if (!options_.expansions.empty()) {
-        expansionFrequencies.clear();
+        expansionFrequencies.reserve(options_.expansions.size());
         for (const auto& [frequency, order] : options_.expansions) {
             if (!std::isfinite(frequency) || frequency <= 0.0 || order < 1
                 || std::find(expansionFrequencies.begin(), expansionFrequencies.end(), frequency)
@@ -101,6 +96,14 @@ SweepResult MgaweSweep::run(const std::vector<double>& frequencies, const SweepC
                 throw std::invalid_argument("MGAWE explicit expansion points must be positive and distinct");
             }
             expansionFrequencies.push_back(frequency);
+        }
+    } else if (pointCount == 1 || left == right) {
+        expansionFrequencies.push_back(0.5 * (left + right));
+    } else {
+        expansionFrequencies.reserve(static_cast<std::size_t>(pointCount));
+        for (int i = 0; i < pointCount; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(pointCount - 1);
+            expansionFrequencies.push_back(left + t * (right - left));
         }
     }
 
@@ -136,6 +139,7 @@ SweepResult MgaweSweep::run(const std::vector<double>& frequencies, const SweepC
             + (options_.hermitianProjection ? ", V^H" : ", V^T"));
     }
     if (ctx.fullSMatrix) return runMatrix(frequencies, expansionFrequencies, ctx);
+    const detail::BacksolveWindow work(ctx.solver);
     const int dim = build(expansionFrequencies, frequencies, ctx.solver, solverCfg);
     if (options_.adaptive) {
         std::ostringstream summary;
@@ -186,6 +190,7 @@ SweepResult MgaweSweep::run(const std::vector<double>& frequencies, const SweepC
                 (options_.hermitianProjection ? "_hermitian" : "_transpose");
         }
         diag.localOrders = localOrders_;
+        work.report(diag);
         diag.stoppingReason = options_.adaptive
             ? (adaptiveConverged_ ? "residual_tolerance" : "expansion_budget_or_no_unused_point")
             : "fixed_expansion_points";
@@ -196,18 +201,12 @@ SweepResult MgaweSweep::run(const std::vector<double>& frequencies, const SweepC
             diag.trueResidualTolerance = options_.trueResidualTolerance;
             diag.residualSamples = std::move(residualSamples_);
             diag.unmetFrequenciesHz = std::move(unmetFrequenciesHz_);
-            if (const auto* factorized = dynamic_cast<const linalg::IFactorizedSparseSolver*>(&ctx.solver)) {
-                const auto stats = factorized->factorizationStatistics();
-                diag.factorizedRhsSolveCount = stats.factorizedRhsSolveCount;
-                diag.factorizedSolveCallCount = stats.factorizedSolveCallCount;
-                diag.batchRhsMax = stats.batchRhsMax;
-            }
         }
         if (const auto tolerance = options_.reportedTrueResidualTolerance) {
             diag.residualSamples.reserve(frequencies.size());
             for (double frequency : frequencies) {
                 diag.residualSamples.push_back(fastsweep::losslessResiduals(project_, portModeSolver_,
-                    affine_, frequency, reconstructField(frequency),
+                    *affine_, frequency, reconstructField(frequency),
                     options_.chebyshev ? nullptr : polynomialAt(frequency)));
             }
             fastsweep::assessTrueResidual(diag, frequencies, *tolerance);
@@ -234,7 +233,7 @@ SweepResult MgaweSweep::run(const std::vector<double>& frequencies, const SweepC
 }
 
 const MgaweSweep::PortTaylorSeries* MgaweSweep::polynomialAt(double frequencyHz) const {
-    return mgawe::selectPolynomial(affine_, polynomials_, frequencyHz, options_.useLastPolynomial);
+    return mgawe::selectPolynomial(*affine_, polynomials_, frequencyHz, options_.useLastPolynomial);
 }
 
 const MgaweSweep::PortTaylorSeries* MgaweSweep::requirePolynomialAt(double frequencyHz) const {
@@ -248,9 +247,9 @@ const MgaweSweep::PortTaylorSeries* MgaweSweep::requirePolynomialAt(double frequ
 }
 
 SParameterPoint MgaweSweep::evaluate(double frequencyHz) const {
-    if (!ready_) return SParameterPoint{frequencyHz};
+    if (!ready()) return SParameterPoint{frequencyHz};
     if (options_.adaptiveTrueResidual
-        && !fastsweep::hasLosslessExcitation(project_, portModeSolver_, affine_, frequencyHz)) {
+        && !fastsweep::hasLosslessExcitation(project_, portModeSolver_, *affine_, frequencyHz)) {
         return SParameterPoint{frequencyHz};
     }
     const auto* series = requirePolynomialAt(frequencyHz);
@@ -264,9 +263,10 @@ SParameterPoint MgaweSweep::evaluate(double frequencyHz) const {
 }
 
 std::vector<MgaweSweep::Complex> MgaweSweep::reconstructField(double frequencyHz) const {
+    if (!ready()) throw std::runtime_error("MgaweSweep: field reconstruction requires a built model");
     if (options_.adaptiveTrueResidual
-        && !fastsweep::hasLosslessExcitation(project_, portModeSolver_, affine_, frequencyHz)) {
-        return mgawe::Vector(affine_.K.size());
+        && !fastsweep::hasLosslessExcitation(project_, portModeSolver_, *affine_, frequencyHz)) {
+        return mgawe::Vector(affine_->K.size());
     }
     const auto* series = requirePolynomialAt(frequencyHz);
     if (options_.chebyshev) {

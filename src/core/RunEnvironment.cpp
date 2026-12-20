@@ -1,4 +1,5 @@
 #include "bpfem/core/RunEnvironment.hpp"
+#include "ReportFormatting.hpp"
 
 #include "bpfem/core/Logger.hpp"
 
@@ -34,7 +35,7 @@ std::string queryCpuBrand() {
 #if defined(_WIN32) || defined(__GNUC__)
   #if defined(_MSC_VER)
     int cpuInfo[4] = {-1};
-    __cpuid(cpuInfo, 0x80000000);
+    __cpuid(cpuInfo, static_cast<int>(0x80000000U));
     const unsigned maxExt = static_cast<unsigned>(cpuInfo[0]);
     if (maxExt < 0x80000004U) {
         return "n/a";
@@ -42,7 +43,7 @@ std::string queryCpuBrand() {
     char brand[0x40] = {};
     for (unsigned i = 0; i < 3; ++i) {
         __cpuid(cpuInfo, static_cast<int>(0x80000002U + i));
-        std::memcpy(brand + i * 16, cpuInfo, sizeof(cpuInfo));
+        std::memcpy(brand + i * std::size_t{16}, cpuInfo, sizeof(cpuInfo));
     }
     // The brand string is space-padded; trim leading whitespace.
     std::string s(brand);
@@ -58,10 +59,10 @@ std::string queryCpuBrand() {
 
 std::string queryHostName() {
 #if defined(_WIN32)
-    char buf[MAX_COMPUTERNAME_LENGTH + 1] = {};
-    DWORD sz = sizeof(buf);
-    if (GetComputerNameA(buf, &sz)) {
-        return std::string(buf);
+    wchar_t buf[MAX_COMPUTERNAME_LENGTH + 1] = {};
+    DWORD sz = MAX_COMPUTERNAME_LENGTH + 1;
+    if (GetComputerNameW(buf, &sz)) {
+        return std::filesystem::path(buf).u8string();
     }
 #elif defined(__linux__)
     char buf[256] = {};
@@ -74,25 +75,13 @@ std::string queryHostName() {
 
 std::string queryOsDescription() {
 #if defined(_WIN32)
-    OSVERSIONINFOEXA info{};
-    info.dwOSVersionInfoSize = sizeof(info);
-    // GetVersionExA is deprecated and lies about >= Win 8.1, but for log-
-    // header purposes the major.minor + build is enough; we explicitly
-    // ignore the deprecation warning here.
-    #pragma warning(push)
-    #pragma warning(disable: 4996)
-    if (GetVersionExA(reinterpret_cast<OSVERSIONINFOA*>(&info))) {
-        std::ostringstream out;
-        out << "Windows " << info.dwMajorVersion << "." << info.dwMinorVersion
-            << " build " << info.dwBuildNumber;
-        return out.str();
-    }
-    #pragma warning(pop)
-    return "Windows (unknown version)";
+    // GetVersionEx is affected by the application manifest and can report
+    // Windows 8 on a newer system. Do not label it as the installed OS.
+    return "Windows";
 #elif defined(__linux__)
     utsname u{};
     if (uname(&u) == 0) {
-        std::ostringstream out;
+        auto out = report::checkedStream();
         out << u.sysname << " " << u.release;
         return out.str();
     }
@@ -109,12 +98,12 @@ std::string queryMemoryDescription() {
     MEMORYSTATUSEX info{};
     info.dwLength = sizeof(info);
     if (GlobalMemoryStatusEx(&info)) {
-        std::ostringstream out;
-        const double totalGb = info.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
-        const double availGb = info.ullAvailPhys / (1024.0 * 1024.0 * 1024.0);
+        auto out = report::checkedStream();
+        const double totalGb = static_cast<double>(info.ullTotalPhys) / (1024.0 * 1024.0 * 1024.0);
+        const double availGb = static_cast<double>(info.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0);
         out.setf(std::ios::fixed);
         out.precision(2);
-        out << totalGb << " GB total, " << availGb << " GB available";
+        out << totalGb << " GiB total, " << availGb << " GiB available";
         return out.str();
     }
 #elif defined(__linux__)
@@ -129,11 +118,11 @@ std::string queryMemoryDescription() {
         }
     }
     if (memTotalKb > 0) {
-        std::ostringstream out;
+        auto out = report::checkedStream();
         out.setf(std::ios::fixed);
         out.precision(2);
-        out << (memTotalKb / (1024.0 * 1024.0)) << " GB total, "
-            << (memAvailKb / (1024.0 * 1024.0)) << " GB available";
+        out << (memTotalKb / (1024.0 * 1024.0)) << " GiB total, "
+            << (memAvailKb / (1024.0 * 1024.0)) << " GiB available";
         return out.str();
     }
 #endif
@@ -141,7 +130,7 @@ std::string queryMemoryDescription() {
 }
 
 std::string queryRuntimeDescription() {
-    std::ostringstream out;
+    auto out = report::checkedStream();
 #ifdef BPFEM_USE_MKL
     char mklVersion[256] = {};
     mkl_get_version_string(mklVersion, sizeof(mklVersion));
@@ -158,7 +147,7 @@ std::string queryRuntimeDescription() {
 }
 
 std::string queryBuildString() {
-    std::ostringstream out;
+    auto out = report::checkedStream();
 #if defined(_MSC_VER)
     out << "MSVC " << (_MSC_VER / 100) << "." << (_MSC_VER % 100);
 #elif defined(__clang__)
@@ -181,6 +170,15 @@ std::string queryBuildString() {
     out << " / BPFEM_USE_MKL=OFF";
 #endif
 
+#ifdef BPFEM_USE_MUMPS
+    out << " / BPFEM_USE_MUMPS=ON";
+#ifdef BPFEM_MUMPS_HEADER_VERSION
+    out << " (headers " << BPFEM_MUMPS_HEADER_VERSION << ")";
+#endif
+#else
+    out << " / BPFEM_USE_MUMPS=OFF";
+#endif
+
 #ifdef BPFEM_OUTPUT_PARAVIEW
     out << " / BPFEM_OUTPUT_PARAVIEW=ON";
 #else
@@ -191,7 +189,7 @@ std::string queryBuildString() {
 }
 
 std::string joinCommandLine(int argc, char** argv) {
-    std::ostringstream out;
+    auto out = report::checkedStream();
     for (int i = 0; i < argc; ++i) {
         if (i > 0) out << ' ';
         const std::string a = argv[i];
@@ -210,6 +208,7 @@ std::string joinCommandLine(int argc, char** argv) {
 
 RunEnvironment captureRunEnvironment(int argc, char** argv) {
     RunEnvironment env;
+    for (int i = 0; i < argc; ++i) env.arguments.emplace_back(argv[i]);
     env.solverVersion = "bp_fem_solver 2026R1";
     env.buildString = queryBuildString();
     env.runtimeString = queryRuntimeDescription();
@@ -217,15 +216,15 @@ RunEnvironment captureRunEnvironment(int argc, char** argv) {
     env.osDescription = queryOsDescription();
     {
         const std::string brand = queryCpuBrand();
-        std::ostringstream cpuOut;
+        auto cpuOut = report::checkedStream();
         cpuOut << brand << ", " << std::thread::hardware_concurrency() << " logical cores";
         env.cpuDescription = cpuOut.str();
     }
     env.memoryDescription = queryMemoryDescription();
     env.commandLine = joinCommandLine(argc, argv);
     try {
-        env.workingDirectory = std::filesystem::current_path().string();
-    } catch (...) {
+        env.workingDirectory = std::filesystem::current_path().u8string();
+    } catch (const std::filesystem::filesystem_error&) {
         env.workingDirectory = "n/a";
     }
     return env;

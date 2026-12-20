@@ -8,9 +8,11 @@
 #include "bpfem/fem/FEMAssembler.hpp"
 #include "bpfem/fem/PortModeSolver.hpp"
 #include "bpfem/linalg/ISparseSolver.hpp"
+#include "bpfem/linalg/IFactorizedSparseSolver.hpp"
 #include "bpfem/sweep/ISweepStrategy.hpp"
 
 #include <complex>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -66,7 +68,7 @@ public:
     double expansionFrequency() const { return expansionFrequencyHz_; }
 
     // 指示离线模型是否已构造完成。
-    bool ready() const { return ready_; }
+    bool ready() const { return ready_ && affine_ != nullptr; }
 
     // 返回成功保留的左右 Lanczos 列数总和。
     int retainedColumns() const { return retainedColumns_; }
@@ -131,8 +133,12 @@ private:
     double orthogonalizationSec_ = 0.0;
     double poleDecompositionSec_ = 0.0;
     double romProjectionSec_ = 0.0;
+    linalg::FactorizationStatistics backsolves_;
 
-    FEMAssembler::AffineSystem affine_;
+    // GalerkinReducedModel borrows the affine system. Give each build a
+    // stable address across sweep copies and moves. A rebuild replaces this
+    // handle rather than modifying a system used by an older projection.
+    std::shared_ptr<FEMAssembler::AffineSystem> affine_;
     std::vector<std::vector<Complex>> portVectors_;
     std::vector<LocalPadeModel> localModels_;
     fastsweep::GalerkinReducedModel projection_;

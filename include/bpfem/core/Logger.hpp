@@ -22,8 +22,7 @@ struct MemoryStats {
 
 MemoryStats queryProcessMemory();
 
-// Format a byte count using kB / MB / GB units with 2 decimals. "1.50 GB",
-// "234.50 MB", "12.30 kB".
+// Format a byte count using KiB / MiB / GiB units with 2 decimals.
 std::string formatBytes(std::size_t bytes);
 
 // Tee logger: every banner / info / phase line is written both to a console
@@ -57,7 +56,7 @@ public:
     };
 
     explicit Logger(std::ostream& consoleStream);
-    ~Logger();
+    ~Logger() noexcept;
 
     Logger(const Logger&) = delete;
     Logger& operator=(const Logger&) = delete;
@@ -108,6 +107,7 @@ public:
     // separate .crash.log next to the main log. Safe to call inside
     // catch(std::exception). Returns true iff the file was successfully
     // written.
+    // Paths passed as byte strings use UTF-8, including on Windows.
     bool writeCrashDump(const std::string& crashLogPath, const std::string& whatMessage);
 
 private:

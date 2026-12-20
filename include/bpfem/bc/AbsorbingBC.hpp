@@ -11,9 +11,7 @@ namespace fem::bc {
 //   n x curl(E) + j k_0 (n x (n x E)) = 0  on faces tagged absorbing
 // which adds a surface mass-like rank-N operator to the system.
 //
-// Status: NOT IMPLEMENTED. Constructing it is a no-op; calling apply()
-// throws. Filed in this PR so future work has a concrete file to extend
-// without reshuffling the BC factory.
+// Status: NOT IMPLEMENTED. Direct and affine assembly both throw.
 class AbsorbingBC : public IBoundaryCondition {
 public:
     AbsorbingBC() = default;
@@ -24,6 +22,9 @@ public:
 
     void declareSparsity(SparsePatternBuilder& builder,
                          const AssemblyContext& ctx) const override;
+
+    std::vector<AffinePortContribution> affineContributions(
+        const AssemblyContext& ctx) const override;
 
     const char* name() const override { return "AbsorbingBC"; }
 };

@@ -4,9 +4,9 @@
 
 ## 1. 现状
 
-- **几何输入**：无 CAD，依赖手动准备 `current.ngmesh`。
-- **网格**：仅四面体一阶单元；背景体被 `NGMeshParser` 移除。
-- **网格质量**：未计算单元品质（aspect ratio、shape factor、min dihedral angle）。
+- 从 [AEDT 与配套 NGMesh](../engineering-reference.md)导入。网格路径由 `--mesh` 指定，仓库根 `current.ngmesh` 对应 `IOStructure.aedt`。以下几何核、内置剖分和 `--mesh-report` 属于早期提案。
+- [网格解析](../../src/io/NGMeshParser.cpp)读取直边四面体，过滤背景并核对保留的表面。几何阶次与 `--basis-order` 的场近似阶次分开理解。
+- 已有[几何与拓扑校验](../primitives/mesh.md)。拟议的长宽比、形状因子和最小二面角报告另列为研究项。
 - **自适应**：无。
 - **曲面/曲边**：无（影响曲面共形结构精度）。
 
@@ -82,7 +82,7 @@ h / p / hp 细化               │
 ## 6. 网格诊断
 
 - 新增 `--mesh-report result/mesh_report.json`：包含点数、四面体数、min/max edge length、aspect ratio 直方图、退化单元列表。
-- 在 *AEDTParser* 加载完成后立即对比 AEDT port faceId 与网格 facetId，发现不匹配立刻报错（当前可能在求解阶段才被发现）。
+- [模型构建](../../src/app/ModelBuilder.cpp)已在求解前调用[端口面映射](../../src/io/PortFaceResolver.cpp)。`facetId` 标识网格面组，工程 `faceId` 经面组信息关联。不得要求两个编号数值相等。
 
 ## 7. 任务清单
 

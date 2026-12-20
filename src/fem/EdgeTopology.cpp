@@ -2,9 +2,9 @@
 #include "bpfem/core/RunProfile.hpp"
 
 #include "bpfem/core/Math.hpp"
-#include "bpfem/core/MeshValidation.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace fem {
@@ -95,7 +95,7 @@ std::pair<int, int> EdgeTopology::edgeDofsForNodes(int aNode, int bNode) const {
 }
 
 std::array<int, 2> EdgeTopology::faceFirstDofsForNodes(int aNode, int bNode, int cNode) const {
-    const auto it = faceIndex_.find(faceKey(aNode, bNode, cNode));
+    const auto it = faceIndex_.find(triangleKey({aNode, bNode, cNode}));
     if (it == faceIndex_.end()) {
         return {{-1, -1}};
     }
@@ -169,6 +169,8 @@ int EdgeTopology::addEdge(int aNode, int bNode) {
     edge.v0 = lo;
     edge.v1 = hi;
     edge.length = norm(p1 - p0);
+    if (nextDof_ > std::numeric_limits<int>::max() - (basisOrder_ + 1))
+        throw std::overflow_error("Edge DOF count exceeds int");
     edge.zeroDof = nextDof_++;
     if (basisOrder_ >= 1) {
         edge.firstDof = nextDof_++;
@@ -179,15 +181,15 @@ int EdgeTopology::addEdge(int aNode, int bNode) {
 }
 
 int EdgeTopology::addFace(int aNode, int bNode, int cNode) {
-    const auto key = faceKey(aNode, bNode, cNode);
+    const auto key = triangleKey({aNode, bNode, cNode});
     const auto it = faceIndex_.find(key);
     if (it != faceIndex_.end()) {
         return it->second;
     }
-    std::array<int, 3> nodes{{aNode, bNode, cNode}};
-    std::sort(nodes.begin(), nodes.end());
+    if (nextDof_ > std::numeric_limits<int>::max() - 2)
+        throw std::overflow_error("First-order face DOF count exceeds int");
     FaceInfo face;
-    face.vertices = nodes;
+    face.vertices = key;
     face.firstDofs[0] = nextDof_++;
     face.firstDofs[1] = nextDof_++;
     const int index = static_cast<int>(faces_.size());
@@ -200,17 +202,6 @@ std::uint64_t EdgeTopology::edgeKey(int aNode, int bNode) {
     const int lo = std::min(aNode, bNode);
     const int hi = std::max(aNode, bNode);
     return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(lo)) << 32U) | static_cast<std::uint32_t>(hi);
-}
-
-std::uint64_t EdgeTopology::faceKey(int aNode, int bNode, int cNode) {
-    std::array<int, 3> nodes{{aNode, bNode, cNode}};
-    std::sort(nodes.begin(), nodes.end());
-    std::uint64_t seed = 1469598103934665603ULL;
-    for (int node : nodes) {
-        seed ^= static_cast<std::uint32_t>(node);
-        seed *= 1099511628211ULL;
-    }
-    return seed;
 }
 
 }  // namespace fem

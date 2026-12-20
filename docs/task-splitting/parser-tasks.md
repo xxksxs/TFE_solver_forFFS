@@ -1,32 +1,17 @@
-# 解析器任务
+# AEDT 与 NGMesh 解析任务
 
-## 目标
+## 先定位输入
 
-新增或修复 AEDT、NGMesh 输入文件中的数据解析。
+- [工程与网格配对](../cli-reference.md#配对清单)应能追溯设计、频段、单位和文件身份。AEDT 可能含二进制段，保留原字节。根目录的 `current.ngmesh` 要配 `IOStructure.aedt`。
+- 先从[工程类型](../../include/bpfem/core/Types.hpp)和[网格约定](../primitives/mesh.md)确定字段含义，再按归属核对 [AEDT](../../src/io/AEDTParser.cpp)、[材料解析](../../src/io/AedtMaterials.cpp)和 [NGMesh](../../src/io/NGMeshParser.cpp)。端口面与体的关系还要看[面映射](../../src/io/PortFaceResolver.cpp)及[模型构建](../../src/app/ModelBuilder.cpp)。
+- 对缺省、输入非法、当前不支持三种情况分别检查。留意重复面、孤立表面、未解析的激励、材料歧义和数量级错误。共享类型变动时核对端口、装配与场恢复的使用者。
 
-## 优先阅读文件
+## 核验
 
-- `../../include/bpfem/core/Types.hpp`
-- `../../src/io/AEDTParser.cpp`
-- `../../src/io/NGMeshParser.cpp`
-- `../primitives/README.md`
-- `../primitives/mesh.md`
-
-## 可能修改文件
-
-- `../../include/bpfem/core/Types.hpp`
-- `../../src/io/AEDTParser.cpp`
-- `../../src/io/NGMeshParser.cpp`
-
-## 验证命令
+在已构建的 Release 目录 `$build` 上，从仓库根目录运行以下检查。
 
 ```powershell
-.\build\Release\bp_fem_solver.exe --max-sweep-points 1
+ctest --test-dir $build -C Release -R '^(io_parser_tests|application_tests)$' --output-on-failure --no-tests=error
 ```
 
-## 风险提示
-
-- 不要静默改变单位解释。
-- 解析默认值必须明确。
-- 共享类型变化后必须更新下游消费者。
-- faceId 解析变化会影响端口和 PEC 边界。
+[解析夹具](../../tests/io_parser_tests.cpp)应覆盖正常输入与冲突反例。再从[最小配对工程](../validation/minimum-run.md)或本次工程核对有效四面体数、单位、端口及其朝向和赋材。文件都能打开仍需核实是否来自同一模型。

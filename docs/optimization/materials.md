@@ -2,11 +2,11 @@
 
 本文给出从"标量、各向同性、频率独立"到商业级材料库的演进路线。
 
-## 1. 现状
+## 1. 本版材料与候选模型
 
-`Material` 仅含 `relativePermittivity / relativePermeability / conductivity`，三者皆为标量、实数、频率独立。`FEMAssembler` 通过 `materialForBody(int)` 拿到当前体单元的 ε_r、μ_r、σ。损耗仅靠 σ 体导率项给出。
+[Material](../../include/bpfem/core/Types.hpp)保存常数标量相对介电常数、相对磁导率、体电导率以及电、磁损耗角正切。[体材料映射](../../src/fem/MaterialAssignment.cpp)按有效体查找材料。[普通 Direct](../algorithms/direct.md)的体方程包含这些损耗，显式 TFE 和无损仿射近似仍受各自的材料限制。波端口要求截面均匀无损。请按[材料与单位核查](../validation/material-units.md)分别检查截面和内部各体。
 
-这种模型只能正确描述**无色散均质介质 + 弱有耗导体内部**，对铁氧体、各向异性陶瓷、薄层金属、Drude/Lorentz 金属、温度敏感材料等都不适用。
+下列材料族、数据结构和验收值来自早期扩展方案。复数材料系数与一般张量或频率插值材料是不同的能力。现行损耗符号与相对量的换算见[体材料](../primitives/physical.md#体材料)。
 
 ## 2. 目标材料族
 
@@ -23,7 +23,7 @@
 | 非线性 | 强场 | ε(E), 三阶 χ(3) |
 | 复合 / 频率插值 | 实验数据 | (f, ε', ε'', μ', μ'') 表 |
 
-## 3. 数据契约（`include/bpfem/core/Types.hpp`）
+## 3. 候选数据结构
 
 ```cpp
 enum class MaterialModel {
@@ -69,8 +69,8 @@ struct Material {
 ## 4. 装配层影响
 
 - `FEMAssembler` 中所有 `eps * I`、`mu * I` 替换为 `evaluateMaterialTensor(material, frequencyHz)`。
-- 各向异性 ε / μ 张量会破坏复对称性 → `MklPardisoSolver` 必须切换到 *complex non-symmetric* 路径（`mtype = 13`）。这是从 Phase 1 末或 Phase 2 起必须支持的双路径。
-- 体导率与色散一起出现时，要按 `evaluateComplexEpsilon(material, ω) = ε(ω) − jσ/ω` 合并，避免双重损耗。
+- 原建议为非对称问题增加 `mtype = 13` 路径。能否沿用复对称上三角要看离散算子是否满足 $A^T=A$。互易的对称张量仍可能满足该条件。若不满足，须同时调整[装配和矩阵存储](solvers-and-sweeps.md#2-直接法与存储)、矩阵乘、求解与投影。
+- 拟议色散模型与电导率合并时，绝对介电常数的电导率项为 $-j\sigma/\omega$。按本工程的相对介电常数表示则为 $-j\sigma/(\omega\varepsilon_0)$。需核实原始数据是否已含相同损耗。
 - 旋磁材料的 μ 张量会带来 *非对称* 矩阵，需要单独的本征求解器配合圆极化分量。
 
 ## 5. 色散扫频策略
@@ -81,7 +81,7 @@ struct Material {
 
 ## 6. AEDT 解析层影响
 
-`AEDTParser::parseMaterials` 当前只取标量。需要扩展：
+[材料解析](../../src/io/AedtMaterials.cpp)读取标量，以下为拟扩展的输入类型。
 
 - 支持 AEDT 中 *FrequencyDependent dataset*。
 - 支持 *Anisotropic* 张量 (`relative_permittivity[1,1] ... [3,3]`)。

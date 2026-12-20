@@ -1,16 +1,20 @@
 #pragma once
 
 #include "bpfem/core/Types.hpp"
-#include "bpfem/fem/EdgeTopology.hpp"
-#include "bpfem/fem/PortModeSolver.hpp"
 #include "bpfem/linalg/SparseMatrix.hpp"
 
 #include <complex>
 #include <cstddef>
 #include <optional>
+#include <stdexcept>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+namespace fem {
+class EdgeTopology;
+class PortModeSolver;
+}
 
 namespace fem::bc {
 
@@ -35,12 +39,17 @@ struct AssemblyContext {
 // sets that FEMAssembler::sparsityPattern is filling in. Each BC adds the
 // (row, col) pairs its `apply` will later write to. Constrained rows or
 // columns are silently dropped, matching FEMAssembler's existing rule.
+// Keep at least n row sets alive for the builder's lifetime.
 class SparsePatternBuilder {
 public:
     SparsePatternBuilder(std::size_t n,
                          std::vector<std::unordered_set<int>>& columnsByRow,
                          const std::unordered_set<int>& constrainedDofs)
-        : n_(n), columnsByRow_(columnsByRow), constrainedDofs_(constrainedDofs) {}
+        : n_(n), columnsByRow_(columnsByRow), constrainedDofs_(constrainedDofs) {
+        if (columnsByRow.size() < n) {
+            throw std::invalid_argument("Sparse pattern has fewer row sets than its dimension");
+        }
+    }
 
     // Declares a non-zero at (row, col). The pair is stored upper-triangular
     // (smaller index in the row), matching SparseMatrix's storage. Pairs with
@@ -65,13 +74,13 @@ private:
 };
 
 // Sparse vector contribution that an additive port-style boundary makes to the
-// frequency-independent affine decomposition consumed by ALPS. A single
-// physical port may emit several of these (one per analytic mode in TFE
-// multi-mode). Only one entry per project port should carry
+// frequency-independent affine decomposition used by fast sweeps. A single
+// physical port may emit several of these (one per numerical mode in legacy
+// multi-mode TFE). At most one entry per project port should carry
 // `isExcitationMode = true`.
 struct AffinePortContribution {
     std::vector<std::pair<int, double>> coupling;  // m_p as (dof, weight)
-    double cutoffSquared = 0.0;                    // k_{c,p}^2
+    double cutoffSquared = 0.0;                    // cutoff in free-space k0 squared
     int faceId = -1;
     int projectPortIndex = -1;
     bool isExcitationMode = false;
@@ -80,7 +89,7 @@ struct AffinePortContribution {
 // Abstract boundary condition that contributes additively to the FEM system.
 //
 // Concrete kinds (status):
-//   - WavePortBC          implemented; replaces FEMAssembler::applyWavePorts
+//   - WavePortBC          implemented for additive port loading
 //   - AbsorbingBC         placeholder skeleton (1st-order ABC)
 //   - ImpedanceBC         placeholder skeleton (Z_s surface impedance)
 //   - FiniteConductorBC   placeholder skeleton (Leontovich SIBC)
@@ -100,15 +109,14 @@ public:
                        const AssemblyContext& ctx) const = 0;
 
     // Declare every (row, col) pair `apply` will later write to, before the
-    // CSR pattern is finalized. Skipping this step is allowed but kills
-    // PARDISO's symbolic-factorization cache reuse across frequency points.
+    // CSR pattern is finalized. Writes outside the fixed graph throw.
+    // A no-op is valid only if no additional couplings are needed.
     virtual void declareSparsity(SparsePatternBuilder& builder,
                                  const AssemblyContext& ctx) const = 0;
 
-    // For ALPS / fast-sweep MOR. Boundaries that decompose into rank-1 port
-    // operators with frequency-independent shape report their port pieces
-    // here; ABC / SIBC etc. that don't fit the affine form return an empty
-    // vector. Default = empty.
+    // Report rank-1 port terms with frequency-independent shape for fast
+    // sweeps. The default contributes no terms. A boundary whose operator
+    // would be lost must reject affine assembly, as the built-in placeholders do.
     virtual std::vector<AffinePortContribution> affineContributions(
         const AssemblyContext& ctx) const {
         (void)ctx;

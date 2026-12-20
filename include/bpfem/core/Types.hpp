@@ -146,6 +146,9 @@ struct SParameterMatrixPoint {
     double frequencyHz = 0.0;
     // Entry (receive, incident) is values[incident * portCount + receive].
     std::vector<std::complex<double>> values;
+
+    static SParameterMatrixPoint zeros(double frequencyHz, std::size_t ports);
+    void setColumn(std::size_t incident, const std::vector<std::complex<double>>& column);
 };
 
 }  // namespace fem

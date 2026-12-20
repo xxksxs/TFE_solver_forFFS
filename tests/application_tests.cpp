@@ -1,8 +1,10 @@
 #include "bpfem/app/Application.hpp"
+#include "TestWorkspace.hpp"
 #include "../src/app/CommandLine.hpp"
 #include "bpfem/core/EnvironmentValue.hpp"
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/core/RunEnvironment.hpp"
+#include "bpfem/core/JsonFormatting.hpp"
 #include "bpfem/core/RunReport.hpp"
 #include "bpfem/core/SimulationConfig.hpp"
 #include "bpfem/factory/SparseSolverFactory.hpp"
@@ -17,7 +19,9 @@
 
 #include <complex>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -45,7 +49,123 @@ fem::Options parse(std::vector<std::string> arguments) {
     return fem::parseOptions(static_cast<int>(argv.size()), argv.data());
 }
 
+void checkMetadataEncoding() {
+    const std::string name = u8"测量 Ω \U0001f4d0";
+    require(fem::text::validUtf8(name) && fem::report::jsonEscape(name) == name,
+            "Valid Unicode changed in JSON");
+    for (const std::string s : {"\x80", "\xc0\x80", "\xe0\x80\x80", "\xe4\x80", "\xed\xa0\x80",
+                                "\xf0\x80\x80\x80", "\xf4\x90\x80\x80", "\xff", "\xc3!"}) {
+        require(!fem::text::validUtf8(s), "Malformed UTF-8 accepted");
+        require(fem::text::validUtf8(fem::report::jsonEscape(s)), "Invalid diagnostic JSON");
+    }
+}
+
+void checkPublicationEvidence() {
+    const auto root = bpfem_test::fixtureRoot() / "evidence";
+    fem::RunReport r;
+    r.sweepStrategyName = "wcawe";
+    r.schema = 4;
+    r.sMatrixPorts.resize(2);
+    r.matrixFields.push_back({1, 9e9, "fields/incident_1/field_1.vtu"});
+    const auto put = [&](const char* file, const char* contents = "data") {
+        const auto path = root / file;
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary);
+        out << contents;
+        out.close();
+        require(out.good(), "Cannot prepare sidecar fixture");
+    };
+    const auto reject = [&](const char* missing) {
+        try {
+            fem::captureRunSidecars(r, root);
+        } catch (const std::exception& e) {
+            require(std::string(e.what()).find(missing) != std::string::npos, e.what());
+            return;
+        }
+        throw std::runtime_error(std::string("Incomplete evidence passed: ") + missing);
+    };
+    for (const char* file : {"run.log", "timing.json", "diagnostics.json",
+                             "incident_1/diagnostics.json", "incident_1/basis_condition.csv"}) put(file);
+    reject("diagnostics.json");
+    put("incident_2/diagnostics.json");
+    reject("basis_condition.csv");
+    put("incident_2/basis_condition.csv");
+    reject("field_1.vtu");
+    put("fields/incident_1/field_1.vtu", "");
+    reject("field_1.vtu");
+    put("fields/incident_1/field_1.vtu");
+    fem::captureRunSidecars(r, root);
+    require(r.sidecarHashes.size() == 6, "Missing per-port sidecar hash");
+    put("run.log", "");
+    reject("run.log");
+    put("run.log");
+    fem::RunReport legacy;
+    legacy.sweepStrategyName = "direct";
+    legacy.legacyLastField = true;
+    r = std::move(legacy);
+    reject("field_last.vtu");
+    put("field_last.vtu");
+    fem::captureRunSidecars(r, root);
+
+    // A successful publication must still describe the bytes captured at export.
+    put("s_parameters.csv");
+    fem::captureRunOutputs(r, root / "s_parameters.csv");
+    put("s_parameters.csv", "changed");
+    reject("s_parameters.csv");
+    put("s_parameters.csv");
+
+    r = {};
+    r.sweepStrategyName = "vf";
+    r.schema = 4;
+    r.sMatrixPorts.resize(2);
+    r.options.emplace_back("vfSlope", "all");
+    put("fit_training_matrix.csv");
+    put("fit_validation_matrix.csv");
+    const auto capture = [&] {
+        fem::captureVfRunOutputs(r, root, true, "");
+    };
+    capture();
+    reject("vf_model.json");
+    put("vf_model.json");
+    capture();
+    reject("fit_slope_matrix.csv");
+    put("fit_slope_matrix.csv");
+    capture();
+    reject("vf_slope_stats.csv");
+    put("vf_slope_stats.csv");
+    put("fit_probe_matrix.csv");
+    capture();
+    fem::captureRunSidecars(r, root);
+    put("vf_model.json", "changed");
+    reject("vf_model.json");
+    put("vf_model.json");
+    put("fit_probe_matrix.csv", "changed");
+    reject("fit_probe_matrix.csv");
+}
+
 void checkCommandLine() {
+    using namespace fem;
+    for (const auto name : {"direct", "mumps", "auto", "gmres", "bicgstab"}) {
+        const auto opts = parse({"--linear-solver", name, "--precon", "jacobi"});
+        const auto kind = factory::resolvedSolverKind(opts.linearSolver);
+        if (opts.linearSolver == LinearSolverKind::Auto) {
+#ifdef BPFEM_USE_MKL
+            require(kind == LinearSolverKind::Direct, "Auto must use PARDISO with oneMKL");
+#else
+            require(kind == LinearSolverKind::BiCGStab, "Auto must use BiCGStab without oneMKL");
+#endif
+        }
+        const auto expected = kind == LinearSolverKind::Direct || kind == LinearSolverKind::Mumps
+            ? PreconditionerKind::None : PreconditionerKind::Jacobi;
+        require(opts.preconditioner == PreconditionerKind::Jacobi &&
+                factory::effectivePreconditioner(opts) == expected, "Requested and actual preconditioner conflated");
+    }
+    auto invalidStrategy = parse({});
+    invalidStrategy.sweepStrategy = static_cast<SweepStrategy>(1234);
+    bool invalidRejected = false;
+    try { (void)factory::makeSweepStrategy(invalidStrategy); }
+    catch (const std::invalid_argument&) { invalidRejected = true; }
+    require(invalidRejected, "An unknown strategy silently started Direct");
     const auto defaults = parse({});
     require(defaults.sweepStrategy == fem::SweepStrategy::Direct && defaults.preferFullSMatrix
             && defaults.portMethod == fem::PortMethod::Numerical && defaults.basisOrder == 0
@@ -61,7 +181,20 @@ void checkCommandLine() {
     fem::fillReportFromEnvironment(report, {}, options);
     const std::map<std::string, std::string> fields(report.options.begin(), report.options.end());
     require(report.schema == 4 && fields.at("sweepStrategy") == "wcawe" && fields.at("sweepPoints") == "7"
-            && fields.at("wcaweOrder") == "16", "Run metadata does not match the parsed options");
+            && fields.at("wcaweOrder") == "16" && fields.at("matrixFieldsRequested") == "true"
+            && fields.at("fieldIncidentChannel") == "2", "Run metadata does not match the parsed options");
+    fem::Options vf;
+    vf.sweepStrategy = fem::SweepStrategy::Vf;
+    vf.vfDiagnostic = "derivative";
+    vf.vfDiagnosticFrequenciesHz = {9e9, 9.00000000025e9};
+    fem::fillReportFromEnvironment(report, {}, vf);
+    const std::map<std::string, std::string> vfReport(report.options.begin(), report.options.end());
+    require(vfReport.at("vfDiagnosticFrequenciesHz") == "9000000000,9000000000.25",
+            "VF diagnostic grid lost exact frequency values");
+    fem::fillReportFromEnvironment(report, {}, parse({"--s-output", "legacy"}));
+    require(report.schema == 3 && report.options.size() ==
+            (std::map<std::string, std::string>(report.options.begin(), report.options.end())).size(),
+            "Repeated report setup retained matrix schema or duplicate options");
     require(!parse({"--s-output", "legacy"}).preferFullSMatrix, "Legacy output no longer overrides auto-selection");
     for (const auto& sweep : {"direct", "mgawe"}) {
         std::vector<std::string> args{"--sweep", sweep, "--port-method", "tfe",
@@ -120,7 +253,9 @@ void checkCommandLine() {
              {"--sweep","wcawe","--alps-model","block"}, {"--sweep","alps","--alps-model","pade","--alps-adaptive"},
              {"--sweep","alps","--alps-model","projected","--alps-adaptive"},
              {"--sweep", "awe", "--s-output", "matrix"}, {"--sweep-points", "2.5"},
-             {"--field-incident", "0"}, {"--vf-poles", "4"}, {"--tolerance", "nan"}}) {
+             {"--field-incident", "0"}, {"--vf-poles", "4"}, {"--tolerance", "nan"},
+             {"--tolerance", "-1"}, {"--tolerance", "0"}, {"--max-iterations", "-1"},
+             {"--max-iterations", "0"}}) {
         try {
             parse(args);
         } catch (const std::runtime_error&) {
@@ -252,6 +387,65 @@ void checkEnvironmentRead() {
 #endif
     require(snapshot == original && fem::detail::environmentValue(key).empty(),
             "Environment read truncated, normalized or retained a stale value");
+}
+
+#ifdef BPFEM_USE_MKL
+void checkPardisoScratchLifetime() {
+    // The previous run must not leave a path to its renamed staging
+    // directory in an embedding application's process environment.
+    constexpr auto name = "MKL_PARDISO_OOC_FILE_NAME";
+    const auto previous = fem::detail::environmentValue(name);
+    const auto dir = bpfem_test::fixtureRoot();
+    std::vector<std::string> args{"bp_fem_solver", "--linear-solver", "direct", "--pardiso-mode", "ooc",
+        "--aedt", (dir / "missing.aedt").u8string(), "--mesh", (dir / "missing.ngmesh").u8string(),
+        "--out", dir.u8string()};
+    std::vector<char*> argv;
+    for (auto& arg : args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
+    require(fem::runApplication(static_cast<int>(args.size()), argv.data()) == 1, "Missing project should fail");
+    require(fem::detail::environmentValue(name) == previous, "PARDISO scratch prefix leaked after failed import");
+}
+#endif
+
+void checkLoggerDestructor() {
+    // A throwing console during stack unwinding must not terminate the
+    // embedding process. A regression exits the test without a crash dialog.
+    const auto previous = std::set_terminate([] { std::_Exit(91); });
+    std::ostringstream sink;
+    sink.exceptions(std::ios::badbit);
+    {
+        fem::Logger log(sink);
+        log.phase("Failing console");
+        try {
+            sink.setstate(std::ios::badbit);
+        } catch (const std::ios_base::failure&) {
+            // Leave the sink in a failed state for the best-effort summary.
+        }
+    }
+    std::set_terminate(previous);
+}
+
+void checkBrokenConsole() {
+    const auto mask = std::cout.exceptions();
+    const auto state = std::cout.rdstate();
+    std::cout.exceptions(std::ios::badbit);
+    try {
+        std::cout.setstate(std::ios::badbit);
+    } catch (const std::ios_base::failure&) {
+        // The first attempt to print the banner will also fail.
+    }
+    char name[] = "bp_fem_solver";
+    char* args[] = {name, nullptr};
+    int result = -1;
+    try {
+        result = fem::runApplication(1, args);
+    } catch (...) {
+        // Restore the shared stream before reporting this failed boundary.
+    }
+    std::cout.exceptions(std::ios::goodbit);
+    std::cout.clear(state);
+    std::cout.exceptions(mask);
+    require(result == 1, "A secondary console exception escaped runApplication");
 }
 
 void checkStrategySelection() {
@@ -389,14 +583,19 @@ void checkModelLifetime(const std::filesystem::path& fixture) {
 
 int main(int argc, char** argv) {
     try {
+        checkMetadataEncoding();
+        checkPublicationEvidence();
         checkCommandLine();
         checkCommandLineCompatibility();
         checkHelpDispatch();
         checkEnvironmentRead();
+        checkLoggerDestructor();
+        checkBrokenConsole();
         checkStrategySelection();
         require(argc == 2 && std::filesystem::is_directory(argv[1]), "Missing rectangular guide fixture");
         checkVolumeAssembly(argv[1]);
 #ifdef BPFEM_USE_MKL
+        checkPardisoScratchLifetime();
         checkDirectFields(argv[1]);
         checkModelLifetime(argv[1]);
 #endif

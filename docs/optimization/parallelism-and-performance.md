@@ -4,13 +4,15 @@
 
 ## 1. 现状
 
-- **单元积分**由 [ElementData](../../src/fem/ElementIntegration.cpp) 完成。默认一个执行线程。仅在 `OMP_NUM_THREADS` 是可解析的单个无符号十进制数且至少为 2 时，线程预算取该值、硬件并发数、4 和 `floor(四面体数 / 2048)` 中的最小值，下限 1。未设置、零值、非法值或嵌套列表按单线程处理。该设置只说明 FEM 的预算，求解器线程还要核对 `MKL_NUM_THREADS`、运行库和 `run.json`。
+- **单元积分**由 [ElementData](../../src/fem/ElementIntegration.cpp) 完成。默认一个执行线程。仅在 `OMP_NUM_THREADS` 是可解析的单个无符号十进制数且至少为 2 时，线程预算取该值、硬件并发数、4 和 `floor(四面体数 / 2048)` 中的最小值，下限 1。未设置、零值、非法值或嵌套列表按单线程处理。MSVC 构建也对长度达到 32 字节的值使用单线程。该设置只说明 FEM 的预算，求解器线程还要核对 `MKL_NUM_THREADS`、运行库和 `run.json`。
 - **装配**按连续单元区间分配积分工作，各区间独占临时基与目标切片。主线程处理首段并按区间顺序收取其余结果，保留求积顺序和首个错误位置。所有任务在全局散射和求解前结束。CSR 散射及端口装配仍串行，避免同槽并发累加。早期记录的一阶 48k 四面体约 12 s 降至 1.5 s 来自几何缓存，不用于评价新增并行代码。
-- **求解**：`MklPardisoSolver` 内部 OpenMP 并行（取决于 oneAPI 配置）；`BiCGStabSolver` 全单线程。
-- **I/O**：`OutputWriter::writeVTU` 单线程写 ASCII，扫频时大模型 VTU 输出耗时占比可观。
+- **求解**要分别记录全局[稀疏后端](../architecture/solver-selection.md)、[迭代矩阵乘](../../src/linalg/IterativeOperator.cpp)与局部预条件。BiCGSTAB 或 GMRES 可选 oneMKL 稀疏乘，Schwarz 可调用局部直接法。仅凭迭代算法名称无法确认线程数。
+- **I/O** 由 [VTU 写出](../../src/post/VtuWriter.cpp)顺序输出 ASCII。基准需固定场开关、频率数、入射列和采样阶次。
 - **内存**按每元两个实对称上三角数组计算，零阶 336 字节，一阶 3360 字节，另计材料、拓扑、约束与全局矩阵。固定图使用[有序 CSR](../primitives/linear-algebra.md)，局部 K/M 共享一次查槽。积分复测与整机结果分列于[架构调整记录](../changes/2026-12-16-architecture.md)。
 
 运行记录 `run.json` 与 `timing.json` 中的 `profile` 按调用及入射列累计经过时间。嵌套调用的用时有重叠，未观测阶段记为 `null`。例如 WCAWE 校正右端计入了小型上三角运算，线性残差计入了稀疏矩阵乘。字段定义、计时边界与配对数据见 [WCAWE 分项计时和验证](../changes/2026-12-16-wcawe-performance.md)。
+
+核对[计时与内存定义](../primitives/output.md#时间与内存)后，再按[配对流程](solvers-and-sweeps.md#8-如何判断改进有效)记录复数误差、逐轮用时和进程峰值。阶段末的累计峰值无法直接定位分解阶段的内存开销。
 
 ## 2. 节点内并行（早期方案）
 
@@ -47,7 +49,7 @@
 ## 3. 多节点并行（Phase 3）
 
 - **MPI 抽象层**：新增 `parallel/Mpi.hpp`，仅在编译期开启。
-- **域分解 (DDM/FETI-DP)**：`solvers-and-sweeps.md` 第 4 节。
+- **域分解**的适用范围见[区域分解](solvers-and-sweeps.md#4-区域分解)，需区分重叠 Schwarz 预条件和分布式求解。
 - **频点并行**：把频点分批分给多个 MPI rank，各自调用 PARDISO；最简单也最有效。
 - **集合通信**：S 参数与远场量在 root 汇总。
 

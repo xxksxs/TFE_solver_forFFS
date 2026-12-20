@@ -1,4 +1,5 @@
 #include "bpfem/sweep/direct/DirectSweep.hpp"
+#include "bpfem/core/RunProfile.hpp"
 #include "ModalDirect.hpp"
 
 #include "bpfem/fastsweep/FastSweepDiagnostics.hpp"
@@ -36,6 +37,10 @@ SweepResult runDirectMatrix(const std::vector<double>& frequencies, const SweepC
     root.model = "unit_incident_s_matrix";
     std::vector<fastsweep::FastSweepDiagnostics> columns(n, root);
     for (double frequency : frequencies) {
+        // validateMatrixPorts above restricts this route to one mode per port.
+        const bool near = std::any_of(ctx.project.ports.begin(), ctx.project.ports.end(), [&](const auto& port) {
+            return nearModeCutoff(frequency, ctx.portModeSolver.solve(port.faceId).effectiveCutoffWavenumberSquared());
+        });
         auto sample = solveDirectMatrixSample(ctx, frequency,
             [&](std::size_t incident, const SolveResult& solve) {
                 if (ctx.onMatrixFieldSolved && ctx.wantsMatrixField && ctx.wantsMatrixField(incident, frequency)) {
@@ -43,6 +48,7 @@ SweepResult runDirectMatrix(const std::vector<double>& frequencies, const SweepC
                 }
                 fastsweep::SweepResidualSample residual;
                 residual.frequencyHz = frequency;
+                residual.nearCutoff = near;
                 residual.trueRelative = solve.residual;
                 residual.trueAbsolute = solve.absoluteResidual;
                 columns[incident].residualSamples.push_back(residual);
@@ -52,12 +58,14 @@ SweepResult runDirectMatrix(const std::vector<double>& frequencies, const SweepC
         }
         for (std::size_t incident = 0; incident < n; ++incident) {
             columns[incident].observeColumnPower(sample.point.values, n, incident);
-            root.maxPassivityError = std::max(root.maxPassivityError, columns[incident].maxPassivityError);
         }
         output.matrixPoints.push_back(std::move(sample.point));
         output.lastFrequencyHz = frequency;
     }
     const auto sink = ctx.output();
+    // This path has no reduced basis. Aggregate the column powers as well as
+    // residuals. A passive lossy column may have zero excess but a large deficit.
+    for (const auto& column : columns) root.mergeColumn(column);
     sink->diagnostics(root);
     for (std::size_t incident = 0; incident < n; ++incident) {
         sink->diagnostics(columns[incident], incident);
@@ -102,6 +110,9 @@ SweepResult DirectSweep::run(const std::vector<double>& frequencies,
         // 2. Solve: PARDISO numeric factor + back-substitute (or iterative).
         ctx.log.info("  solving (this may take seconds for direct factorization)...");
         const auto t2 = clk::now();
+        if (auto* profile = ProfileScope::current()) {
+            profile->systems.observe(matrix.size(), matrix.columnIndices().size());
+        }
         SolveResult result = ctx.solver.solve(matrix, rhs, solverCfg);
         if (result.status == SolveStatus::Unchecked) {
             linalg::checkResidual(matrix, rhs, solverCfg.tolerance, result);

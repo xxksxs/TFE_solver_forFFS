@@ -1,6 +1,7 @@
 #include "bpfem/sweep/alps/AlpsSweep.hpp"
 
 #include "AlpsSupport.hpp"
+#include "../BacksolveWindow.hpp"
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
 #include "bpfem/fastsweep/detail/VectorOps.hpp"
@@ -21,7 +22,7 @@ void AlpsSweep::buildProjection(double lower, double upper, linalg::ISparseSolve
     using Block = fastsweep::AlpsBlock;
     const auto k = 2. * pi * expansionFrequencyHz_ / c0;
     const auto kMin = 2. * pi * std::min(lower, expansionFrequencyHz_) / c0;
-    for (double cutoff : affine_.portCutoffSquared) {
+    for (double cutoff : affine_->portCutoffSquared) {
         if (!(kMin * kMin > cutoff))
             throw std::runtime_error("ALPS projection requires both modes above cutoff throughout the sweep");
     }
@@ -43,11 +44,11 @@ void AlpsSweep::buildProjection(double lower, double upper, linalg::ISparseSolve
         Vector source;
         const auto a0 = assembler_.assemble(expansionFrequencyHz_, source);
         if (fastsweep::norm2(source) == 0.) throw std::runtime_error("ALPS zero input excitation");
-        for (const int i : affine_.constrainedDofs) {
+        for (const int i : affine_->constrainedDofs) {
             for (auto& p : portVectors_) p.at(static_cast<std::size_t>(i)) = 0.;
         }
         const auto a1 = [&](const Vector& x) {
-            auto y = affine_.M.multiply(x);
+            auto y = affine_->M.multiply(x);
             for (auto& v : y) v *= 2. * k * k;
             return y;
         };
@@ -55,7 +56,7 @@ void AlpsSweep::buildProjection(double lower, double upper, linalg::ISparseSolve
     }
     auto q = orthonormalize(std::move(basis));
     const auto start = Clock::now();
-    projection_.build(project_, affine_, portModeSolver_, std::move(q), portVectors_,
+    projection_.build(project_, *affine_, portModeSolver_, std::move(q), portVectors_,
                       fastsweep::GalerkinReducedModel::Projection::Transpose);
     romProjectionSec_ = std::chrono::duration<double>(Clock::now() - start).count();
     romDim_ = retainedColumns_ = projection_.dimension();
@@ -69,9 +70,10 @@ fastsweep::AlpsBlock AlpsSweep::buildPencil(
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     linalg::FactorizedSolveSession session(solver, a0, config);
+    detail::BacksolveWindow work(solver);
     alps::snapshot(log, "block_factorized");
     const auto solve = [&](const fastsweep::AlpsBlock& rhs) {
-        auto solutions = session.solveBatch(rhs);
+        auto solutions = work.solveBatch(session, rhs);
         fastsweep::AlpsBlock block;
         block.reserve(solutions.size());
         for (auto& solution : solutions) {
@@ -89,6 +91,7 @@ fastsweep::AlpsBlock AlpsSweep::buildPencil(
     lanczosOperatorSec_ = std::max(0., std::chrono::duration<double>(Clock::now() - start).count()
         - orthogonalizationSec_ - poleDecompositionSec_);
     deflatedColumns_ = pencil_.deflated;
+    work.report(backsolves_);
     alps::snapshot(log, "block_basis");
     return std::move(pencil_.basis);
 }

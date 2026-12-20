@@ -21,7 +21,7 @@ double PortFit::condition(double low, double high, int degree) {
     // unit Chebyshev variable, for the power-basis SVD.
     const int size = degree + 2;
     const double radius = (high-low)/(high+low);
-    Scales v(size*size), sigma(size), superb(size-1);
+    Scales v(static_cast<std::size_t>(size) * size), sigma(size), superb(size-1);
     for (int j=0; j<size; ++j) {
         const double ds = radius*std::cos(pi*j/(size-1));
         double power = 1.;
@@ -34,7 +34,7 @@ double PortFit::condition(double low, double high, int degree) {
 #endif
 }
 
-void PortFit::build(double low, double high, const AlpsAdaptivity& opt, const Sampler& sample) {
+void PortFit::build(double low, double high, const AlpsAdaptivity& opt, const Sampler& sample) try {
     report = {};
     if (opt.degreeCap < 3 || opt.degreeCap > 63 || !std::isfinite(opt.conditionLimit) ||
         opt.conditionLimit <= 1.) throw std::invalid_argument("Invalid ALPS port fit controls");
@@ -77,6 +77,10 @@ void PortFit::build(double low, double high, const AlpsAdaptivity& opt, const Sa
             report.maxRelativeError=std::max(report.maxRelativeError,std::abs(approx[p]/ref[p]-1.));
         }
     }
+} catch (...) {
+    // Retain the condition trials for diagnosis, but never evaluate a partial DCT.
+    report.coefficients.clear();
+    throw;
 }
 
 PortFit::Scales PortFit::evaluate(double f) const {

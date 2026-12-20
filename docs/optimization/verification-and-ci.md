@@ -2,11 +2,12 @@
 
 本文给出商业级求解器需要的验证体系与 CI 框架。
 
-## 1. 现状
+## 1. 现行检查与原目标
 
-- `docs/validation/` 已经规划了最小验证、残差预期、端口验证、S 参数验证、场可视化、单位检查、失败特征、验证流程。
-- `docs/testing/` 包含构建检查、CLI smoke test、输出检查、回归清单与"建议补充的单元测试"。
-- 当前工程包含 `wg_bp_filter` 和 `IOStructure`。已有 CTest 注册和部分数值回归，见[测试入口](../testing/README.md)。下述 CI、基准库和覆盖率指标为规划。
+- [CTest 注册表](../../cmake/Tests.cmake)和[测试入口](../testing/README.md)说明各构建组合实际运行的 C++、Python 和可选 Node.js 测试。缺少依赖时，未注册、跳过和拒绝用例应单独记录。
+- [算例清单](../validation/asset-inventory.md)列出可追溯的工程和参考数据。以[独立数值复算](../validation/numerical-stability.md)和[分级验证](../validation/validation-workflow.md)区分离散误差、同网格降阶误差和跨软件差异。性能回归另看[配对测量](solvers-and-sweeps.md#8-如何判断改进有效)。
+
+以下为原型阶段的 CI 设想。目录树、覆盖率、收敛阶、周测周期与阈值只描述拟议目标。现有自动测试不证明已覆盖其中所有物理场景。
 
 ## 2. 单元测试层
 
@@ -36,7 +37,7 @@ tests/
 - `core / linalg / fem`：行覆盖 ≥ 80%。
 - `io / post`：行覆盖 ≥ 60%（受 I/O 限制）。
 
-## 3. 数值基准库（Phase 1 强制）
+## 3. 原拟第一阶段数值基准库
 
 商业级求解器普遍维护数百个内部基准。本工程的最小可信基准库：
 
@@ -47,7 +48,7 @@ tests/
 | **矩形波导主模传输 S21** | 体装配 + 端口装配 + S 参数 |
 | **同轴线 TEM (Z₀=50Ω)** | TEM 模式归一化 + 集总端口 |
 | **介质腔本征 (ε_r=10)** | 介质装配 |
-| **WR-90 带通滤波器（本工程示例）** | 端到端 |
+| **WR-90 带通滤波器（原拟基准，型号待核实）** | 端到端 |
 | **微带线传输 S21** | 多介质 + 集总端口（待支持） |
 | **金属球 RCS（Mie）** | 平面波激励 + 远场（待支持） |
 | **Y 结环行器** | 旋磁材料（待支持） |
@@ -72,7 +73,7 @@ tests/
 
 ## 5. 求解器路径回归
 
-- 同一矩阵：PARDISO ↔ GMRES+AMS ↔ MUMPS 三路必须给出 < 1e-6 一致解。
+- 原设想比较 PARDISO、GMRES 配 AMS、MUMPS 在同一矩阵上的解差，目标 < 1e-6。AMS 仍为研究选项，实际迭代路径见[右预条件](../algorithms/iterative.md)。
 - 多 RHS vs 单 RHS 一致性。
 - 复对称 vs 复非对称路径在小算例上的等价性（输入是对称的）。
 - AWE / Krylov MOR 与离散扫频在 N 个频点上的差异 < 0.01 dB。
@@ -113,8 +114,7 @@ tests/
 
 - 每个基准写一份 `docs/validation/<name>.md`，描述：
   - 物理设置、解析解或文献参考、网格说明、扫频范围、容差、可视化预期。
-- `optimization/roadmap-phases.md` 中每项落地与基准列表 1:1 对应。
-- 引入 `docs/validation/benchmark-index.md` 作为基准库总索引。
+- 原设想通过 `benchmark-index.md` 逐项关联里程碑。现有工程以[算例清单](../validation/asset-inventory.md)和[变更记录](../changes/README.md)追溯。
 
 ## 10. 任务清单
 

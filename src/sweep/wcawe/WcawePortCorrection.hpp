@@ -21,6 +21,10 @@ class WcawePortCorrection {
 public:
     WcawePortCorrection(const Affine& affine, const SparsePortVectors& ports, const Series& series)
         : affine_(affine), ports_(ports), series_(series) {
+        if (ports_.size() != affine_.portCoupling.size() ||
+            ports_.size() != series_.admittance.size() || ports_.size() != series_.excitation.size()) {
+            throw std::invalid_argument("WCAWE sparse coefficient count does not match the port map");
+        }
         for (const auto& port : ports_.ports_) {
             for (const auto& entry : port) dofs_.push_back(entry.first);
         }
@@ -50,6 +54,7 @@ public:
             throw std::invalid_argument("WCAWE port dimension mismatch");
         }
         model.addSparseRhs = [this](std::size_t m, Complex scale, Vector& rhs) {
+            if (rhs.size() != ports_.dimension_) throw std::invalid_argument("WCAWE sparse RHS dimension mismatch");
             std::fill(values_.begin(), values_.end(), Complex{});
             for (std::size_t v = 0; v < ports_.size(); ++v) {
                 const auto coefficient = series_.excitation.at(v).at(m);
@@ -64,6 +69,7 @@ public:
         model.subtractSparseCombination = [this](std::size_t m, const std::vector<Vector>& basis,
                                                   const Vector& action, Vector& rhs) {
             if (m == 0 || series_.lambda.at(m) != 0.) return false;
+            if (rhs.size() != ports_.dimension_) throw std::invalid_argument("WCAWE sparse combination dimension mismatch");
             if (action.empty() || action.size() > basis.size()) {
                 throw std::invalid_argument("Invalid port combination size");
             }

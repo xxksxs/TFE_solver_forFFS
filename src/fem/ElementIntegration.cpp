@@ -5,6 +5,7 @@
 #include "bpfem/core/Math.hpp"
 #include "bpfem/core/MeshValidation.hpp"
 #include "bpfem/fem/MaterialAssignment.hpp"
+#include "bpfem/fem/TetraBasis.hpp"
 
 #include <algorithm>
 #include <array>
@@ -36,11 +37,6 @@ std::size_t integrationWorkers(std::size_t count) {
     return std::min<std::size_t>({requested, hardware, 4, count / minCells});
 }
 
-struct BasisValue {
-    Vec3 value;
-    Vec3 curl;
-};
-
 struct QuadraturePoint {
     std::array<double, 4> lambda;
     double weight = 0.0;
@@ -64,48 +60,6 @@ std::array<QuadraturePoint, 11> tetraQuadraturePoints() {
              {{{d, d, c, c}}, 0.1493333333333333}}};
 }
 
-BasisValue evaluateBasis(const LocalDofRef& ref, const std::array<double, 4>& lambda, const std::array<Vec3, 4>& grad) {
-    const int a = ref.localNodes[0];
-    const int b = ref.localNodes[1];
-    const int c = ref.localNodes[2];
-    if (a < 0 || b < 0) {
-        return {};
-    }
-
-    const Vec3 zeroValue = lambda[static_cast<std::size_t>(a)] * grad[static_cast<std::size_t>(b)]
-                         - lambda[static_cast<std::size_t>(b)] * grad[static_cast<std::size_t>(a)];
-    const Vec3 zeroCurl = 2.0 * cross(grad[static_cast<std::size_t>(a)], grad[static_cast<std::size_t>(b)]);
-
-    if (ref.kind == LocalDofKind::EdgeZero) {
-        return {ref.sign * zeroValue, ref.sign * zeroCurl};
-    }
-    if (ref.kind == LocalDofKind::EdgeFirst) {
-        const double factor = lambda[static_cast<std::size_t>(a)] - lambda[static_cast<std::size_t>(b)];
-        const Vec3 factorGrad = grad[static_cast<std::size_t>(a)] - grad[static_cast<std::size_t>(b)];
-        return {factor * zeroValue, cross(factorGrad, zeroValue) + factor * zeroCurl};
-    }
-    if (c < 0) {
-        return {};
-    }
-
-    const Vec3 bcValue = lambda[static_cast<std::size_t>(b)] * grad[static_cast<std::size_t>(c)]
-                       - lambda[static_cast<std::size_t>(c)] * grad[static_cast<std::size_t>(b)];
-    const Vec3 bcCurl = 2.0 * cross(grad[static_cast<std::size_t>(b)], grad[static_cast<std::size_t>(c)]);
-    if (ref.kind == LocalDofKind::FaceFirst0) {
-        const double factor = lambda[static_cast<std::size_t>(c)];
-        const Vec3 factorGrad = grad[static_cast<std::size_t>(c)];
-        return {factor * zeroValue, cross(factorGrad, zeroValue) + factor * zeroCurl};
-    }
-
-    // FaceFirst1: lambda_a * N_bc, linearly independent from FaceFirst0
-    // (lambda_c * N_ab). The previous form lambda_a*N_bc - lambda_b*N_ac
-    // collapses to -lambda_c * N_ab = -FaceFirst0, leaving the local face
-    // bubble pair rank-deficient. PortModeSolver carried the same mistake.
-    const double factor = lambda[static_cast<std::size_t>(a)];
-    const Vec3 factorGrad = grad[static_cast<std::size_t>(a)];
-    return {factor * bcValue, cross(factorGrad, bcValue) + factor * bcCurl};
-}
-
 }  // namespace
 
 ElementData::ElementData(const Mesh& mesh, const ProjectDefinition& project, const EdgeTopology& topology)
@@ -123,7 +77,7 @@ ElementData::ElementData(const Mesh& mesh, const ProjectDefinition& project, con
     const auto quadraturePoints = tetraQuadraturePoints();
     auto integrate = [&](std::size_t begin, std::size_t end) {
         bool lossless = true;
-        std::vector<BasisValue> basis(topology.localDofCount());
+        std::vector<detail::TetraBasisValue> basis(topology.localDofCount());
 
         for (std::size_t elementIndex = begin; elementIndex < end; ++elementIndex) {
             const auto& tet = mesh.tetrahedra[elementIndex];
@@ -147,7 +101,7 @@ ElementData::ElementData(const Mesh& mesh, const ProjectDefinition& project, con
             // entry still receives its contributions in the same quadrature order.
             for (const auto& qp : quadraturePoints) {
                 for (std::size_t a = 0; a < refs.size(); ++a) {
-                    basis[a] = evaluateBasis(refs[a], qp.lambda, grad);
+                    basis[a] = detail::evaluateTetraBasis(refs[a], qp.lambda, grad);
                 }
                 const double weight = qp.weight * volume;
                 for (int a = 0; a < dof; ++a) {

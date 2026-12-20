@@ -75,7 +75,7 @@ void WcaweSweep::projectPolynomial(
 // 在降阶空间内求解指定频率的小型 ROM 线性系统。
 std::vector<WcaweSweep::Complex> WcaweSweep::solveReduced(
     double frequencyHz) const {
-    if (!ready_) {
+    if (!ready()) {
         throw std::runtime_error("WcaweSweep::solveReduced called before build");
     }
     const double k = 2.0 * pi * frequencyHz / c0;
@@ -106,7 +106,7 @@ std::vector<WcaweSweep::Complex> WcaweSweep::solveReduced(
 
 // 由 ROM 解提取指定频率的二端口 S 参数。
 SParameterPoint WcaweSweep::evaluate(double frequencyHz) const {
-    if (!ready_) {
+    if (!ready()) {
         return SParameterPoint{frequencyHz};
     }
     const auto coordinates = solveReduced(frequencyHz);

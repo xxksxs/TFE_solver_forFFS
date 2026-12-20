@@ -40,7 +40,7 @@ public:
     // 计算 c^T(I-tG)^(-1)r0；优先使用已验证的极点-留数表达。
     Complex evaluate(Complex parameter) const;
 
-    // 用 q 阶与 q-orderDrop 阶模型差异估计局部截断误差。
+    // 先验证参数能求值，再比较两个截断阶。q=1 没有更低阶，保留零差约定。
     double relativeTruncationError(Complex parameter, int orderDrop = 2) const;
 
     // 将 Padé 坐标按右 Lanczos 基恢复到完整增广状态。
@@ -52,12 +52,14 @@ public:
     // 用显式全阶算子比较前 momentCount 个标量矩，供单元测试使用。
     double validateMomentMatching(const Operator& applyRight, int momentCount) const;
 
-    int dimension() const { return dimension_; }
-    bool ready() const { return ready_; }
+    int dimension() const { return ready() ? dimension_ : 0; }
+    // Moving the model transfers its coefficients. Taking just the basis does not.
+    bool ready() const { return ready_ && !reducedOperator_.empty(); }
     bool breakdownDetected() const { return breakdownDetected_; }
     bool happyBreakdown() const { return happyBreakdown_; }
-    bool lastSolveSucceeded() const { return lastSolveSucceeded_; }
-    bool poleResidueReady() const { return poleResidueReady_; }
+    // An unused projected-Padé output stays neutral in combined diagnostics.
+    bool lastSolveSucceeded() const { return lastSolveSucceeded_ && (!ready_ || ready()); }
+    bool poleResidueReady() const { return poleResidueReady_ && ready(); }
     double biorthogonalityError() const { return biorthogonalityError_; }
     double tridiagonalLeakage() const { return tridiagonalLeakage_; }
     double finalCouplingMagnitude() const { return finalCouplingMagnitude_; }
@@ -86,6 +88,8 @@ private:
                    double breakdownTolerance,
                    bool retainReconstructionBasis,
                    bool retainLeftBasisForDiagnostics);
+
+    static bool finiteComplex(Complex value);
 
     // 求解截断后的三对角 (I-tT)y=W^T r0。
     Vector solveReduced(Complex parameter, int activeDimension) const;

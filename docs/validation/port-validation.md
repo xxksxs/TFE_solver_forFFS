@@ -1,46 +1,22 @@
 # 端口验证
 
-端口验证用于确认波端口定义、端口模式和激励装配是否一致。
+用一行记录对应一个物理端口。至少列出原工程 ID、信号通道号、目标网格面、保留模序、积分线与极性、参考面、阻抗、激励幅相和最低传播频率。波端口方程、归一化与读出定义见[端口专题](../algorithms/ports.md)，显式替换见 [TFE 专题](../optimization/transfinite-element/README.md)。
 
-## faceId 一致性
+## 按数据流核对
 
-确认每个 AEDT 波端口 faceId 都存在于 NGMesh 表面三角形中。
+1. **面与边。** 用[面映射](../../src/io/PortFaceResolver.cpp)追踪显式面或片体到 NGMesh。端口 ID 可以从 0 起，输出通道从 1 起。每个端口须有独立的有效面，三角片的三个节点须构成四面体的一张完整面。波端口每片须恰好邻接一个有效四面体，集总端口可邻接一个或两个。PEC 可与端口共轮廓边，不能覆盖端口面。外侧 Perfect H 不得与端口共边。检查重复片、退化片、孤立片及被排除的背景或 PEC 体。
+2. **自由迹。** 数值截面去掉 PEC 外轮廓后必须有有效切向迹。零阶每个三角形局部有 3 个边基，一阶有 6 个边基和 2 个独立面基。局部基数不等于全局自由迹数。质量积分须覆盖一阶四次被积函数。分别核对[本征模形成](../../src/fem/PortEigenproblem.cpp)与[施加 PEC 后的自由耦合](../../src/fem/PecConstraints.cpp)，防止带零 RHS 的零解被误判为正常端口。
+3. **模态。** 对数值模检查本征残差、$U^T M_\Gamma U$ 与单位阵之差、形状 $u$ 和耦合权重 $M_\Gamma u$。实向量整体可变号，近重根还可能在子空间内旋转。检查积分线定向对形状、耦合及功率积分数据同时生效。介质填充时用实际材料折算截止。显式替换还要核对完整自由迹编号，不能由非零权重反推全部被替换的方向。
+4. **入射与读出。** AEDT 的 `SourceEntry.Index=0` 对应主模。附加模零功率不改主模，非零高阶入射、负功率及冲突的主模定义均报错。兼容双通道要求首端口有正有限功率和有限相位，其他端口不能有正功率入射。完整矩阵逐个物理端口施加 1 W、0°，即使工程只在首端口给了激励。对每一列核对有源右端和所有被动端接。普通全场按接收模自己的功率尺度归一，显式模态按其坐标恢复总波。入射项只在对角扣除一次。见[提取实现](../../src/post/ResultExtractor.cpp)与[散射检查](s-parameters.md)。
+5. **信号与附加模。** 对照[允许的端口与输出组合](../cli-reference.md#如何选择矩阵与端口方程)。数值附加 TE 端接、旧 TFE 外积和显式模态替换有不同的截止处理。额外端接不会增加物理信号列。全带功率检查要列出未输出但可能传播的模式。集总端口检查有向电压线和正实参考电阻，不能套用波导截止或本征模判断。
 
-期望：
+## 能区分问题的检查
 
-- 每个 `PortDefinition::faceId` 至少对应一个 `SurfaceTriangle`。
-- 端口与 PEC 允许共边。确认受约束的外轮廓边已过滤，端口内部仍有有效切向迹。显式 PEC 不得覆盖端口三角面。
+| 观察 | 隔离方法 |
+|---|---|
+| 面片重排后幅值或符号变化 | [绕序测试](../../scripts/apm_winding_smoke.mjs)只改变部分片的局部绕序。[积分线测试](../../tests/fastsweep/WavePorts.cpp)另改物理方向。只反转一个端口的极性，预期对应行、列同时变号，自反射不变 |
+| 高阶端口质量矩阵异常 | [独立离散本征参考](../../tests/fastsweep/PortEigenReference.hpp)检验质量正交和自由迹。本征问题的几何离散误差另与解析矩形截止或网格细化结果比较 |
+| 单列正确但矩阵错位 | [矩阵提取测试](../../tests/fastsweep/ScatteringMatrix.cpp)与[显式 Direct 测试](../../tests/fastsweep/ModalDirect.cpp)核对单位入射、非单位幅相和场回调顺序。按实际列逐个比较复数，不以互易性补列 |
+| 相同端口数量下两种 TFE 结果不同 | 比较[完整迹约束与外积反例](../optimization/tfe-modal-equivalence-46.md)，分别对照各自 Direct。相同保留模数不能证明两个离散空间相同 |
 
-## 模态合理性
-
-对每个端口模式检查：
-
-- 边 DOF 映射非空。
-- 端口截面外轮廓边应被视为 PEC 边界，不参与端口本征模自由度。
-- 零阶端口三角单元应使用 3 个边基函数。
-- `--basis-order 1` 时，端口三角单元应使用 6 个边基函数和 2 个面基函数。
-- `--basis-order 1` 时，两个面基函数必须线性独立，参考 `../primitives/fem.md` 中 `FaceFirst0 / FaceFirst1` 的公式。
-- `--basis-order 1` 时，端口模式应包含一阶边 DOF 和端口面 DOF，而不是只包含零阶边 DOF。
-- 端口面 H(curl) 本征问题求积规则应至少为 degree 4（实现上为 7 点 Wandzura, degree 5）。
-- 范数有限且非零。
-- 截止波数与端口尺寸物理上相符。
-- 频率高于截止时传播常数为实数。
-
-## 激励合理性
-
-对激励端口检查：
-
-- 兼容输出采用工程首端口的幅度和相位。矩阵模式逐列施加 1 W、0° 单位入射。
-- 端口边上的 RHS 非零。
-- RHS 和吸收项应使用端口质量矩阵投影权重 `M_port * e_mode`，不能直接使用本征向量裸 DOF。
-- 一阶层次棱元下，一阶边 DOF 和端口面 DOF 的 RHS/吸收项也应参与端口边界装配。
-- 所有端口都装配吸收边界项，而不仅仅是激励端口。
-
-## 跨模块一致性
-
-以下模块必须共享同一端口约定：
-
-- [截面本征求解](../../src/fem/PortEigenproblem.cpp)、[积分线定向](../../src/fem/PortIntegrationLine.cpp)、[功率归一化](../../src/fem/PortNormalization.cpp)
-- [端口缓存](../../src/fem/PortModeSolver.cpp)与[边界装配](../../src/bc/WavePortBC.cpp)
-- [逐频装配](../../src/fem/FEMAssembler.cpp)及[仿射装配](../../src/fem/AffineAssembly.cpp)
-- [网络参数提取](../../src/post/ResultExtractor.cpp)与[端口对照范围](../testing/port-assembly-smoke.md)
+命令入口见[端口与装配烟测](../testing/port-assembly-smoke.md)和[CLI 端到端检查](../testing/cli-smoke-tests.md)。故障定位见[失败特征](failure-signatures.md)。

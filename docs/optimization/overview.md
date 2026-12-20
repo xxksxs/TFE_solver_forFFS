@@ -1,10 +1,16 @@
-# 总览与差距分析
+# 原型阶段的差距分析
 
-本文给出当前 BP-FEM 频域求解器与商业级 3D 电磁 FEM 求解器（HFSS、CST MWS Frequency-domain、FEKO、COMSOL RF、EMPro 等）之间的差距，并提出优化策略。
+以下清单和对照表记录早期原型，供追溯选题。产品特性、优先级和 0.1 dB 目标来自当时的设想，尚无覆盖任意算例的精度保证。现行功能按[策略与输入限制](../cli-reference.md)、[算法与源码](../architecture/algorithm-map.md)和[验证流程](../validation/validation-workflow.md)核对。
 
-## 当前能力（事实清单）
+## 哪些原型判断已经变化
 
-通过通读 `src/`、`include/bpfem/`、`docs/primitives/` 与 `docs/architecture/` 可以确认：
+| 原型记录 | 现行入口 |
+|---|---|
+| 仅 PEC 与数值波端口，体损耗仅看电导率 | [端口与激励](../algorithms/ports.md)、[边界和材料实施记录](../changes/2026-11-26-hfss-review-repair.md)给出单侧 Perfect H、集总端口、波端口与体损耗的支持条件 |
+| 仅逐频求解、无预处理 | [快速扫频](../algorithms/README.md)与[后端选择](../architecture/solver-selection.md)分别说明模型近似、PARDISO、MUMPS、迭代和预条件 |
+| 仅 S11/S21、单线程、单一示例 | [矩阵和场](../primitives/output.md)、[单元积分](parallelism-and-performance.md)、[实际测试](../testing/README.md)和[算例清单](../validation/asset-inventory.md)说明当前范围 |
+
+## 原型能力快照
 
 - **几何**：无 CAD 输入，依赖外部 NGMesh 离线生成的网格。
 - **网格**：仅四面体一阶单元，背景体被剔除，无曲面/曲边、无网格生成器、无网格自适应。
@@ -19,11 +25,11 @@
 - **可用性**：仅 CLI；无脚本 API、无 GUI、无工程文件格式。
 - **验证**：以 `wg_bp_filter` 单一波导带通滤波器为示例；无规范化基准库与回归 CI。
 
-## 商业级求解器的最小特性集（基线对比）
+## 原型与当时的目标特性对照
 
-下表是商业级 3D 电磁 FEM 频域求解器普遍具备的能力。"现状"列只反映本工程：
+下表保留当时对 3D 电磁频域有限元软件的规划要求，右列沿用原型快照。
 
-| 维度 | 商业级最小要求 | 本工程现状 |
+| 维度 | 当时拟对标的能力 | 原型 |
 |------|---------------|------------|
 | 基函数阶数 | 至少 2 阶向量元，普遍支持 hp 自适应 | 0 阶 + 1 阶层次，无自适应 |
 | 网格自适应 | 残差 / 目标量驱动的 h / p / hp 自适应 | 无 |
@@ -72,28 +78,8 @@
 2. **再把"通用"做开**：Phase 2 解决"够不到"的工程问题——集总端口 / 平面波 / 电压源、各向异性 / 色散、AWE 快速扫频、内置 Netgen 网格 + CAD 导入、OpenMP 装配。
 3. **最后做"规模与产品化"**：Phase 3 / 4 加 DDM、MPI、GPU、瞬态、热-电耦合、Python API、GUI、优化器、CI。
 
-## 不变量传播
+## 从旧规划转到当前开发
 
-任何优化必须沿如下不变量链一次性更新：
+先核对面映射与边方向，再跟踪基函数、端口模式、装配与约束、求解会话、接收投影和输出。具体影响面随方程而变。显式 TFE 还涉及模态坐标与场提升，完整矩阵需保留入射列和接收行的身份。见[不变量清单](../primitives/invariants.md)与[扩展点](../overview/extension-points.md)。
 
-```
-faceId 匹配
-  → 边/面方向（按全局点号小到大）
-    → 局部 DOF 族（0/1 阶 → 高阶）
-      → 端口模式（L2 形状 + 坡印廷功率归一化）
-        → 体装配 + 边界装配（对称上三角，单写）
-          → 求解器 SolveResult 契约
-            → 端口投影 + 后处理（用相同的 M_port * e_mode）
-              → CSV / VTU / Touchstone / 远场输出
-```
-
-新增基函数阶数或边界类型时，必须把这条链上的 5 个模块（`EdgeTopology / PortModeSolver / FEMAssembler / ResultExtractor / OutputWriter`）一次性更新，并同步 `primitives/invariants.md` 与 `validation/`。
-
-## 与本目录其他文档的关系
-
-- 数值核心：`numerical-methods.md`、`boundary-and-excitations.md`、`materials.md`
-- 求解层：`solvers-and-sweeps.md`、`parallelism-and-performance.md`
-- 工程支撑：`geometry-and-mesh.md`、`usability.md`
-- 输出与验证：`post-processing.md`、`verification-and-ci.md`
-- 拓展：`multiphysics-and-transient.md`
-- 计划：`roadmap-phases.md`
+其他主题见[优化专题索引](README.md)，原周期和退出条件见[分期设想](roadmap-phases.md)。

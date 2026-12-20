@@ -1,4 +1,5 @@
 #include "CommandLine.hpp"
+#include "bpfem/core/SweepNames.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -13,23 +14,13 @@ bool Parser::readSweep(const std::string& arg) {
         if (*options.sweepPoints < 1) throw std::runtime_error("--sweep-points must be positive");
     } else if (arg == "--sweep") {
         const std::string mode = requireValue(arg);
-        if (mode == "direct") {
-            options.sweepStrategy = SweepStrategy::Direct;
-        } else if (mode == "alps") {
-            options.sweepStrategy = SweepStrategy::Alps;
-        } else if (mode == "awe") {
-            options.sweepStrategy = SweepStrategy::Awe;
-        } else if (mode == "gawe") {
-            options.sweepStrategy = SweepStrategy::Gawe;
-        } else if (mode == "mgawe") {
-            options.sweepStrategy = SweepStrategy::Mgawe;
-        } else if (mode == "wcawe") {
-            options.sweepStrategy = SweepStrategy::Wcawe;
-        } else if (mode == "vf") {
-            options.sweepStrategy = SweepStrategy::Vf;
-        } else {
-            throw std::runtime_error("--sweep must be 'direct', 'alps', 'awe', 'gawe', 'mgawe', 'wcawe', or 'vf'");
+        for (const auto& names : sweepNames) {
+            if (mode == names.option) {
+                options.sweepStrategy = names.strategy;
+                return true;
+            }
         }
+        throw std::runtime_error("--sweep must be 'direct', 'alps', 'awe', 'gawe', 'mgawe', 'wcawe', or 'vf'");
     } else if (arg == "--report-true-residual" || arg == "--require-true-residual") {
         const double tolerance = requireReal(arg);
         if (tolerance <= 0.0) {

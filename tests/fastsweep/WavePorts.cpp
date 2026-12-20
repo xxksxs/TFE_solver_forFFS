@@ -1,5 +1,12 @@
 #include "WaveguideFixture.hpp"
+#include "BoundaryChecks.hpp"
+#include "FemPortChecks.hpp"
+#include "MagneticSymmetry.hpp"
+#include "PortEigenReference.hpp"
 
+#include "bpfem/bc/AbsorbingBC.hpp"
+#include "bpfem/bc/FiniteConductorBC.hpp"
+#include "bpfem/bc/ImpedanceBC.hpp"
 #include "bpfem/bc/WavePortBC.hpp"
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/fastsweep/GalerkinReducedModel.hpp"
@@ -13,11 +20,68 @@
 #include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace fastsweep_tests {
+
+namespace {
+
+void checkSparsePatternStorage(fem_port_checks::Checks& checks) {
+    const std::unordered_set<int> constrained;
+    std::vector<std::unordered_set<int>> rows(1);
+    // Check the constructor alone. Calling add(1, 1) on the bad graph would be unsafe.
+    checks.expect(rejects<std::invalid_argument>([&] {
+        (void)fem::bc::SparsePatternBuilder(2, rows, constrained);
+    }), "Sparse pattern accepted fewer row sets than its dimension");
+    rows.resize(3);
+    fem::bc::SparsePatternBuilder valid(2, rows, constrained);
+    valid.add(1, 1);
+    valid.add(2, 2);
+    checks.expect(rows[1].count(1) && rows[2].empty(),
+                  "Sparse pattern used the backing storage size as its dimension");
+}
+
+void checkUnsupportedBoundaries(fem_port_checks::Checks& checks) {
+    const auto mesh = makeWavePortTestMesh();
+    const fem::EdgeTopology topology(mesh, 0);
+    const fem::PortModeSolver modes(mesh, topology);
+    fem::ProjectDefinition project;
+    project.ports = {{1, 10, 1, true, 1., 0.}};
+    modes.setPrecomputed(10, makePortMode(10, topology.edgeZeroDofForNodes(1, 2)));
+    fem::FEMAssembler assembler(mesh, project, topology, modes);
+    const auto wave = std::make_shared<fem::bc::WavePortBC>();
+    std::vector<Complex> rhs;
+    const std::vector<std::shared_ptr<fem::bc::IBoundaryCondition>> unsupported{
+        std::make_shared<fem::bc::AbsorbingBC>(),
+        std::make_shared<fem::bc::ImpedanceBC>(Complex{1., 1.}),
+        std::make_shared<fem::bc::FiniteConductorBC>(5.8e7)
+    };
+    for (const auto& boundary : unsupported) {
+        assembler.setBoundaryConditions({wave, boundary});
+        const auto expectRejected = [&](const char* path, auto assemble) {
+            try {
+                assemble();
+            } catch (const std::runtime_error& error) {
+                if (std::string(error.what()).find(boundary->name()) != std::string::npos) return;
+                throw;
+            }
+            checks.failures += std::string("\n  ") + path + " silently omitted " + boundary->name();
+        };
+        expectRejected("assemble", [&] { (void)assembler.assemble(1.e9, rhs); });
+        expectRejected("buildAffineSystem", [&] { (void)assembler.buildAffineSystem(); });
+        expectRejected("buildMassAndPorts", [&] { (void)assembler.buildMassAndPorts(); });
+    }
+    assembler.setBoundaryConditions({wave});
+    (void)assembler.assemble(1.e9, rhs);
+    checks.expect(assembler.buildAffineSystem().portFaceIds == std::vector<int>{10} &&
+                  assembler.buildMassAndPorts().portFaceIds == std::vector<int>{10},
+                  "Removing an unsupported boundary lost a valid wave port");
+}
+
+}  // namespace
 
 fem::Mesh makeIntegrationLineTestMesh() {
     fem::Mesh mesh;
@@ -30,6 +94,11 @@ fem::Mesh makeIntegrationLineTestMesh() {
 }
 
 void testDirectedPortLineIntegratesElementTraces() {
+    checkFemPortInputs();
+    fem_port_checks::Checks checks;
+    checkSparsePatternStorage(checks);
+    checkUnsupportedBoundaries(checks);
+    if (!checks.failures.empty()) throw std::runtime_error("Boundary checks:" + checks.failures);
     constexpr int face = 10;
     const auto mesh = makeIntegrationLineTestMesh();
     const fem::Vec3 start{0, 0.25, 0};
@@ -115,6 +184,8 @@ void testDirectedPortLineOrientsEveryModeRepresentation() {
 }
 
 void testUndrivenHigherWaveModeUsesOutgoingBoundary() {
+    checkPortEigenReference();
+    magnetic_symmetry::check();
     constexpr double cutoffHz = 1.0e9;
     const auto mesh = makeWavePortTestMesh();
     const fem::EdgeTopology topology(mesh, 0);

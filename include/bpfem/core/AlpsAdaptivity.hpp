@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,5 +40,10 @@ struct AlpsBandReport {
     std::string status;
     std::vector<Pair> pairs;
     std::vector<Check> history;
+    // Candidate re-projection, before optional fallback. These counts exclude
+    // the final online sweep. Indices identify output channels, starting at 1.
+    std::optional<double> preflightError, firstMismatchFrequencyHz;
+    std::optional<std::size_t> firstMismatchResponse, firstMismatchIncident;
+    std::size_t preflightFactorizationCount = 0, preflightRhsSolveCount = 0;
 };
 }  // namespace fem

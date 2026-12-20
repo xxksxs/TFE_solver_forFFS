@@ -251,9 +251,11 @@ SweepResult runAdaptiveProbeSweep(const std::vector<double>& frequencies, const 
     for (const double f : frequencies) result.matrixPoints.push_back({f, sampling.model->evaluate(f)});
     result.lastFrequencyHz = frequencies.back();
     result.onlineSweepSec = elapsed(onlineStart);
+    result.vfProbeSamples = sampling.controls.size();
     const auto actualSolves = sampling.diagnostics.fullSolveCount;
+    const bool met = sampling.diagnostics.assessment == "met";
     preserveEvidence(ctx, diagnostics, sampling, observations, acquireSlopes);
-    if (fit.probe->assessment != "met") {
+    if (!met) {
         ctx.log.warn("VF adaptive-probe assessment unmet (" + fit.samplingStopReason + ", blind " + fit.accuracy + ')');
     }
     ctx.log.info("VF adaptive-probe completed with " + std::to_string(actualSolves) + " distinct full-order frequencies");

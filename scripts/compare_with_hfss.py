@@ -2,6 +2,8 @@
 
 The HFSS reference file `wg_bp_filter_S_parameters.csv` carries:
     "Freq [GHz]","mag(S(1,1)) []","mag(S(2,1)) []"
+Also accepts Freq_GHz,S11_mag,S21_mag. Frequency units must be explicit
+(Hz, kHz, MHz or GHz). Only linear magnitudes are supported.
 
 The solver writes `s_parameters.csv` with:
     freq_Hz,S11_real,S11_imag,S11_dB,S21_real,S21_imag,S21_dB
@@ -24,24 +26,31 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import sys
 import tempfile
 import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import numpy as np
-import pandas as pd
+if TYPE_CHECKING:
+    import numpy as np
+    import pandas as pd
 
 from run_output_identity import verify_s_parameters
 
 
 
 def _load_solver(contents: bytes) -> pd.DataFrame:
+    import numpy as np
+    import pandas as pd
+
     df = pd.read_csv(io.BytesIO(contents), float_precision="round_trip").copy()
     df["freq_GHz"] = df["freq_Hz"].astype(float) / 1e9
     df["S11_mag"] = np.hypot(df["S11_real"], df["S11_imag"])
@@ -50,6 +59,8 @@ def _load_solver(contents: bytes) -> pd.DataFrame:
 
 
 def _load_run(path, allow_legacy):
+    import numpy as np
+
     if path.parent.name.startswith(".bpfem-pending-") or os.path.lexists(path.parent / "run.json.pending"):
         raise ValueError(f"{path}: unfinished or failed run")
     sidecar = path.parent / "run.json"
@@ -100,6 +111,8 @@ def _load_run(path, allow_legacy):
 
 
 def _check_compatibility(records, grids, allow_physical_variation, interpolate):
+    import numpy as np
+
     with_reports = [item for item in records.values() if "physical" in item]
     if with_reports:
         reference = next((item for item in with_reports if "inputs" in item), with_reports[0])
@@ -117,38 +130,108 @@ def _check_compatibility(records, grids, allow_physical_variation, interpolate):
         raise ValueError("Solver frequency grids differ; use --interpolate for an interpolated comparison")
 
 
+def hfss_samples(contents: bytes) -> list[tuple[float, float, float]]:
+    """Read explicitly labelled *linear* magnitudes before any header deduplication."""
+    reader = csv.reader(io.StringIO(contents.decode("utf-8-sig"), newline=""), strict=True)
+    header = next(reader, [])
+    divisors = {"Hz": 1e9, "kHz": 1e6, "MHz": 1e3, "GHz": 1.}
+    indices = {}
+    for i, title in enumerate(header):
+        title = "".join(title.split())
+        frequency = re.fullmatch(r"(?i:freq(?:uency)?)(?:\[(\w+)\]|_(\w+))", title)
+        magnitude = re.fullmatch(r"(?:mag\(S\(([12]),1\)\)(?:\[\])?|S([12])1_mag)", title, re.I)
+        if frequency:
+            unit = frequency[1] or frequency[2]
+            if unit not in divisors:
+                raise ValueError(f"Unsupported HFSS frequency unit {unit!r}")
+            divisor = divisors[unit]
+            key = "frequency"
+        elif magnitude:
+            key = "S" + (magnitude[1] or magnitude[2]) + "1"
+        else:
+            continue
+        if key in indices:
+            raise ValueError(f"Ambiguous HFSS column for {key}")
+        indices[key] = i
+    if set(indices) != {"frequency", "S11", "S21"}:
+        raise ValueError("Expected HFSS frequency with units and linear mag(S(1,1)), mag(S(2,1)) columns")
+    samples = []
+    for row in reader:
+        if not row:
+            continue
+        if len(row) != len(header):
+            raise ValueError(f"Wrong HFSS column count on line {reader.line_num}")
+        f, s11, s21 = (float(row[indices[k]]) for k in ("frequency", "S11", "S21"))
+        f /= divisor
+        if not (math.isfinite(f) and f > 0 and all(math.isfinite(s) and s >= 0 for s in (s11, s21))):
+            raise ValueError(f"Invalid frequency or linear HFSS magnitude on line {reader.line_num}")
+        samples.append((f, s11, s21))
+    samples.sort()
+    if not samples or any(a[0] == b[0] for a, b in zip(samples, samples[1:])):
+        raise ValueError("Expected HFSS samples at distinct positive frequencies")
+    return samples
+
+
 def _load_hfss(path: Path) -> pd.DataFrame:
-    df = pd.read_csv(path)
-    df.columns = [c.strip().strip('"') for c in df.columns]
-    rename = {}
-    for c in df.columns:
-        cl = c.lower()
-        if "freq" in cl:
-            rename[c] = "freq_GHz"
-        elif "s(1,1)" in cl:
-            rename[c] = "S11_mag"
-        elif "s(2,1)" in cl:
-            rename[c] = "S21_mag"
-    df = df.rename(columns=rename)[["freq_GHz", "S11_mag", "S21_mag"]].copy()
-    return df.sort_values("freq_GHz").reset_index(drop=True)
+    import pandas as pd
+
+    contents = path.read_bytes()
+    df = pd.DataFrame(hfss_samples(contents), columns=["freq_GHz", "S11_mag", "S21_mag"])
+    df.attrs["sha256"] = hashlib.sha256(contents).hexdigest()
+    return df
+
+
+def validate_labels(labels, baselines):
+    # Each suffix generates both an S11 and an S21 column.
+    used = {"hfss"}
+    for label in labels:
+        if not label.strip():
+            raise ValueError("Empty solver label")
+        for suffix in (label, f"diff_dB_{label}", f"diff_lin_{label}"):
+            if suffix in used:
+                raise ValueError(f"Solver label {label!r} overwrites S11_{suffix} and S21_{suffix}")
+            used.add(suffix)
+    if set(baselines) - set(labels):
+        raise ValueError("Each baseline label must match a solver label")
+
+
+def three_db_band(frequencies, magnitudes):
+    """Return the sampled component of the first global peak, plus component count."""
+    peak = max(range(len(magnitudes)), key=magnitudes.__getitem__)
+    if magnitudes[peak] == 0:
+        return None, None, None, 0
+    inside = [value / magnitudes[peak] >= 10 ** (-3 / 20) for value in magnitudes]
+    segments = sum(yes and (i == 0 or not inside[i - 1]) for i, yes in enumerate(inside))
+    lo = hi = peak
+    while lo > 0 and inside[lo - 1]:
+        lo -= 1
+    while hi + 1 < len(inside) and inside[hi + 1]:
+        hi += 1
+    return float(frequencies[peak]), float(frequencies[lo]), float(frequencies[hi]), int(segments)
 
 
 def _to_db(mag: np.ndarray) -> np.ndarray:
+    import numpy as np
     return 20.0 * np.log10(np.maximum(mag, 1e-300))
 
 
 def _interp(grid: np.ndarray, df: pd.DataFrame, col: str) -> np.ndarray:
+    import numpy as np
     return np.interp(grid, df["freq_GHz"].to_numpy(), df[col].to_numpy())
 
 
 def _interp_complex(grid: np.ndarray, df: pd.DataFrame, prefix: str) -> np.ndarray:
     """Interpolate a complex solver trace component-wise on the comparison grid."""
+    import numpy as np
+
     real = np.interp(grid, df["freq_GHz"].to_numpy(), df[f"{prefix}_real"].to_numpy())
     imag = np.interp(grid, df["freq_GHz"].to_numpy(), df[f"{prefix}_imag"].to_numpy())
     return real + 1j * imag
 
 
 def _stats(name: str, diff: np.ndarray, unit: str) -> str:
+    import numpy as np
+
     return (
         f"  {name}: max|Δ|={np.max(np.abs(diff)):.4f} {unit}, "
         f"mean|Δ|={np.mean(np.abs(diff)):.4f} {unit}, "
@@ -157,6 +240,8 @@ def _stats(name: str, diff: np.ndarray, unit: str) -> str:
 
 
 def main(argv: list[str]) -> int:
+    import numpy as np
+    import pandas as pd
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -189,9 +274,10 @@ def main(argv: list[str]) -> int:
                         help="Allow different solver frequency grids and interpolate on the HFSS overlap.")
     args = parser.parse_args(argv[1:])
 
-    hfss = _load_hfss(args.hfss_csv)
-    if hfss.empty or not np.all(np.isfinite(hfss)) or np.any(np.diff(hfss["freq_GHz"]) <= 0):
-        parser.error("HFSS reference must have finite data at distinct frequencies")
+    try:
+        hfss = _load_hfss(args.hfss_csv)
+    except (csv.Error, ValueError, OSError) as error:
+        parser.error(f"{args.hfss_csv}: {error}")
     source_records = {}
 
     def load_run(label, filename):
@@ -227,6 +313,10 @@ def main(argv: list[str]) -> int:
         label, path = spec.split("=", 1)
         solver_runs.append((label, load_run(label, path)))
 
+    try:
+        validate_labels([name for name, _ in solver_runs], baselines)
+    except ValueError as error:
+        parser.error(str(error))
     all_runs = [run for _, run in solver_runs] + list(baselines.values())
     _check_compatibility(source_records, [run["freq_Hz"].to_numpy() for run in all_runs],
                          args.allow_physical_variation, args.interpolate)
@@ -250,23 +340,22 @@ def main(argv: list[str]) -> int:
 
     summary_lines = [
         f"HFSS reference: {args.hfss_csv}",
-        f"Compared band: {f_lo:.4f} - {f_hi:.4f} GHz, {len(grid)} points",
+        f"Compared band: {grid[0]:.4f} - {grid[-1]:.4f} GHz, {len(grid)} points",
         f"Frequency comparison: {'exact points' if points_match else 'interpolated overlap'}",
+        "HFSS comparison uses linear magnitudes. It cannot verify port polarity or phase.",
+        "The 3-dB band uses contiguous samples around the first global peak, without crossing interpolation.",
         "",
     ]
 
-    def _three_db_band(f_arr: np.ndarray, s21_db: np.ndarray):
-        peak = int(np.argmax(s21_db))
-        thr = s21_db[peak] - 3.0
-        inside = np.where(s21_db >= thr)[0]
-        if inside.size == 0:
-            return float(f_arr[peak]), np.nan, np.nan
-        return float(f_arr[peak]), float(f_arr[inside.min()]), float(f_arr[inside.max()])
+    def describe_band(name, band):
+        peak, lo, hi, count = band
+        if not count:
+            return f"{name} |S21| is zero throughout. Peak and 3-dB band undefined."
+        return (f"{name} |S21| peak @ {peak:.4f} GHz, 3-dB band {lo:.4f} - {hi:.4f} GHz "
+                f"(center {(lo+hi)/2:.4f} GHz, {count} above-threshold segment(s))")
 
-    pf, lo, hi = _three_db_band(grid, s21_ref_db)
-    summary_lines.append(
-        f"HFSS |S21| peak @ {pf:.4f} GHz; 3-dB band {lo:.4f} - {hi:.4f} GHz (center {(lo+hi)/2:.4f} GHz)"
-    )
+    reference_band = three_db_band(grid, s21_ref)
+    summary_lines.append(describe_band("HFSS", reference_band))
     summary_lines.append("")
 
     out_table = pd.DataFrame({"freq_GHz": grid, "S11_hfss": s11_ref, "S21_hfss": s21_ref})
@@ -274,8 +363,8 @@ def main(argv: list[str]) -> int:
 
     # Plot 1: |S11| dB and |S21| dB overlay.
     fig, axes = plt.subplots(2, 1, figsize=(10, 8), sharex=True)
-    axes[0].plot(grid, s11_ref_db, label="HFSS TFE (ref)", linewidth=1.8, color="black")
-    axes[1].plot(grid, s21_ref_db, label="HFSS TFE (ref)", linewidth=1.8, color="black")
+    axes[0].plot(grid, s11_ref_db, label="HFSS (ref)", linewidth=1.8, color="black")
+    axes[1].plot(grid, s21_ref_db, label="HFSS (ref)", linewidth=1.8, color="black")
 
     cycle = ["#d62728", "#1f77b4", "#2ca02c", "#9467bd", "#ff7f0e"]
     for idx, (label, df) in enumerate(solver_runs):
@@ -295,11 +384,13 @@ def main(argv: list[str]) -> int:
         out_table[f"S21_diff_lin_{label}"] = s21 - s21_ref
 
         summary_lines.append(f"[{label}]")
-        pf_s, lo_s, hi_s = _three_db_band(grid, s21_db)
-        summary_lines.append(
-            f"  |S21| peak @ {pf_s:.4f} GHz; 3-dB band {lo_s:.4f} - {hi_s:.4f} GHz "
-            f"(center {(lo_s+hi_s)/2:.4f} GHz, shift vs HFSS = {(lo_s+hi_s)/2 - (lo+hi)/2:+.4f} GHz)"
-        )
+        band = three_db_band(grid, s21)
+        pf_s, lo_s, hi_s, segments = band
+        summary_lines.append(describe_band(" ", band))
+        shift = None
+        if segments and reference_band[3]:
+            shift = (lo_s + hi_s) / 2 - (reference_band[1] + reference_band[2]) / 2
+            summary_lines.append(f"  3-dB center shift vs HFSS = {shift:+.4f} GHz")
         summary_lines.append(_stats("|S11| dB", s11_db - s11_ref_db, "dB"))
         summary_lines.append(_stats("|S21| dB", s21_db - s21_ref_db, "dB"))
         summary_lines.append(_stats("|S11| lin", s11 - s11_ref, ""))
@@ -339,12 +430,12 @@ def main(argv: list[str]) -> int:
             {
                 "label": label,
                 "points": int(len(grid)),
-                "freq_min_GHz": float(f_lo),
-                "freq_max_GHz": float(f_hi),
-                "s21_peak_GHz": float(pf_s),
-                "s21_3db_lo_GHz": float(lo_s),
-                "s21_3db_hi_GHz": float(hi_s),
-                "s21_3db_center_shift_GHz": float((lo_s + hi_s) / 2 - (lo + hi) / 2),
+                "freq_min_GHz": float(grid[0]),
+                "freq_max_GHz": float(grid[-1]),
+                "s21_peak_GHz": pf_s,
+                "s21_3db_lo_GHz": lo_s,
+                "s21_3db_hi_GHz": hi_s,
+                "s21_3db_center_shift_GHz": shift,
                 "max_abs_db_s11": float(np.max(np.abs(s11_db - s11_ref_db))),
                 "mean_abs_db_s11": float(np.mean(np.abs(s11_db - s11_ref_db))),
                 "rms_db_s11": float(np.sqrt(np.mean((s11_db - s11_ref_db) ** 2))),
@@ -358,13 +449,15 @@ def main(argv: list[str]) -> int:
                 "mean_abs_lin_s21": float(np.mean(np.abs(s21 - s21_ref))),
                 "rms_lin_s21": float(np.sqrt(np.mean((s21 - s21_ref) ** 2))),
                 **complex_metrics,
+                "s21_3db_segments": segments,
+                "hfss_s21_3db_segments": reference_band[3],
             }
         )
 
     axes[0].set_ylabel("|S11| [dB]")
     axes[0].grid(True, alpha=0.4)
     axes[0].legend(loc="best", fontsize=9)
-    axes[0].set_title("BP filter: bp_fem_solver vs HFSS TFE reference")
+    axes[0].set_title("bp_fem_solver vs HFSS reference")
     axes[1].set_ylabel("|S21| [dB]")
     axes[1].set_xlabel("Frequency [GHz]")
     axes[1].grid(True, alpha=0.4)
@@ -399,7 +492,11 @@ def main(argv: list[str]) -> int:
     (out_dir / "tfe_compare.txt").write_text(summary, encoding="utf-8")
     metadata = {
         "hfss_reference": str(args.hfss_csv.resolve()),
-        "hfss_csv_sha256": hashlib.sha256(args.hfss_csv.read_bytes()).hexdigest(),
+        "hfss_csv_sha256": hfss.attrs["sha256"],
+        "hfss_s21_3db_segments": reference_band[3],
+        "s21_3db_band": "Contiguous samples containing the first global peak. Undefined if all zero.",
+        "hfss_comparison": "Magnitudes only. Port polarity, phase and reference planes require separate checks.",
+        "baseline_comparison": "Complex solver samples without sign or phase correction.",
         "grid": "exact-points" if points_match else "interpolated-overlap",
         "solver_runs": source_records,
     }

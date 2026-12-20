@@ -1,4 +1,10 @@
-# 策略接口化 + 工厂分发（架构演进 Phase 1）
+# 策略接口化与工厂分发的第一阶段设计
+
+四类策略接口已在工程中使用。原稿保留当时的拆分设想、候选签名和未勾选验收项。[当前模块布局](../../architecture/module-layout.md)、[各接口后续变化](api.md)与[扩展点](../../overview/extension-points.md)给出实际落点。早期默认参数表及未指明输入配对的命令不可直接用来复测本版。
+
+第三步的 41.5 GHz 测量只描述表列算例、预算与当时的预条件器。后续重叠 Schwarz 等路径见[迭代求解](../../algorithms/iterative.md)。表中的两次迭代失败不能用作其他方法的收敛性判断。
+
+## 原始提案
 
 > 状态：草案 / PR 计划。等同于 issue 描述 + task split + design review。
 > 目标 commit 颗粒度：每个 Step 一个独立 PR，互不阻塞。

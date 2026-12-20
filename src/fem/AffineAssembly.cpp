@@ -59,11 +59,10 @@ FEMAssembler::AffineSystem FEMAssembler::assembleAffine(bool includeStiffness) c
     // Loss tangents or conductivity put the model outside the lossless affine path.
     out.lossless = elements->lossless();
 
-    // Port coupling vectors and cutoff k_{c,p}^2 are now gathered through
-    // the registered IBoundaryCondition instances. Each BC may emit zero or
-    // more AffinePortContribution entries, in BC registration order. For TFE
-    // multi-mode ports each (face, analytic mode) yields one entry; only the
-    // excitation mode of an excited project port has isExcitationMode = true.
+    // Gather port couplings and effective cutoff thresholds in registration
+    // order. In legacy multi-mode TFE each (face, numerical mode) yields one
+    // entry. Only the selected mode of an excited project port has
+    // isExcitationMode = true.
     bc::AssemblyContext ctx{
         0.0,
         mesh_,

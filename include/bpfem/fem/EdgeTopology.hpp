@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bpfem/core/Types.hpp"
+#include "bpfem/core/MeshValidation.hpp"
 
 #include <array>
 #include <cstdint>
@@ -71,7 +72,8 @@ private:
     std::vector<EdgeInfo> edges_;
     std::unordered_map<std::uint64_t, int> edgeIndex_;
     std::vector<FaceInfo> faces_;
-    std::unordered_map<std::uint64_t, int> faceIndex_;
+    // Retain all three node IDs. A hash alone cannot identify a face.
+    std::unordered_map<TriangleKey, int, TriangleKeyHash> faceIndex_;
     std::vector<std::vector<LocalDofRef>> elementDofs_;
     std::map<int, std::unordered_set<int>> faceDofs_;
 
@@ -82,7 +84,6 @@ private:
     int addEdge(int aNode, int bNode);
     int addFace(int aNode, int bNode, int cNode);
     static std::uint64_t edgeKey(int aNode, int bNode);
-    static std::uint64_t faceKey(int aNode, int bNode, int cNode);
 };
 
 }  // namespace fem

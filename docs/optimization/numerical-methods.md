@@ -1,6 +1,6 @@
 # 数值方法升级
 
-本文给出把 FEM 数值核心从 0/1 阶 Nedelec + 静态网格演进到商业级"高阶 + hp 自适应 + 数值积分稳健"的完整任务列表。
+本页保留高阶与网格自适应的早期方案。现行[有限元空间与装配](../primitives/fem.md)使用直边四面体和零阶或一阶层次基。下文的升阶、网格自适应参数、重排序开关与误差目标均为设想。快速扫频的自适应选点或选模不会更改有限元网格。
 
 ## 1. 高阶 H(curl) 向量元
 
@@ -22,8 +22,8 @@
 
 **风险**：
 
-- 高阶基函数对 `localNodes` 排序敏感，必须按 `primitives/invariants.md`「边方向」一次性升级。
-- 端口模式必须同步升阶，否则会出现"体内场是 p 阶但端口投影只有 1 阶"的不一致，S 参数会有 0.1 ~ 1 dB 系统误差。
+- 高阶基函数依赖 `localNodes` 排序，复核[全局方向、局部面基和求积](../primitives/invariants.md#输入方向和自由度)。
+- 端口迹空间与体基函数需要匹配。早期估计的 0.1 ~ 1 dB 偏差没有对应的配对验证，不能据此判断升阶后的 S 参数误差。
 
 ## 2. hp 自适应
 
@@ -40,18 +40,18 @@
 
 - 新增 `fem/ErrorEstimator.{hpp,cpp}` 与 `fem/RefinementStrategy.{hpp,cpp}`。
 - `EdgeTopology` 支持 *constraint matrix* 把 hanging-node DOF 映射到无约束基。
-- `Application.cpp` 增加 `--adapt-passes N`、`--target-error 1e-3`、`--target-quantity S21|S11|none`。
+- 原拟开关为 `--adapt-passes N`、`--target-error 1e-3`、`--target-quantity S21|S11|none`。实际选项见[命令行](../cli-reference.md)。
 
 **验证**：以矩形腔本征频率收敛、矩形波导 cutoff、SRR 等基准检测 h 与 hp 自适应的收敛阶。
 
 ## 3. 数值积分稳健化
 
-**现状**：体装配按四面体常梯度 + 解析公式（零阶 Whitney）。
+当前[体积分](../../src/fem/ElementIntegration.cpp)采用 11 点四面体规则，[数值端口](../../src/fem/PortEigenproblem.cpp)采用 7 点三角形规则。求积须覆盖相应质量项的次数。
 
 **目标**：
 
 - 通用四面体 *Gauss / Grundmann-Möller / Stroud* 求积，按基函数阶 `2p + 2` 自动选阶。
-- 端口三角形求积同步通用化（当前 `PortMode::quadrature` 仅 area/3 节点权重）。
+- 端口三角形求积同步通用化，保持 `PortMode::quadrature` 与本征装配、功率归一化一致。
 - 对曲边/曲面单元（Phase 2 几何升级）使用等参变换 + Jacobian 求积。
 
 **关键改动**：
@@ -63,11 +63,11 @@
 
 - **basis scaling**：高阶 hierarchical 基函数应做合适缩放（边按边长，面按面积）以避免条件数随 p 增长。
 - **质量集中可选**：低频或弱阻抗模式下提供 lumped mass，以加速 PEC 谐振诊断。
-- **复对称 vs Hermitian**：当前 PARDISO 用复对称（`mtype = 6`）。当导入有耗 / 各向异性张量时，需要支持 *complex symmetric* 与 *complex non-symmetric* 双路径，并在 `MklPardisoSolver` 中按矩阵类型切换 `mtype`。
+- **矩阵类型**。现行 [PARDISO](../../src/linalg/MklPardisoSolver.cpp)使用复对称类型 6。标量损耗可以使矩阵变为复数，同时仍满足普通转置对称。规划非对称路径前须核对实际材料张量、边界、稀疏存储及投影约定。
 
 ## 5. DOF 编号与稀疏图复用
 
-**现状**：`FEMAssembler` 已缓存 `SparsePattern`，扫频时复用 symbolic。
+[FEMAssembler](../../src/fem/FEMAssembler.cpp)缓存固定稀疏图，后端能否复用符号分析见[求解器选择](../architecture/solver-selection.md)。当前 PARDISO 设置 `iparm_[1] = 2`，下列值为早期建议。
 
 **目标**：
 
@@ -75,11 +75,11 @@
 - 高阶时 `SparsePattern` 应在升阶后自动重建，并在 `FEMAssembler::sparsityPattern_` 缓存键中加入阶数与约束 DOF 集合。
 - 提供 `--reorder amd|nd|metis` 选项。
 
-## 6. 风险与验收
+## 6. 原拟验收条件
 
-- 升阶 / 自适应必须保留 `SolveResult` 契约。
-- 升阶后必须先在矩形波导 cutoff 误差 < 0.1% 和矩形腔本征频率误差 < 0.05% 上验收，再合并。
-- 自适应必须在 *S21 收敛曲线* 上展现单调性；否则视为失败。
+下列阈值和单调性要求仅为早期目标。单个散射通道随网格变化未必单调。实际复核应在固定模型、频点与端口定义下记录多级误差及谐振偏移，参见[验证流程](../validation/validation-workflow.md)。
+
+原方案提出保持 `SolveResult` 契约，将矩形波导截止误差 < 0.1%、矩形腔本征频率误差 < 0.05% 和自适应 S21 曲线单调收敛作为三个目标。
 
 ## 7. 任务列表（Phase 1 ~ 2）
 

@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <complex>
+#include <stdexcept>
 
 namespace fem::linalg {
 
@@ -42,15 +43,12 @@ void PreconJacobi::setup(const SparseMatrix& A) {
 
 void PreconJacobi::apply(const std::vector<std::complex<double>>& x,
                          std::vector<std::complex<double>>& y) const {
-    if (y.size() != x.size()) {
-        y.assign(x.size(), std::complex<double>(0.0, 0.0));
+    if (x.size() != invDiag_.size()) {
+        throw std::invalid_argument("Jacobi input size does not match the prepared matrix");
     }
-    const std::size_t n = std::min(x.size(), invDiag_.size());
-    for (std::size_t i = 0; i < n; ++i) {
+    y.resize(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i) {
         y[i] = invDiag_[i] * x[i];
-    }
-    for (std::size_t i = n; i < x.size(); ++i) {
-        y[i] = x[i];  // no diagonal data => identity
     }
 }
 

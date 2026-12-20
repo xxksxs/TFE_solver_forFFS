@@ -7,6 +7,10 @@
 
 namespace fem::factory {
 
+// Use the same Auto decision for execution and reporting.
+LinearSolverKind resolvedSolverKind(LinearSolverKind requested) noexcept;
+PreconditionerKind effectivePreconditioner(const Options& options) noexcept;
+
 // Builds the sparse solver backend that matches Options::linearSolver.
 //
 // Routing rules:

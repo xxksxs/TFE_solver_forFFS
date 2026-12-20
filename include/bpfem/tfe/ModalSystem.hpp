@@ -61,6 +61,7 @@ public:
     std::size_t portCount() const { return scaling_.portCount(); }
     std::size_t modeCount() const { return scaling_.modeCount(); }
     PortScaling portScaling() const { return scaling_; }
+    bool nearCutoff(double frequencyHz) const;
     const SparseMatrix& stiffness() const { return stiffness_; }
     const SparseMatrix& mass() const { return mass_; }
 

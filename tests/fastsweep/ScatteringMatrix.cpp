@@ -1,4 +1,5 @@
 #include "WaveguideFixture.hpp"
+#include "BoundaryChecks.hpp"
 
 #include "bpfem/bc/WavePortBC.hpp"
 #include "bpfem/core/Constants.hpp"
@@ -11,6 +12,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -63,6 +65,18 @@ void testUnitPortExcitationAndMatrixColumn() {
     assembler.setBoundaryConditions({std::make_shared<fem::bc::WavePortBC>()});
     const fem::ResultExtractor extractor(project, modes);
     extractor.validateMatrixPorts({frequencyHz});
+    require(rejects<std::invalid_argument>([&] { extractor.portProjection({}, 10); }),
+            "An incomplete field silently omitted the receive trace");
+    require(rejects<std::invalid_argument>([&] {
+        extractor.extractMatrixColumn(frequencyHz, 0, std::vector<Complex>(1));
+    }), "A missing field component created a fabricated S-matrix column");
+    auto invalid = std::vector<Complex>(topology.edgeCount());
+    invalid.at(topology.edgeZeroDofForNodes(1, 2)) = {std::numeric_limits<double>::infinity(), 0.};
+    require(rejects<std::runtime_error>([&] { extractor.portProjection(invalid, 10); }),
+            "A non-finite overlap left the extractor");
+    require(rejects<std::invalid_argument>([&] {
+        extractor.extractFromPortProjections(frequencyHz, {}, {}, 1., std::numeric_limits<double>::quiet_NaN());
+    }), "A NaN receiving normalization was mistaken for a non-propagating port");
     const auto affine = assembler.buildAffineSystem();
     const auto portVectors = Builder::buildPortVectors(affine, affine.K.size());
     DenseReferenceSolver solver;

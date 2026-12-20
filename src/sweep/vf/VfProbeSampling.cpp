@@ -297,6 +297,9 @@ void validateConfiguration(const VfProbeSamplingConfig& config) {
 
 void runVfProbeSampling(const VfProbeSamplingConfig& config, const VfProbeCallbacks& callbacks,
                         VfProbeSamplingResult& result) {
+    // The caller can inspect partial evidence if a callback throws. Never
+    // count another sweep's solves or publish its frozen model in this run.
+    result = {};
     validateConfiguration(config);
     const auto seeds = seedGrid(config);
     std::set<double> reserved;
@@ -353,7 +356,7 @@ void runVfProbeSampling(const VfProbeSamplingConfig& config, const VfProbeCallba
         diagnostics.controlsSatisfied = false;
 
         if (!diagnostics.rankSatisfied) {
-            if (diagnostics.fullSolveCount == workingBudget) break;
+            if (diagnostics.fullSolveCount >= workingBudget) break;
             std::set<double> trainingFrequencies;
             for (const auto& point : result.training) trainingFrequencies.insert(point.frequencyHz);
             const auto candidate = widestGap(trainingFrequencies, reserved, config, false, result.training);
@@ -388,7 +391,7 @@ void runVfProbeSampling(const VfProbeSamplingConfig& config, const VfProbeCallba
             result.stopReason = "tolerance_met";
             break;
         }
-        const bool budgetSpent = diagnostics.fullSolveCount == workingBudget;
+        const bool budgetSpent = diagnostics.fullSolveCount >= workingBudget;
         if (budgetSpent && !(diagnostics.coverageSatisfied && control.separateIntervals && auxiliary)) break;
 
         std::optional<Candidate> candidate;
@@ -443,7 +446,7 @@ void runVfProbeSampling(const VfProbeSamplingConfig& config, const VfProbeCallba
     }
 
     if (result.stopReason.empty()) {
-        result.stopReason = diagnostics.fullSolveCount == workingBudget ? "solve_budget_exhausted" : "candidate_exhausted";
+        result.stopReason = diagnostics.fullSolveCount >= workingBudget ? "solve_budget_exhausted" : "candidate_exhausted";
     }
     if (!result.model) return;
     record(diagnostics, "freeze");
