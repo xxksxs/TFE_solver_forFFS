@@ -64,7 +64,8 @@ void AlpsSweep::buildProjection(double lower, double upper, linalg::ISparseSolve
 
 fastsweep::AlpsBlock AlpsSweep::buildPencil(
     const SparseMatrix& a0, const fastsweep::AlpsMultiply& a1, const fastsweep::AlpsBlock& starts,
-    double lower, double upper, linalg::ISparseSolver& solver, const linalg::SolverConfig& config, Logger* log) {
+    double lower, double upper, linalg::ISparseSolver& solver, const linalg::SolverConfig& config, Logger* log,
+    fastsweep::AlpsBandSelector* band) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     linalg::FactorizedSolveSession session(solver, a0, config);
@@ -82,7 +83,7 @@ fastsweep::AlpsBlock AlpsSweep::buildPencil(
     pencil_ = fastsweep::buildBlockLanczos(starts,
         [&](const Vector& x) { return a0.multiply(x); }, a1, solve,
         {expansionFrequencyHz_, lower, upper, options_.order, options_.dropTolerance,
-         options_.adaptiveEigen, options_.selectedRitz});
+         options_.adaptiveEigen, options_.selectedRitz, band});
     orthogonalizationSec_ = pencil_.orthogonalizationSeconds;
     poleDecompositionSec_ = pencil_.eigenSeconds;
     lanczosOperatorSec_ = std::max(0., std::chrono::duration<double>(Clock::now() - start).count()

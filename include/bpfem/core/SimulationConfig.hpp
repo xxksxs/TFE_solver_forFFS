@@ -1,4 +1,5 @@
 #pragma once
+#include "bpfem/core/AlpsAdaptivity.hpp"
 
 #include <filesystem>
 #include <optional>
@@ -93,6 +94,7 @@ struct SweepSettings {
     int alpsOrder = 12;                     // block steps or scalar [q-1/q] Lanczos-Padé order
     std::string alpsModel = "block";
     bool alpsAdaptive = false;
+    AlpsAdaptivity alpsAdapt;
     double alpsExpansionFrequencyHz = 0.0;  // 0 means "use band center"
     bool aweFieldPade = false;
     int aweOrder = 8;                       // q for [q-1/q] Padé

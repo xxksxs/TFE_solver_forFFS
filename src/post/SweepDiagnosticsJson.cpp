@@ -121,6 +121,70 @@ void writeVectorFitDiagnostics(std::ostream& out, const VectorFitDiagnostics& fi
     if (fit.probe) writeVectorFitProbeDiagnostics(out, *fit.probe);
 }
 
+void writeAlpsAdaptive(std::ostream& out, const FastSweepDiagnostics& d) {
+    if (d.alpsPortFit) {
+        const auto& p=*d.alpsPortFit;
+        out << "  \"alps_port_fit\": {\"degree\":" << p.degree
+            << ",\"condition_limit\":" << p.limit << ",\"stop\":";
+        writeJsonString(out,p.stop);
+        out << ",\"max_offgrid_relative_error\":" << p.maxRelativeError
+            << ",\"basis\":\"Chebyshev-Lobatto; ds=(f-f0)/f0; V[0..n+1,0..n+1]\",\"trials\":[";
+        for (std::size_t i=0;i<p.conditions.size();++i) {
+            if (i) out << ',';
+            out << "{\"degree\":" << 3+2*i << ",\"cond2\":";
+            writeOptionalNumber(out,p.conditions[i]);
+            out << '}';
+        }
+        out << "],\"coefficients_by_port\":[";
+        for (std::size_t i=0;i<p.coefficients.size();++i) {
+            if (i) out << ',';
+            writeFrequencyArray(out,p.coefficients[i]);
+        }
+        out << "]},\n";
+    }
+    if (!d.alpsEigenSelection) return;
+    const auto& b=*d.alpsEigenSelection;
+    out << "  \"alps_eigen_selection\": {\"accepted\":" << (b.accepted?"true":"false")
+        << ",\"status\":";
+    writeJsonString(out,b.status);
+    out << ",\"response_guard\":" << (b.responseGuard?"true":"false")
+        << ",\"edge_overlap_count\":" << b.edgeOverlapCount
+        << ",\"selected_count\":" << b.eigenCount << ",\"background_count\":" << b.background
+        << ",\"s_tolerance\":" << b.sTolerance << ",\"ritz_tolerance\":1e-8"
+        << ",\"root_tolerance_relative_to_center\":1e-5,\"selection_error\":";
+    writeOptionalNumber(out,b.selectionError);
+    out << ",\"online_vs_prefix_max_abs\":";
+    writeOptionalNumber(out,b.onlineError);
+    out << ",\"history\":[";
+    for (std::size_t i=0;i<b.history.size();++i) {
+        const auto& c=b.history[i];
+        if (i) out << ',';
+        out << "{\"step\":" << c.step << ",\"candidate_count\":" << c.size
+            << ",\"in_band_count\":" << c.inBand << ",\"roots_stable\":" << (c.stable?"true":"false")
+            << ",\"s_change\":";
+        writeOptionalNumber(out,c.sChange);
+        out << '}';
+    }
+    out << "],\"pairs\":[";
+    for (std::size_t i=0;i<b.pairs.size();++i) {
+        const auto& p=b.pairs[i];
+        if (i) out << ',';
+        out << "{\"frequency_hz\":";
+        writeOptionalNumber(out,p.real);
+        out << ",\"imag_hz\":";
+        writeOptionalNumber(out,p.imag);
+        out << ",\"lambda_real\":";
+        writeOptionalNumber(out,p.lambdaReal);
+        out << ",\"lambda_imag\":";
+        writeOptionalNumber(out,p.lambdaImag);
+        out << ",\"residual\":";
+        writeOptionalNumber(out,p.residual);
+        out << ",\"in_band\":" << (p.inBand?"true":"false")
+            << ",\"selected\":" << (p.selected?"true":"false") << '}';
+    }
+    out << "]},\n";
+}
+
 void writePadeDiagnostics(std::ostream& output, const PadeDiagnostics& d) {
     output << "  \"pade_coefficient_matching_error\": " << d.padeCoefficientMatchingError << ",\n";
     output << "  \"pade_input_pivot_ratio\": "
@@ -303,6 +367,7 @@ bool writeDiagnosticsJson(const std::filesystem::path& path,
     output << "  \"deflated_columns\": " << d.deflatedColumns << ",\n";
     output << "  \"basis_orthogonality_error\": "
            << d.basisOrthogonalityError << ",\n";
+    writeAlpsAdaptive(output, d);
     writePadeDiagnostics(output, d);
     writeWcaweDiagnostics(output, d);
     writeLanczosDiagnostics(output, d);

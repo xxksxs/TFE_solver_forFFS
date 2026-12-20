@@ -258,6 +258,14 @@ void fillReportFromEnvironment(RunReport& report, const RunEnvironment& env, con
     add("alpsOrder", std::to_string(options.alpsOrder));
     add("alpsModel", options.alpsModel);
     add("alpsAdaptive", options.alpsAdaptive ? "true" : "false");
+    if (options.alpsAdapt.enabled()) {
+        add("alpsPortAdaptive", options.alpsAdapt.fitPorts ? "true" : "false");
+        add("alpsEigenAdaptive", options.alpsAdapt.selectEigen ? "true" : "false");
+        add("alpsPortConditionLimit", report::precise(options.alpsAdapt.conditionLimit));
+        add("alpsPortMaxOrder", std::to_string(options.alpsAdapt.degreeCap));
+        add("alpsResponseGuard", options.alpsAdapt.responseGuard ? "true" : "false");
+        add("alpsSTolerance", report::precise(options.alpsAdapt.sTolerance));
+    }
     add("alpsExpansionFrequencyHz", report::precise(options.alpsExpansionFrequencyHz));
     add("aweOrder", std::to_string(options.aweOrder));
     add("aweExpansionFrequencyHz", report::precise(options.aweExpansionFrequencyHz));

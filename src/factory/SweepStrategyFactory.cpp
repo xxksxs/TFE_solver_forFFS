@@ -43,6 +43,7 @@ std::unique_ptr<sweep::ISweepStrategy> makeSweepStrategy(const Options& options)
             alpsOpts.fullProjection = options.alpsModel == "block" || alpsOpts.selectedRitz;
             alpsOpts.projectedPade = options.alpsModel == "projected";
             alpsOpts.adaptiveEigen = options.alpsAdaptive;
+            alpsOpts.adapt = options.alpsAdapt;
             alpsOpts.reportedTrueResidualTolerance = options.reportedTrueResidualTolerance;
             alpsOpts.expansionFrequencyHz = options.alpsExpansionFrequencyHz;
             return std::make_unique<PerModelSweep<sweep::AlpsSweep, sweep::AlpsOptions>>("alps", std::move(alpsOpts));

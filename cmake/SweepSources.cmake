@@ -9,6 +9,8 @@ target_sources(bpfem_algorithms PRIVATE
     src/sweep/alps/AlpsSweep.cpp
     src/sweep/alps/AlpsMatrix.cpp
     src/sweep/alps/ModalAlps.cpp
+    src/sweep/alps/PortFit.cpp
+    src/sweep/alps/AlpsBandSelector.cpp
     src/sweep/alps/AlpsProjection.cpp
     src/sweep/alps/AlpsPade.cpp
     src/sweep/alps/AlpsDiagnostics.cpp

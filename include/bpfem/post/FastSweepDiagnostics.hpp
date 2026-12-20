@@ -1,4 +1,5 @@
 #pragma once
+#include "bpfem/core/AlpsAdaptivity.hpp"
 
 #include "bpfem/core/Types.hpp"
 #include "bpfem/post/MomentDiagnostics.hpp"
@@ -24,6 +25,8 @@ struct SweepResidualSample {
 
 // Keep existing field names available to callers and schema-1 readers.
 struct FastSweepDiagnostics : PadeDiagnostics, WcaweDiagnostics, LanczosDiagnostics {
+    std::optional<AlpsPortReport> alpsPortFit;
+    std::optional<AlpsBandReport> alpsEigenSelection;
     std::string algorithm;
     std::vector<double> expansionFrequenciesHz;
     std::string model;

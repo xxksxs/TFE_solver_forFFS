@@ -6,6 +6,20 @@ namespace fem::cli {
 
 // Preserve the original order of cross-option errors even if several rules fail.
 void Parser::validate() {
+    if (alpsPortControlSpecified && !options.alpsAdapt.fitPorts)
+        throw std::runtime_error("ALPS fit controls require --alps-port-adaptive");
+    if (options.alpsAdapt.responseGuard && !options.alpsAdapt.selectEigen)
+        throw std::runtime_error("--alps-response-guard requires --alps-eigen-adaptive");
+    if (alpsBandControlSpecified && !options.alpsAdapt.selectEigen)
+        throw std::runtime_error("--alps-s-tol requires --alps-eigen-adaptive");
+    if (options.alpsAdapt.enabled()) {
+        if (options.sweepStrategy != SweepStrategy::Alps || options.alpsModel != "block" || options.alpsAdaptive)
+            throw std::runtime_error("Adaptive matrix options require --sweep alps --alps-model block without --alps-adaptive");
+        if (!options.modalTfe || options.tfeModesPerPort != 1 || options.portMethod != PortMethod::Transfinite)
+            throw std::runtime_error("Adaptive ALPS requires --port-method tfe --tfe-formulation modal with one mode per port");
+        if (sOutputSpecified && !options.fullSMatrix)
+            throw std::runtime_error("Adaptive ALPS requires --s-output matrix");
+    }
     if ((alpsModelSpecified || options.alpsAdaptive) && options.sweepStrategy != SweepStrategy::Alps) {
         throw std::runtime_error("--alps-model and --alps-adaptive require --sweep alps");
     }

@@ -23,8 +23,31 @@ const tfe::ModalSystem& ModalAlps::fullSystem() const {
     return *system_;
 }
 
+void ModalAlps::fitPorts(double low, double high, const AlpsAdaptivity& adapt) {
+    if (scaling_.modeCount() != scaling_.portCount())
+        throw std::invalid_argument("ALPS port fit requires one propagating mode per port");
+    fit_.emplace().build(low, high, adapt, [&](double f) { return scaling_.scales(f); });
+    scales0_ = fit_->evaluate(expansionHz_);
+}
+
 SparseMatrix ModalAlps::expansionMatrix() const {
-    return fullSystem().matrix(expansionHz_);
+    auto a = fullSystem().matrix(expansionHz_);
+    if (!fit_) return a;
+    // Rescale only the volume part D(K-k^2 M)D. The power-wave load
+    // and the unit incident RHS in modal coordinates are independent of D.
+    const auto exact = scaling_.scales(expansionHz_);
+    const auto ni = fullSystem().interiorSize();
+    const auto ratio = [&](std::size_t i) { return i < ni ? 1. : scales0_[i-ni]/exact[i-ni]; };
+    const Complex load(0., 2.*pi*expansionHz_*mu0);
+    for (std::size_t i=0; i<a.size(); ++i) {
+        for (int t=a.rowOffsets()[i]; t<a.rowOffsets()[i+1]; ++t) {
+            const auto j = static_cast<std::size_t>(a.columnIndices()[t]);
+            if (j < ni) continue;
+            const auto volume = a.values()[t] - (i==j ? load : Complex{});
+            a.addAt(t, volume * (ratio(i)*ratio(j)-1.));
+        }
+    }
+    return a;
 }
 
 ModalAlps::Block ModalAlps::starts() const {
@@ -102,7 +125,7 @@ void ModalAlps::releaseFullOrderStorage() {
 // Preserve the physical trace of the expansion basis in compact coordinates:
 // W_I = V_I, W_P(f) = D_P(f)^-1 D_P(f0) V_P, including evanescent rows.
 std::vector<double> ModalAlps::portRatios(double f) const {
-    auto ratios = scaling_.scales(f);
+    auto ratios = fit_ ? fit_->evaluate(f) : scaling_.scales(f);
     for (std::size_t p = 0; p < ratios.size(); ++p) ratios[p] = scales0_[p] / ratios[p];
     return ratios;
 }
@@ -178,13 +201,19 @@ ModalAlps::Vector ModalAlps::compactField(double f, const Vector& coords) const 
 }
 
 ModalAlps::Vector ModalAlps::liftField(double f, const Vector& coords) const {
-    return fullSystem().lift(f, compactField(f, coords));
+    auto x = compactField(f, coords);
+    if (fit_) {
+        const auto fit = fit_->evaluate(f), exact = scaling_.scales(f);
+        for (std::size_t p=0; p<fit.size(); ++p) x[fullSystem().interiorSize()+p] *= fit[p]/exact[p];
+    }
+    return fullSystem().lift(f, x);
 }
 
 fastsweep::SweepResidualSample ModalAlps::residual(double f, std::size_t incident, const Vector& coords) const {
     const auto& system = fullSystem();
     const auto b = system.rhs(f, incident);
     Vector image;
+    // Evaluate the actual reported modal amplitudes against the original exact system.
     system.apply(f, compactField(f, coords), image);
     double error = 0., source = 0.;
     for (std::size_t i = 0; i < b.size(); ++i) {

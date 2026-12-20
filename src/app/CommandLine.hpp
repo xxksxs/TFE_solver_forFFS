@@ -26,6 +26,7 @@ private:
     bool alpsOrderSpecified = false;
     bool alpsLegacyOrderSpecified = false;
     bool alpsModelSpecified = false;
+    bool alpsPortControlSpecified = false, alpsBandControlSpecified = false;
     bool mgaweModelSpecified = false;
     bool degreeSpecified = false;
     bool fieldWritingSpecified = false;

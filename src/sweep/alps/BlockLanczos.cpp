@@ -1,4 +1,5 @@
 #include "bpfem/sweep/alps/BlockLanczos.hpp"
+#include "bpfem/sweep/alps/AlpsBandSelector.hpp"
 
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
 
@@ -156,7 +157,7 @@ BlockLanczosResult buildBlockLanczos(const AlpsBlock& ports, const AlpsMultiply&
         if (q.empty()) throw std::runtime_error("ALPS empty starting block");
         if (q.size() == first) {
             out.reason = "invariant_subspace";
-            if (!options.adaptive) covered = inspectRitz(out, h, A0, A1, options);
+            if (!options.adaptive && !options.band) covered = inspectRitz(out, h, A0, A1, options);
             break;
         }
         out.steps = step;
@@ -168,6 +169,17 @@ BlockLanczosResult buildBlockLanczos(const AlpsBlock& ports, const AlpsMultiply&
             auto image = A1(q[j]);
             for (std::size_t i = 0; i <= j; ++i) h[i][j] = h[j][i] = bilinear(q[i], image);
             if (step < options.maxSteps) rhs.push_back(std::move(image));
+        }
+        if (options.band) {
+            const auto check = Clock::now();
+            const auto accepted = options.band->inspect(out, h, A0, A1, options);
+            out.eigenSeconds += std::chrono::duration<double>(Clock::now()-check).count();
+            if (accepted) {
+                out.reason = options.band->report.status=="response_only" ? "band_response_only" : "band_selected";
+                break;
+            }
+            if (step == options.maxSteps) out.reason = "band_limit_full_basis";
+            continue;
         }
         if (options.adaptive || step == options.maxSteps) covered = inspectRitz(out, h, A0, A1, options);
         if (covered && options.adaptive) {

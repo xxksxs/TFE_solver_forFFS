@@ -8,6 +8,8 @@
 #include "bpfem/fastsweep/LanczosPadeModel.hpp"
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
 #include "bpfem/sweep/alps/BlockLanczos.hpp"
+#include "bpfem/sweep/alps/AlpsBandSelector.hpp"
+#include "bpfem/sweep/alps/PortFit.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +20,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -311,6 +314,81 @@ static void testAlpsFullProjection() {
 // A1 q = lambda A0 q, lambda = 2 / ((f/f0)^2 - 1).
 // The two port starts couple to disjoint pairs. Scalar Lanczos from port 1
 // would miss two of the four poles even if continued to exact breakdown.
+static void testAdaptiveAlps() {
+    using namespace fem::fastsweep;
+    using fem::sweep::alps::PortFit;
+    fem::AlpsAdaptivity config;
+    PortFit fit;
+    auto sample=[](double f) { return std::vector<double>{1.+.1*(f-10.), 2.+.1*std::pow(f-10.,3)}; };
+    config.conditionLimit=PortFit::condition(9.,11.,5);
+    fit.build(9.,11.,config,sample);
+    require(fit.report.degree==3 && fit.report.conditions.size()==2 && fit.report.stop=="condition_limit"
+            && fit.report.maxRelativeError<1.e-13 && std::abs(fit.evaluate(10.3)[1]-sample(10.3)[1])<1.e-13,
+            "ALPS: equality at condition limit must return previous degree, exact cubic");
+    config.degreeCap=3;
+    fit.build(9.,11.,config,sample);
+    require(fit.report.stop=="degree_cap" && fit.report.conditions.size()==1, "ALPS fit ignored cap");
+    config.conditionLimit=PortFit::condition(9.,11.,3);
+    bool failed=false;
+    try { fit.build(9.,11.,config,sample); }
+    catch (const std::runtime_error& e) { failed=std::string(e.what()).find("first_degree_rejected")!=std::string::npos; }
+    require(failed,"ALPS returned degree one after rejected first trial");
+    for (auto [lo,hi,degree]:std::vector<std::tuple<double,double,int>>{{9.35,9.65,3},{9.,11.,7},{9.,11.6,9}}) {
+        fit.build(lo,hi,{},[](double) { return std::vector<double>{1.}; });
+        require(fit.report.degree==degree,"ALPS unexpected condition degree on chapter band");
+    }
+
+    // One-sided external evidence, duplicate in-band complex roots, and an
+    // infinite mapped frequency. Only the first background direction couples.
+    const auto identity=[](AlpsVector x) { return x; };
+    const auto ratios=[](double) { return std::vector<double>{1.}; };
+    const auto pole=[](Complex f) { return 2./(f*f/100.-1.); };
+    auto trial=[&](Complex root, bool bad, bool overlap, bool guard=false) {
+        AlpsBandSelector selector({9.1,10.,10.9},1,1.e-7,ratios,guard);
+        BlockLanczosResult out;
+        const AlpsVector spectrum{pole(12.),pole(root),pole(root),0.,pole(overlap?Complex(11.1,.3):Complex(12.5))};
+        const auto multiply=[&](AlpsVector x) {
+            for (int i=0;i<5;++i) x[(i+4)%5]*=spectrum[i]+(bad?1.e-4:0.);
+            return x;
+        };
+        for (int size=3;size<=5;++size) {
+            AlpsBlock h(size,AlpsVector(size));
+            out.steps=size-2;
+            out.basis.assign(size,AlpsVector(5));
+            out.retainedBlockWidths.assign(size,1);
+            for (int j=0;j<size;++j) {
+                h[j][j]=spectrum[j];
+                out.basis[j][(j+4)%5]=1.;
+            }
+            const auto original=out.basis;
+            const bool accepted=selector.inspect(out,h,identity,multiply,{10.,9.,11.,3,1.e-12,false});
+            if (accepted) {
+                auto copy=selector;
+                require(copy.backupPrefix(out.basis)==original,"Lost uncompressed ALPS prefix");
+                require(!copy.checkOnline(0,{123.}),"ALPS accepted a different online response");
+                copy.rejectCompression("online_mismatch_full_prefix");
+                require(!copy.report.accepted && !copy.report.eigenCount && !copy.report.background,
+                        "ALPS retained rejected compression diagnostics");
+                for (const auto& pair:copy.report.pairs)
+                    require(!pair.selected,"ALPS reported rejected directions");
+            }
+            require(size==5 || !accepted,"ALPS stopped before two stable changes");
+            require(!out.basis.empty() && (accepted || out.basis.size()==size),"ALPS fallback lost basis");
+        }
+        return selector.report;
+    };
+    const auto r=trial({9.5,.05},false,false);
+    require(r.accepted && r.eigenCount==2 && r.background==1 && r.history.back().size==5
+            && r.history.back().step==3, "ALPS lost a repeated root or required two brackets");
+    require(trial(9.,false,false).accepted && trial(11.,false,false).accepted, "ALPS excluded band endpoints");
+    require(trial(9.5,true,false).status=="unresolved_in_band", "ALPS accepted a false eigenpair");
+    const auto response=trial(9.5,true,false,true);
+    require(response.status=="response_only" && response.accepted && response.selectionError<1.e-7,
+            "ALPS response check hid unresolved Ritz pairs");
+    require(trial(12.,false,false).status=="no_in_band_root", "ALPS selected empty spectrum");
+    require(trial(9.5,false,true).accepted,"ALPS let a broad outside pole veto stable response");
+}
+
 static void testAlpsPencil() {
     using namespace fem::fastsweep;
     using Vector = std::vector<Complex>;
@@ -368,6 +446,7 @@ static void testAlpsPencil() {
 // 验证二阶双边 Lanczos 在完整二维空间中精确恢复传递函数和状态。
 void testLanczosPadeModel() {
 #ifdef BPFEM_USE_MKL
+    testAdaptiveAlps();
     testAlpsPencil();
     testAlpsFullProjection();
     testBlockAlpsScatteringMatrix();

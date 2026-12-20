@@ -178,6 +178,17 @@ void checkCommandLineCompatibility() {
             && block.fullSMatrix && !block.preferFullSMatrix && block.matrixFieldsRequested
             && block.fieldIncidentChannel == 1 && block.reportedTrueResidualTolerance == 1e-5,
             "ALPS must default to a fixed block matrix without legacy fallback");
+    const auto guarded = parse({"--sweep","alps","--port-method","tfe","--tfe-formulation","modal",
+        "--alps-eigen-adaptive","--alps-response-guard","--alps-s-tol","1e-9"});
+    require(guarded.alpsAdapt.responseGuard && guarded.alpsAdapt.sTolerance==1.e-9, "ALPS guard not parsed");
+    for (const auto* flag : {"--alps-port-adaptive", "--alps-eigen-adaptive"}) {
+        const auto o = parse({"--sweep","alps","--port-method","tfe","--tfe-formulation","modal",flag});
+        require(o.fullSMatrix && o.modalTfe && !o.alpsAdaptive, "Wrong ALPS adaptive dispatch");
+        expectError({"--sweep","alps",flag}, "modal");
+        expectError({"--sweep","alps","--port-method","tfe","--tfe-formulation","modal",flag,
+                     "--s-output","legacy"}, "matrix");
+    }
+    expectError({"--sweep","alps","--alps-port-max-order","5"}, "port-adaptive");
     const auto modal = parse({"--port-method", "tfe", "--tfe-formulation", "modal", "--sweep", "alps"});
     require(modal.modalTfe && modal.fullSMatrix && modal.tfeModesPerPort == 1, "Missing ALPS modal matrix");
     const auto retained = parse({"--sweep", "alps", "--alps-model", "block", "--port-method", "tfe",

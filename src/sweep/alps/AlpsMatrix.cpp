@@ -2,6 +2,7 @@
 
 #include "AlpsSupport.hpp"
 #include "ModalAlps.hpp"
+#include "bpfem/sweep/alps/AlpsBandSelector.hpp"
 #include "bpfem/core/Constants.hpp"
 #include "bpfem/fastsweep/LinearAlgebra.hpp"
 #include "bpfem/linalg/IFactorizedSparseSolver.hpp"
@@ -29,20 +30,34 @@ SweepResult AlpsSweep::runMatrix(const std::vector<double>& frequencies, const S
     const auto limits = std::minmax_element(frequencies.begin(), frequencies.end());
     const double lower = *limits.first, upper = *limits.second;
     const double f0 = options_.expansionFrequencyHz > 0. ? options_.expansionFrequencyHz : .5 * (lower + upper);
+    if (options_.adapt.enabled() && (!(upper>lower) || std::abs(f0-.5*(lower+upper)) > 1.e-14*f0))
+        throw std::invalid_argument("Adaptive ALPS requires a nonzero bandwidth and midpoint expansion");
     expansionFrequencyHz_ = f0;
     ctx.extractor.validateMatrixPorts({f0}, ctx.modalTfe);
-    ctx.log.info("ALPS fixed block, " + std::to_string(n) + " unit incident channels, " +
+    ctx.log.info(std::string(options_.adapt.enabled() ? "ALPS adaptive block, " : "ALPS fixed block, ") + std::to_string(n) + " unit incident channels, " +
                  std::to_string(options_.order) + " steps, expansion at " + std::to_string(f0 / 1.e9) + " GHz");
     linalg::SolverConfig config;
     config.maxIterations = ctx.linearMaxIterations;
     config.tolerance = ctx.linearTolerance;
     std::optional<alps::ModalAlps> modal;
+    std::optional<fastsweep::AlpsBandSelector> band;
     Block basis;
     if (ctx.modalTfe) {
         modal.emplace(ctx, f0);
+        if (options_.adapt.fitPorts) {
+            modal->fitPorts(lower, upper, options_.adapt);
+            ctx.log.info("ALPS Chebyshev port degree " + std::to_string(modal->fitReport().degree));
+        }
+        if (options_.adapt.selectEigen)
+            band.emplace(frequencies, n, options_.adapt.sTolerance, [&](double f) { return modal->portRatios(f); },
+                         options_.adapt.responseGuard);
         basis = buildPencil(modal->expansionMatrix(),
             [&](const auto& x) { return modal->applyA1(x); }, modal->starts(),
-            lower, upper, ctx.solver, config, &ctx.log);
+            lower, upper, ctx.solver, config, &ctx.log, band ? &*band : nullptr);
+        if (band && band->report.status=="response_only")
+            ctx.log.warn("ALPS response-only compression: not all retained directions meet the Ritz residual tolerance");
+        if (band && !band->report.accepted)
+            ctx.log.warn("ALPS retained full basis: " + band->report.status);
     } else {
         prepareAffineModel(true);
         // Only the pencil freezes port dispersion. All N starts use independent
@@ -70,13 +85,51 @@ SweepResult AlpsSweep::runMatrix(const std::vector<double>& frequencies, const S
         backend->clearFactorization();
         alps::snapshot(&ctx.log, "block_factors_released");
     }
+    Block backup;
+    if (band && band->report.accepted) backup=band->backupPrefix(basis);
+    const auto initialDeflations=deflatedColumns_;
     auto q = orthonormalize(std::move(basis));
-    romDim_ = retainedColumns_ = static_cast<int>(q.size());
     Diagnostics summary;
-    if (ctx.hasOutput()) summary.basisOrthogonalityError = fastsweep::orthogonalityError(q);
     const auto project = Clock::now();
+    if (!backup.empty()) {
+        // No fields or diagnostics have been emitted yet. Verify the physical
+        // re-projection before committing to the smaller space.
+        std::string reject;
+        if (q.size()!=static_cast<std::size_t>(band->report.eigenCount+band->report.background)) {
+            reject="qr_rank_loss_full_prefix";
+        } else {
+            if (ctx.hasOutput()) summary.basisOrthogonalityError=fastsweep::orthogonalityError(q);
+            romDim_=retainedColumns_=static_cast<int>(q.size());
+            modal->build(std::move(q));
+            for (std::size_t i=0;i<frequencies.size();++i) {
+                const auto f=frequencies[i];
+                const auto coords=modal->solveReducedBatch(f);
+                fastsweep::AlpsVector values;
+                for (std::size_t j=0;j<n;++j) {
+                    const auto col=modal->matrixColumn(f,j,coords.at(j));
+                    values.insert(values.end(),col.begin(),col.end());
+                }
+                if (!band->checkOnline(i,values)) {
+                    reject="online_mismatch_full_prefix";
+                    break;
+                }
+            }
+        }
+        if (!reject.empty()) {
+            ctx.log.warn("ALPS: restoring uncompressed Lanczos prefix: "+reject);
+            band->rejectCompression(reject);
+            pencil_.reason=reject;
+            deflatedColumns_=initialDeflations;
+            q=orthonormalize(std::move(backup));
+        }
+        Block{}.swap(backup);
+    }
+    if (!band || !band->report.accepted) {
+        romDim_ = retainedColumns_ = static_cast<int>(q.size());
+        if (ctx.hasOutput()) summary.basisOrthogonalityError = fastsweep::orthogonalityError(q);
+    }
     if (modal) {
-        modal->build(std::move(q));
+        if (!band || !band->report.accepted) modal->build(std::move(q));
     } else {
         const fastsweep::SparsePortVectors ports(affine_, affine_.K.size());
         projection_.buildSparse(project_, affine_, portModeSolver_, std::move(q), ports,
@@ -120,6 +173,8 @@ SweepResult AlpsSweep::runMatrix(const std::vector<double>& frequencies, const S
             const auto column = modal ? modal->matrixColumn(f, k, x) : projection_.matrixColumn(f, k, x);
             point.values.insert(point.values.end(), column.begin(), column.end());
         }
+        if (band && !band->checkOnline(out.matrixPoints.size(), point.values))
+            throw std::runtime_error("ALPS response changed after preflight");
         out.matrixPoints.push_back(std::move(point));
         out.lastFrequencyHz = f;
         out.onlineSweepSec += std::chrono::duration<double>(Clock::now() - online).count();
@@ -163,6 +218,8 @@ SweepResult AlpsSweep::runMatrix(const std::vector<double>& frequencies, const S
         }
         // One shared basis and one set of offline counts, not the sum over ports.
         describeProjection(summary, ctx);
+        if (options_.adapt.fitPorts) summary.alpsPortFit = modal->fitReport();
+        if (band) summary.alpsEigenSelection = band->report;
         if (tolerance) {
             fastsweep::assessTrueResidual(summary, frequencies, *tolerance);
             if (summary.trueResidualWithinTolerance == false)

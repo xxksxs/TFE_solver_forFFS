@@ -51,6 +51,26 @@ bool Parser::readAlps(const std::string& arg) {
             && options.alpsModel != "block" && options.alpsModel != "ritz") {
             throw std::runtime_error("--alps-model requires pade, projected, block or ritz");
         }
+    } else if (arg == "--alps-port-adaptive") {
+        options.alpsAdapt.fitPorts = true;
+    } else if (arg == "--alps-port-cond-max") {
+        alpsPortControlSpecified = true;
+        options.alpsAdapt.conditionLimit = requireReal(arg);
+        if (!(options.alpsAdapt.conditionLimit > 1.)) throw std::runtime_error("--alps-port-cond-max must exceed 1");
+    } else if (arg == "--alps-port-max-order") {
+        alpsPortControlSpecified = true;
+        const int cap = requireInteger(arg);
+        if (cap < 3 || cap > 63 || cap%2 == 0)
+            throw std::runtime_error("--alps-port-max-order must be odd in [3,63]");
+        options.alpsAdapt.degreeCap = cap;
+    } else if (arg == "--alps-eigen-adaptive") {
+        options.alpsAdapt.selectEigen = true;
+    } else if (arg == "--alps-response-guard") {
+        options.alpsAdapt.responseGuard = true;
+    } else if (arg == "--alps-s-tol") {
+        alpsBandControlSpecified = true;
+        options.alpsAdapt.sTolerance = requireReal(arg);
+        if (!(options.alpsAdapt.sTolerance > 0.)) throw std::runtime_error("--alps-s-tol must be positive");
     } else if (arg == "--alps-adaptive") {
         options.alpsAdaptive = true;
     } else if (arg == "--alps-order") {

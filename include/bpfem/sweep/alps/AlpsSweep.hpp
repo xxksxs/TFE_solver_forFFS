@@ -1,4 +1,5 @@
 #pragma once
+#include "bpfem/core/AlpsAdaptivity.hpp"
 
 #include "bpfem/core/Types.hpp"
 #include "bpfem/sweep/alps/LanczosPadeModel.hpp"
@@ -27,6 +28,7 @@ struct AlpsOptions {
     bool projectedPade = false;
     std::optional<double> reportedTrueResidualTolerance;
     bool selectedRitz = false;
+    AlpsAdaptivity adapt;
 };
 
 class AlpsSweep : public ISweepStrategy {
@@ -87,7 +89,8 @@ private:
     SweepResult runMatrix(const std::vector<double>& frequencies, const SweepContext& ctx);
     fastsweep::AlpsBlock buildPencil(const SparseMatrix& a0, const fastsweep::AlpsMultiply& a1,
                                     const fastsweep::AlpsBlock& starts, double lower, double upper,
-                                    linalg::ISparseSolver& solver, const linalg::SolverConfig& config, Logger* log);
+                                    linalg::ISparseSolver& solver, const linalg::SolverConfig& config, Logger* log,
+                                    fastsweep::AlpsBandSelector* band = nullptr);
     fastsweep::AlpsBlock orthonormalize(fastsweep::AlpsBlock basis);
     void describeProjection(fastsweep::FastSweepDiagnostics& diag, const SweepContext& ctx) const;
     void buildPrepared(double lower, double upper, linalg::ISparseSolver& solver,

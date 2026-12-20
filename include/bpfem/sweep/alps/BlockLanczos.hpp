@@ -12,12 +12,14 @@ using AlpsBlock = std::vector<AlpsVector>;
 using AlpsMultiply = std::function<AlpsVector(const AlpsVector&)>;
 using AlpsSolve = std::function<AlpsBlock(const AlpsBlock&)>;
 
+class AlpsBandSelector;
 struct BlockLanczosOptions {
     double expansionHz, lowerHz, upperHz;
     int maxSteps;
     double dropTolerance;
     bool adaptive;
     bool selectedRitz = false;
+    AlpsBandSelector* band = nullptr;
 };
 
 struct BlockLanczosResult {

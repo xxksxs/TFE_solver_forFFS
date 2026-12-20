@@ -24,6 +24,8 @@ AlpsSweep::AlpsSweep(const ProjectDefinition& project,
 SweepResult AlpsSweep::run(const std::vector<double>& frequencies, const SweepContext& ctx) {
     const auto offlineStarted = std::chrono::steady_clock::now();
     resetModel();
+    if (options_.adapt.enabled() && !(ctx.fullSMatrix && ctx.modalTfe))
+        throw std::invalid_argument("Adaptive ALPS requires modal TFE matrix output");
     if (ctx.fullSMatrix) {
         if (!options_.fullProjection || options_.projectedPade || options_.selectedRitz || options_.adaptiveEigen) {
             throw std::invalid_argument("ALPS S matrix requires the fixed block model");

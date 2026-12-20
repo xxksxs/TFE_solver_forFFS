@@ -5,6 +5,7 @@
 #include "bpfem/sweep/alps/BlockLanczos.hpp"
 #include "bpfem/tfe/ModalSystem.hpp"
 
+#include "bpfem/sweep/alps/PortFit.hpp"
 #include <optional>
 
 namespace fem::sweep::alps {
@@ -17,6 +18,9 @@ public:
     using Block = fastsweep::AlpsBlock;
 
     ModalAlps(const SweepContext& ctx, double expansionHz);
+    void fitPorts(double low, double high, const AlpsAdaptivity& adapt);
+    const AlpsPortReport& fitReport() const { return fit_.value().report; }
+    std::vector<double> portRatios(double f) const;
     SparseMatrix expansionMatrix() const;
     Block starts() const;
     Vector applyA1(const Vector& x) const;
@@ -35,7 +39,7 @@ private:
         Vector ii, pi, pp;
     };
     Projected project(const SparseMatrix& x) const;
-    std::vector<double> portRatios(double f) const;
+    std::optional<PortFit> fit_;
     Vector compactField(double f, const Vector& coordinates) const;
     const tfe::ModalSystem& fullSystem() const;
     std::optional<tfe::ModalSystem> system_;
